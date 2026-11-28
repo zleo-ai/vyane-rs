@@ -16,6 +16,11 @@
 //! through the [`ExecutorFactory`] seam. This keeps the kernel runtime-free
 //! beyond `vyane-core` and lets tests supply deterministic mock executors.
 //!
+//! [`retry_policy`] classifies failover reasons, supervision error classes, and
+//! same-provider retry dispositions. It is unwired: [`Dispatcher::dispatch`]
+//! does not call it. Free text in an error string cannot by itself cancel a
+//! retry.
+//!
 //! See `docs/plan/WP-04.md` for the work-package plan.
 
 mod broadcast;
@@ -24,6 +29,7 @@ mod collab;
 mod digest;
 mod dispatch;
 mod executor;
+pub mod retry_policy;
 
 pub use broadcast::DEFAULT_BROADCAST_CONCURRENCY;
 pub use capability::{
@@ -39,6 +45,12 @@ pub use dispatch::{
     StreamDispatchEvent,
 };
 pub use executor::{Executor, ExecutorFactory};
+pub use retry_policy::{
+    FAILOVER_REASONS, FATAL_ERROR_CLASSES, NON_RETRYABLE_CODES, RETRYABLE_CODES, RULE_FATAL,
+    RULE_IDLE, RULE_MAX_RUNTIME, RULE_WALL, RetryDisposition, SupervisionTermination,
+    build_failover_path, classify_error_class, classify_failover_reason,
+    classify_retry_disposition, is_fatal_error_class, reason_detail, reason_to_label,
+};
 
 // Re-export the cancellation primitive so callers driving the kernel use the
 // same type the state machine expects, without depending on `tokio-util`
