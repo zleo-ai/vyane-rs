@@ -23,8 +23,8 @@
 //! primitives. Those primitives are not used by the kernel, the ledger, the CLI,
 //! or the harness spawn path. [`adapter_clock`] is not called by the kernel, the
 //! ledger, the CLI, the harness spawn path, or conversation. [`attachments`]
-//! is not called by conversation, HTTP, or the CLI. [`binaries`] is not called
-//! by the harness probe, the harness spawn path, or the CLI. Runtime
+//! is not called by conversation, HTTP, or the CLI. [`binaries`] is used by
+//! the harness probe and spawn path and is not called by the CLI. Runtime
 //! orchestration lives in the sibling crates (`vyane-kernel`, `vyane-protocol`,
 //! `vyane-harness`, `vyane-ledger`, …).
 
