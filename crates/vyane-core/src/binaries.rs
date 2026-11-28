@@ -552,18 +552,26 @@ fn split_shim_lines(text: &str) -> Vec<String> {
     lines
 }
 
+/// Strip an ASCII case-insensitive prefix without slicing inside a multi-byte
+/// UTF-8 character.
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if !prefix.is_ascii() {
+        return None;
+    }
+    let head = s.as_bytes().get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        return None;
+    }
+    // `head` matched pure ASCII bytes, so `prefix.len()` is guaranteed to be a
+    // UTF-8 character boundary.
+    Some(&s[prefix.len()..])
+}
+
 /// Strip a case-insensitive ASCII keyword followed by at least one whitespace
 /// character.
 fn strip_keyword_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() <= kw.len() {
-        return None;
-    }
-    let (head, rest) = s.split_at(kw.len());
-    if !head.eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let mut chars = rest.chars();
-    let first = chars.next()?;
+    let rest = strip_ascii_prefix_ignore_case(s, kw)?;
+    let first = rest.chars().next()?;
     if !first.is_whitespace() {
         return None;
     }
@@ -574,11 +582,9 @@ fn is_shim_else_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix(')') else {
         return false;
     };
-    let rest = rest.trim_start();
-    if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("else") {
+    let Some(after) = strip_ascii_prefix_ignore_case(rest.trim_start(), "else") else {
         return false;
-    }
-    let after = &rest[4..];
+    };
     match after.chars().next() {
         None => true,
         Some(ch) => !(ch.is_alphanumeric() || ch == '_'),
@@ -647,14 +653,11 @@ fn is_shim_noise(line: &str) -> bool {
     }
 
     // `) else (`
-    if let Some(rest) = line.strip_prefix(')') {
-        let rest = rest.trim_start();
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("else") {
-            let after = rest[4..].trim_start();
-            if after == "(" {
-                return true;
-            }
-        }
+    if let Some(rest) = line.strip_prefix(')')
+        && let Some(after) = strip_ascii_prefix_ignore_case(rest.trim_start(), "else")
+        && after.trim_start() == "("
+    {
+        return true;
     }
 
     // `if [not] exist "<path>" (`
@@ -1639,6 +1642,39 @@ mod tests {
         let nul = dir.path().join("nul.cmd");
         fs::write(&nul, b"@\"%~dp0tool.exe\" %*\0\r\n").unwrap();
         assert_eq!(cmd_shim_target_with(&nul, &env, None), None);
+    }
+
+    #[test]
+    fn non_ascii_and_bom_shims_return_none_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("tool.exe"), b"MZ").unwrap();
+        let env = win_env(None, None);
+
+        let cases = [
+            ("bom.cmd", "\u{feff}@echo off\r\n\"%~dp0tool.exe\" %*\r\n"),
+            ("cjk_line.cmd", "中文测试\r\n"),
+            ("cjk_else.cmd", ")中文\r\n"),
+            ("cjk_after_paren.cmd", ") 中文 (\r\n"),
+        ];
+
+        for (name, body) in cases {
+            let shim = dir.path().join(name);
+            fs::write(&shim, body).unwrap();
+            assert_eq!(
+                cmd_shim_target_with(&shim, &env, None),
+                None,
+                "{name} must return None without panicking"
+            );
+            assert!(
+                launch_argv_with(
+                    &[shim.to_string_lossy().into_owned(), "a&calc".to_owned()],
+                    &env,
+                    None
+                )
+                .is_err(),
+                "{name} must still refuse unsafe batch args"
+            );
+        }
     }
 
     #[test]
