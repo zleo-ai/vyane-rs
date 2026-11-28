@@ -46,6 +46,11 @@ pub enum Command {
         long_about = "Delete the local run ledger and feedback file. WHAT is all (the default), history, or feedback. history removes ledger.jsonl and a sibling temporary rotate file whose name ends in .rotate and belongs to that ledger, such as ledger.jsonl.rotate. feedback removes feedback.jsonl. all is those two. --dry-run prints what would be removed and deletes nothing. Without --dry-run, --yes is required; otherwise the command exits 2 and leaves every file in place. history-archive/ is never deleted, including a directory placed by hand. sessions/, workflows/, worktrees/, and the goal, task, agent, and message SQLite files are not targets. audit, status, and benchmark are rejected."
     )]
     Clean(CleanArgs),
+    /// Rotate an oversized live ledger into monthly history archives.
+    #[command(
+        long_about = "Rotate the older half of an oversized live ledger into monthly gzip files under history-archive/. The month is the UTC year and month of started_at. A line with no usable started_at, including a line that is not JSON, goes to undated.jsonl.gz. A live file at or below the cap is left untouched, and committed archive files are never deleted. --dry-run previews that cut and does not modify ledger.jsonl or create history-archive/. --max-bytes is the exclusive size cap in bytes; the default is 10485760, and 0 exits 2 without reading or writing the filesystem. --json prints one vyane-archive.v1 document. Single-writer contract: this command does not take the ledger append lock and does not hold an open handle on ledger.jsonl across the rotation. JsonlLedger locks that live file itself, and the rotation replaces it with rename. Do not run archive at the same time as a writer on the same live file. vyane history, vyane export, vyane clean, and JsonlLedger::append stay unchanged."
+    )]
+    Archive(ArchiveArgs),
     /// List saved session records.
     Sessions(SessionsArgs),
     /// Inspect and safely reset local continuity sessions.
@@ -252,6 +257,25 @@ pub struct CleanArgs {
     /// Confirm deletion of local Vyane data.
     #[arg(long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ArchiveArgs {
+    /// Preview the rotation. Does not modify ledger.jsonl or create history-archive/.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Exclusive live-ledger size cap in bytes. A file of this size stays in place.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = vyane_ledger::ROTATE_MAX_BYTES
+    )]
+    pub max_bytes: u64,
+
+    /// Print one vyane-archive.v1 JSON document.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1713,6 +1737,42 @@ mod tests {
                 "{unknown} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn archive_defaults_to_the_rotation_cap_and_parses_a_zero_cap() {
+        let parsed = Cli::try_parse_from(["vyane", "archive"]).unwrap();
+        let Command::Archive(args) = parsed.command else {
+            panic!("expected archive");
+        };
+        assert!(!args.dry_run);
+        assert!(!args.json);
+        assert_eq!(args.max_bytes, vyane_ledger::ROTATE_MAX_BYTES);
+
+        let parsed = Cli::try_parse_from([
+            "vyane",
+            "archive",
+            "--dry-run",
+            "--json",
+            "--max-bytes",
+            "1",
+        ])
+        .unwrap();
+        let Command::Archive(args) = parsed.command else {
+            panic!("expected archive");
+        };
+        assert!(args.dry_run);
+        assert!(args.json);
+        assert_eq!(args.max_bytes, 1);
+
+        let parsed = Cli::try_parse_from(["vyane", "archive", "--max-bytes", "0"]).unwrap();
+        let Command::Archive(args) = parsed.command else {
+            panic!("expected archive");
+        };
+        assert_eq!(args.max_bytes, 0);
+
+        assert!(Cli::try_parse_from(["vyane", "archive", "--max-bytes", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["vyane", "archive", "--max-bytes", "nope"]).is_err());
     }
 
     #[test]
