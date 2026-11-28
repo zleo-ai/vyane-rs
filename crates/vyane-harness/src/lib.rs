@@ -110,9 +110,14 @@
 //! select it.
 //!
 //! [`readonly_view`] builds a bubblewrap argv prefix that bind-mounts the host
-//! read-only, with explicit writable directories and hidden-path mounts. No
-//! adapter calls it. Grok Build still refuses a read-only sandbox before
-//! spawn, and Claude Code and Codex are unchanged.
+//! read-only, with explicit writable directories and hidden-path mounts.
+//! [`AgyHarness`] wraps one read-only `agy` `stream-json` turn inside that
+//! Linux view (failing closed on missing `bwrap` or non-Linux hosts) and
+//! refuses `Write`/`Full`, custom endpoints, and unknown `params.extra` keys
+//! before spawn. Callers construct [`AgyHarness`] directly; the service
+//! assembler and auto/failover/broadcast pools do not select it. Grok Build
+//! still refuses a read-only sandbox before spawn, and Claude Code and Codex
+//! are unchanged.
 //!
 //! When the endpoint is `None`, Claude Code and the Codex CLI authenticate
 //! natively and inject nothing for auth — the scrubbed baseline is all the
@@ -131,6 +136,7 @@
 //! [`native::NativePresence`] updates that table in this process. It does not
 //! spawn a helper, and it does not change the Claude Code or Codex adapters.
 
+pub mod agy;
 mod claude_code;
 mod codebuddy;
 mod codex_cli;
@@ -146,6 +152,7 @@ mod probe;
 pub mod readonly_view;
 mod spawn;
 
+pub use agy::AgyHarness;
 pub use claude_code::ClaudeCodeHarness;
 pub use codebuddy::CodebuddyHarness;
 pub use codex_cli::CodexCliHarness;
