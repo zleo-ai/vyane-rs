@@ -38,17 +38,23 @@
 //! not start `agent acp`. The service assembler support matrix stays Claude
 //! Code and Codex CLI; callers construct this adapter directly. Auto,
 //! failover, and broadcast do not gain a Cursor default pool.
-//! [`GrokBuildHarness`] invokes the existing `grok` binary for one POSIX JSON
-//! round (`--prompt-file /dev/stdin --output-format json`) and maps `text`,
-//! `sessionId`, and `usage` onto [`vyane_core::HarnessOutcome`]. The prompt is
-//! the stdin payload, never an argv token. [`vyane_core::Sandbox::ReadOnly`] is
-//! refused before spawn: vendor sandbox flags are not enforcement, and this
-//! adapter does not build a bubblewrap read-only view, so the bare CLI is not
-//! started. `Write` and `Full` spawn with no sandbox flag. A non-empty endpoint
-//! base URL or any endpoint credential is refused before spawn, and
-//! `XAI_API_KEY` is removed from the child environment. Callers construct this
-//! adapter directly. The assembler support matrix stays Claude Code and Codex
-//! CLI.
+//! [`GrokBuildHarness`] invokes the existing `grok` binary for one JSON round
+//! and maps `text`, `sessionId`, and `usage` onto [`vyane_core::HarnessOutcome`].
+//! The prompt is never an argv token. On POSIX it is the stdin payload and the
+//! argv keeps `--prompt-file /dev/stdin`. On native Windows, `Write` and `Full`
+//! store it as a private UTF-8 LF file under the system temp directory, not
+//! under `VYANE_RUN_TMP_BASE`. Git must report that directory is outside every
+//! work tree before the file is written, and the file is removed when the child
+//! exits. Those Windows launches pass `--always-approve`, remove Git
+//! repository-location variables from the child environment, and set `PWD` to
+//! the resolved workdir. POSIX does not add `--always-approve` and does not
+//! synthesize `PWD`. [`vyane_core::Sandbox::ReadOnly`] is refused before spawn
+//! on every host: vendor sandbox flags are not enforcement, and this adapter
+//! does not build a bubblewrap read-only view, so the bare CLI is not started.
+//! A non-empty endpoint base URL or any endpoint credential is refused before
+//! spawn, and `XAI_API_KEY` is removed from the child environment. Callers
+//! construct this adapter directly. The assembler support matrix stays Claude
+//! Code and Codex CLI.
 //! [`KimiCodeHarness`] invokes the existing `kimi` binary for one
 //! `stream-json` round (`kimi -p <prompt> --output-format stream-json`, with
 //! optional `-m` and `-S`). The prompt is an argument. There is no stdin

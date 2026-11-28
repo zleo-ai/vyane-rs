@@ -72,6 +72,7 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Changed
 
+- `GrokBuildHarness` on native Windows writes the prompt to a private UTF-8 LF file under the system temp directory, refuses that file unless git reports it is outside every work tree, passes `--always-approve` for `Write` and `Full`, removes Git repository-location variables from the child environment, and sets `PWD` to the resolved workdir. POSIX still pipes the prompt to `--prompt-file /dev/stdin` and does not add `--always-approve`. `ReadOnly` is still refused before spawn. Callers still construct the adapter directly.
 - `ChatClient::complete_turn` on the Anthropic Messages client no longer falls
   back to the text `complete` path, even for a tool-free request. Unknown
   content blocks and a malformed `tool_use` input are `Protocol` errors.
