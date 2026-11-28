@@ -22,6 +22,12 @@
 //! signals, and receives a [`RouteDecision`] naming the provider, model, effort,
 //! and tier to use. The decision's provider/model can then be resolved into a
 //! target by the existing config/service layer.
+//!
+//! ## Unwired decomposition
+//!
+//! [`dag`] and [`decompose`] group node ids into dependency waves and parse a
+//! decomposition response into subtasks. They are a library only. [`route_task`],
+//! the CLI, workflow execution, and the daemon do not call them.
 
 mod decision;
 mod feedback;
@@ -31,7 +37,14 @@ mod route;
 mod score;
 mod tags;
 
+pub mod dag;
+pub mod decompose;
+
+pub use dag::{CycleMode, DagError, UnknownDependencyMode, topological_layers};
 pub use decision::{RouteDecision, RouteEffort, RouteTier};
+pub use decompose::{
+    DECOMPOSE_SYSTEM_PROMPT, DecompositionPlan, Subtask, build_merge_prompt, parse_decomposition,
+};
 pub use feedback::{FeedbackNote, FeedbackOutcome, FeedbackScoring};
 pub use intent::{IntentCategory, IntentResult, classify_intent};
 pub use preference::{RoutePreferenceTable, RouteTargetPreference, normalize_key};
