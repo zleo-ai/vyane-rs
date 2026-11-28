@@ -6,13 +6,19 @@
 //! chain into fully-resolved [`vyane_core::BoundTarget`]s.
 //!
 //! This crate only *resolves* configuration — it performs no HTTP calls and
-//! spawns no processes. See `docs/plan/WP-01.md` for the work-package plan.
+//! spawns no processes. It also provides the standalone [`caller_exclusion`]
+//! library, which is not yet wired into `vyane-router`, `vyane-service`, or
+//! the CLI. See `docs/plan/WP-01.md` for the work-package plan.
 
+pub mod caller_exclusion;
 mod layer;
 mod model;
 mod resolve;
 mod secrets;
 
+pub use caller_exclusion::{
+    CallerEndpointConfig, OFFICIAL_ENDPOINT_DOMAINS, effective_exclusions, has_distinct_backend,
+};
 pub use layer::ConfigLayers;
 pub use model::{
     CONFIG_SCHEMA_VERSION, GenParamsPatch, HarnessPermissionCeiling,
