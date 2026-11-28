@@ -70,6 +70,7 @@ This is a curated history, not a complete reconstruction of all development.
   their worktrees stay `active` in the journal and a later `resume` reports
   them as kept. Read-only steps and the resident daemon reject the option
   instead of ignoring it. Default behavior is unchanged.
+- `audit` (`vyane-ledger`) is an unwired owner-scoped JSONL audit library for dispatch, security-scan, and fixed-metadata device lifecycle rows (`DEFAULT_OWNER_USER_ID`, `AuditEntry`, `SecurityFindingRecord`, `SecurityAuditEvent`, `DeviceAuditEventKind`, `DeviceAuditEvent`, `AuditStats`, `log_dispatch`, `log_security_event`, `log_device_event`, `log_device_event_named`, `read_recent`, `count_recent`, and `get_audit_stats`). Writes take an explicit file path, normalize blank/whitespace owners to `"legacy"`, truncate `SecurityAuditEvent::task_summary` to at most 100 Unicode characters, enforce the 5-variant device allowlist (`device.paired`, `device.revoked`, `device.rotated`, `device.pair_failed`, `device.pair_rate_limited`), and open with `vyane_core::securefile::open_nofollow` (`O_WRONLY | O_CREAT | O_APPEND`, mode `0o600`) so symlinks fail closed. Reads treat naive ISO timestamps as UTC, tolerate corrupt JSONL lines, filter `dispatch_only` rows by absent/blank/`"dispatch"` `event`, and report scoped UTF-8 line-byte totals vs full file size. The CLI and daemon service do not call this module.
 
 ### Changed
 

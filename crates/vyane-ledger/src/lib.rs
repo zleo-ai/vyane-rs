@@ -21,9 +21,13 @@
 //! - [`pricing_source`] reports unit-price provenance from a copied rate list.
 //!   That list is not the billing source for [`PriceTable`]. The builtin
 //!   price table does not read it, and cost display does not call it.
+//! - [`audit`] appends and queries owner-scoped JSONL dispatch, security-scan,
+//!   and fixed-metadata device audit rows using `vyane_core::securefile`
+//!   no-follow opens. It is not wired into the CLI or daemon service.
 //!
 //! See `docs/plan/WP-05.md` for the work-package specification.
 
+pub mod audit;
 pub mod cost;
 pub mod event;
 pub mod feedback;
@@ -32,6 +36,12 @@ pub mod jsonl;
 pub mod pricing_source;
 pub mod session;
 
+pub use audit::{
+    AuditEntry, AuditError, AuditStats, DEFAULT_OWNER_USER_ID, DeviceAuditEvent,
+    DeviceAuditEventKind, MAX_SECURITY_TASK_SUMMARY_CHARS, SECURITY_SCAN_EVENT, SecurityAuditEvent,
+    SecurityFindingRecord, count_recent, get_audit_stats, log_device_event, log_device_event_named,
+    log_dispatch, log_security_event, normalize_owner_user_id, read_recent,
+};
 pub use cost::{ModelPricing, PriceTable};
 pub use event::{
     EventCategory, EventCursor, EventDurability, EventLog, EventLogError, EventPage, EventRecord,
