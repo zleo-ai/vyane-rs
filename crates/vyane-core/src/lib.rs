@@ -19,16 +19,18 @@
 //! as separate fields from configuration all the way into the run ledger.
 //!
 //! This crate contains types, traits and pure helpers, plus the [`securefile`],
-//! [`localipc`], [`proc`], [`adapter_clock`], and [`attachments`] primitives.
-//! Those primitives are not used by the kernel, the ledger, the CLI, or the
-//! harness spawn path. [`adapter_clock`] is not called by the kernel, the
+//! [`localipc`], [`proc`], [`adapter_clock`], [`attachments`], and [`binaries`]
+//! primitives. Those primitives are not used by the kernel, the ledger, the CLI,
+//! or the harness spawn path. [`adapter_clock`] is not called by the kernel, the
 //! ledger, the CLI, the harness spawn path, or conversation. [`attachments`]
-//! is not called by conversation, HTTP, or the CLI. Runtime orchestration lives
-//! in the sibling crates
-//! (`vyane-kernel`, `vyane-protocol`, `vyane-harness`, `vyane-ledger`, …).
+//! is not called by conversation, HTTP, or the CLI. [`binaries`] is not called
+//! by the harness probe, the harness spawn path, or the CLI. Runtime
+//! orchestration lives in the sibling crates (`vyane-kernel`, `vyane-protocol`,
+//! `vyane-harness`, `vyane-ledger`, …).
 
 pub mod adapter_clock;
 pub mod attachments;
+pub mod binaries;
 pub mod chat;
 pub mod cost;
 pub mod env;
@@ -55,6 +57,10 @@ pub use adapter_clock::{expiry_proof_time, fence_expired_claim, monotonic_time, 
 pub use attachments::{
     ATTACHMENT_TYPES, AttachmentError, AttachmentMetadata, AttachmentStore, DeliveryAttachment,
     MAX_ATTACHMENT_BYTES, delivery_body, validate_upload,
+};
+pub use binaries::{
+    UnsafeBatchLaunchError, cmd_shim_target, has_path_separator, is_executable_file, launch_argv,
+    resolve_executable_path, which,
 };
 pub use chat::{ChatMessage, ChatOutcome, ChatRequest, Role, StreamEvent};
 pub use cost::{ModelTokenRate, estimate_configured_cost};
