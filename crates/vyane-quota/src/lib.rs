@@ -7,10 +7,16 @@
 //! Connector error detail kept for a caller is truncated to 1024 bytes and
 //! omits lines that assign a token or password, including a camelCase suffix
 //! and one bare continuation of that value.
+//!
+//! [`subscription_fee`] is an unwired library module. It validates configured
+//! subscription fees and allocates them across a query window. It does not
+//! read user subscription config files, it does not add CLI subcommands, and
+//! routing, costs, and the ledger do not call it.
 
 mod http;
 mod model;
 mod runner;
+pub mod subscription_fee;
 
 pub use http::{QuotaHttpReader, QuotaHttpResponse, QuotaTransportError};
 pub use model::{
@@ -21,4 +27,11 @@ pub use runner::{
     MAX_CONNECTOR_ERROR_BYTES, MAX_CONNECTORS, MAX_QUOTA_CONCURRENCY, QuotaConnector,
     QuotaConnectorError, QuotaConnectorErrorCode, QuotaReadPolicy, QuotaRunnerError, QuotaSnapshot,
     QuotaSnapshotRunner, QuotaSnapshotStatus,
+};
+pub use subscription_fee::{
+    ADAPTER, ALLOWED_CYCLES, API_COST_KEYS, AllocatedFeeRow, CYCLE_DAYS, LAYER, NOT_FEE_SOURCES,
+    QueryInstant, SCHEMA_ID, SubscriptionFeeError, SubscriptionFeeProvenance,
+    SubscriptionFeeRecord, SubscriptionFeeSnapshot, SubscriptionFeeStatus, allocate_payload,
+    allocate_record, compose_subscription_fees, cycle_days, format_instant, load_fixture,
+    normalize_record, parse_instant,
 };
