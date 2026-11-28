@@ -586,7 +586,22 @@ async fn establish_lifecycle(
     ))
 }
 
-fn harness_command(program: &str, args: &[String], start_gated: bool) -> Command {
+fn map_batch_launch_error(error: vyane_core::binaries::UnsafeBatchLaunchError) -> VyaneError {
+    VyaneError::new(ErrorKind::Unsupported, error.to_string())
+}
+
+fn prepare_launch_argv(program: &str, args: &[String]) -> Result<(String, Vec<String>)> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(program.to_owned());
+    argv.extend(args.iter().cloned());
+    let launched = vyane_core::binaries::launch_argv(&argv).map_err(map_batch_launch_error)?;
+    let mut iter = launched.into_iter();
+    let resolved_program = iter.next().unwrap_or_else(|| program.to_owned());
+    let resolved_args: Vec<String> = iter.collect();
+    Ok((resolved_program, resolved_args))
+}
+
+fn harness_command(program: &str, args: &[String], start_gated: bool) -> Result<Command> {
     #[cfg(not(unix))]
     let _ = start_gated;
     #[cfg(unix)]
@@ -598,12 +613,13 @@ fn harness_command(program: &str, args: &[String], start_gated: bool) -> Command
             .arg("vyane-harness-start-gate")
             .arg(program)
             .args(args);
-        return command;
+        return Ok(command);
     }
 
-    let mut command = Command::new(program);
-    command.args(args);
-    command
+    let (launch_program, launch_args) = prepare_launch_argv(program, args)?;
+    let mut command = Command::new(launch_program);
+    command.args(launch_args);
+    Ok(command)
 }
 
 /// Release a lifecycle-controlled child only after `Started` succeeded. A
@@ -1217,7 +1233,7 @@ async fn run_capture_with_pinned_limit_confined(
             "harness prompt stdin cannot share the lifecycle start gate",
         ));
     }
-    let mut cmd = harness_command(program, args, start_gated);
+    let mut cmd = harness_command(program, args, start_gated)?;
     cmd.stdin(if start_gated || stdin_payload.is_some() {
         Stdio::piped()
     } else {
@@ -1562,7 +1578,7 @@ pub(crate) async fn run_stream_capture_with_pinned(
     let inherited_target_env_fd = inherited_target_env.map(|inherited| inherited.source);
     #[cfg(not(unix))]
     let inherited_target_env_fd = None;
-    let mut cmd = harness_command(program, args, start_gated);
+    let mut cmd = harness_command(program, args, start_gated)?;
     cmd.stdin(if start_gated {
         Stdio::piped()
     } else {
@@ -2246,6 +2262,76 @@ fn signal_group(pgid: i32, sig: i32) {
         _ => return,
     };
     let _ = rustix::process::kill_process_group(pgid, signal);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod launch_argv_tests {
+    use super::*;
+
+    #[test]
+    fn batch_launch_error_maps_to_unsupported() {
+        let err = map_batch_launch_error(vyane_core::binaries::UnsafeBatchLaunchError::new(
+            "refusing unsafe batch launch",
+        ));
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert_eq!(err.message, "refusing unsafe batch launch");
+    }
+
+    #[test]
+    fn prepare_launch_argv_preserves_non_batch_arguments() {
+        let args = vec![
+            "--flag".to_owned(),
+            r#"a" & echo PWNED | %PATH%"#.to_owned(),
+        ];
+        let (program, out_args) =
+            prepare_launch_argv("nonexistent-direct-binary-xyz", &args).unwrap();
+        assert_eq!(program, "nonexistent-direct-binary-xyz");
+        assert_eq!(out_args, args);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn capture_and_stream_paths_refuse_unsafe_batch_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started.txt");
+        let batch = dir.path().join("plain.cmd");
+        std::fs::write(
+            &batch,
+            format!("@echo started > \"{}\"\r\n@echo %*\r\n", marker.display()),
+        )
+        .unwrap();
+
+        let args = vec![r#"a" & echo PWNED > pwned.txt & ""#.to_owned()];
+        let err = run_capture_with_pinned(
+            &batch.to_string_lossy(),
+            &args,
+            Some(dir.path()),
+            None,
+            &BTreeMap::new(),
+            RunControl::new(CancellationToken::new(), None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!marker.exists());
+        assert!(!dir.path().join("pwned.txt").exists());
+
+        let stream_err = run_stream_capture_with_pinned(
+            &batch.to_string_lossy(),
+            &args,
+            Some(dir.path()),
+            None,
+            &BTreeMap::new(),
+            RunControl::new(CancellationToken::new(), None, None),
+            Box::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stream_err.kind, ErrorKind::Unsupported);
+        assert!(!marker.exists());
+        assert!(!dir.path().join("pwned.txt").exists());
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2968,7 +3054,7 @@ mod tests {
             .unwrap();
         let target_env = InheritedTargetEnv::materialize(&BTreeMap::new()).unwrap();
         let args = vec!["-c".to_string(), "exit 0".to_string()];
-        let mut command = harness_command("/bin/sh", &args, true);
+        let mut command = harness_command("/bin/sh", &args, true).unwrap();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -2999,7 +3085,7 @@ mod tests {
     async fn sentinel_kills_its_group_when_status_reader_disappears() {
         let reporter = HarnessLifecycleReporter::new(|_| Ok(()));
         let args = vec!["-c".to_string(), "exit 0".to_string()];
-        let mut command = harness_command("/bin/sh", &args, true);
+        let mut command = harness_command("/bin/sh", &args, true).unwrap();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

@@ -74,6 +74,7 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Changed
 
+- `vyane-harness` binary probing (`probe.rs`) and non-start-gated subprocess spawning (`spawn.rs`) now delegate to `vyane_core::binaries`. On Windows, `Harness::available` enforces launchable `PATHEXT` extensions (`.com`, `.exe`, `.bat`, `.cmd`), rejects extensionless files and script-host extensions (`.js`, `.vbs`, `.ps1`), and blocks implicit current-directory hits; subprocess spawning resolves bare/explicit paths, unwraps forwarding `.cmd`/`.bat` shims directly to their target `.exe`/`.com`, and refuses unsafe batch launches before spawn with `ErrorKind::Unsupported`. POSIX execute-bit probing and start-gated process-group spawning are unchanged.
 - `GrokBuildHarness` on native Windows writes the prompt to a private UTF-8 LF file under the system temp directory, refuses that file unless git reports it is outside every work tree, passes `--always-approve` for `Write` and `Full`, removes Git repository-location variables from the child environment, and sets `PWD` to the resolved workdir. POSIX still pipes the prompt to `--prompt-file /dev/stdin` and does not add `--always-approve`. `ReadOnly` is still refused before spawn. Callers still construct the adapter directly.
 - `ChatClient::complete_turn` on the Anthropic Messages client no longer falls
   back to the text `complete` path, even for a tool-free request. Unknown
