@@ -12,9 +12,15 @@
 //! subscription fees and allocates them across a query window. It does not
 //! read user subscription config files, it does not add CLI subcommands, and
 //! routing, costs, and the ledger do not call it.
+//!
+//! [`refresh_failures`] is an unwired library module. It counts consecutive
+//! quota-refresh failures and emits one failure event and one recovery event
+//! per episode, for each owner and path. The CLI, the daemon,
+//! [`QuotaSnapshotRunner`], and the notification store do not call it.
 
 mod http;
 mod model;
+pub mod refresh_failures;
 mod runner;
 pub mod subscription_fee;
 
@@ -22,6 +28,11 @@ pub use http::{QuotaHttpReader, QuotaHttpResponse, QuotaTransportError};
 pub use model::{
     MAX_CONNECTOR_ID_BYTES, MAX_PROVIDER_BYTES, MAX_QUOTA_WINDOWS, QuotaBalance, QuotaCard,
     QuotaStatus, QuotaUnit, QuotaValidationError, QuotaWindow,
+};
+pub use refresh_failures::{
+    CONSECUTIVE_FAILURE_THRESHOLD, NOTIFICATION_TYPE, PathFailureState, QuotaAnomalyEvent,
+    QuotaRefreshFailureTracker, QuotaRefreshNotifySink, REASON, RefreshCardObservation,
+    RefreshCardStatus, SEVERITY, UNBOUND_OWNER, owner_state_key,
 };
 pub use runner::{
     MAX_CONNECTOR_ERROR_BYTES, MAX_CONNECTORS, MAX_QUOTA_CONCURRENCY, QuotaConnector,
