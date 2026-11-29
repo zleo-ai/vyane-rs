@@ -107,6 +107,16 @@ This is a curated history, not a complete reconstruction of all development.
   `WorkflowPlanFeature` gains `WorktreeIsolation`; it is `#[non_exhaustive]`,
   so matches on it are unaffected. Plans and journals without isolation keep
   their serialized form.
+- On Windows, `vyane-harness` now places every spawned harness child in a new
+  console process group (`CREATE_NEW_PROCESS_GROUP`) and assigns it to an
+  anonymous `vyane_core::proc::JobObject` configured with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Cancellation, timeouts, post-exit
+  pipe-drain timeouts, residual cleanup, and abrupt future drops terminate and
+  close the Job Object so grandchildren are killed along with the direct child,
+  and post-kill emptiness checks poll `JobObject::active_processes()` up to the
+  settle grace instead of assuming an empty group. If job assignment fails for
+  a still-running child, the child is killed and reaped and an `Io` error is
+  returned. Unix process-group and sentinel behavior is unchanged.
 
 ### Fixed
 

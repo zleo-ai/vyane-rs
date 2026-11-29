@@ -52,10 +52,16 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
+#[cfg(windows)]
+use vyane_core::proc::JobObject;
 use vyane_core::{
     EnvPolicy, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,
     NativeExecutionAuthority, NativeSideEffect, PinnedWorkdir,
 };
+
+/// Win32 `CREATE_NEW_PROCESS_GROUP` flag passed via `Command::creation_flags`.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// How the child terminated, before error classification.
 #[derive(Debug)]
@@ -83,8 +89,8 @@ pub(crate) struct RunResult {
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// Maximum time to wait for stdout/stderr EOF after the direct child exits.
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(2);
-/// Brief bounded settle after SIGKILL before publishing `Stopped`.
-#[cfg(unix)]
+/// Brief bounded settle after SIGKILL / Job termination before publishing `Stopped`.
+#[cfg(any(unix, windows))]
 const POST_KILL_SETTLE_GRACE: Duration = Duration::from_millis(500);
 /// Linux/WSL can transiently return ETXTBSY while a directly spawned executable
 /// replacement is becoming visible. Retry that one errno briefly; lifecycle
@@ -92,8 +98,8 @@ const POST_KILL_SETTLE_GRACE: Duration = Duration::from_millis(500);
 /// intentionally exits 126, so they deliberately do not retry the target.
 const EXECUTABLE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(20);
 const EXECUTABLE_BUSY_MAX_RETRIES: usize = 50;
-/// Poll interval while waiting for a process group to disappear.
-#[cfg(unix)]
+/// Poll interval while waiting for a process group or Windows job to disappear.
+#[cfg(any(unix, windows))]
 const GROUP_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Descriptor used only by the sentinel wrapper to return the real target's
 /// exit code. Dash accepts redirections only for single-digit descriptors.
@@ -461,10 +467,18 @@ impl RunControl {
 /// guard armed from immediately after spawn until normal cleanup and pipe drains
 /// are complete; its synchronous `Drop` sends SIGKILL to the whole process
 /// group, never just the direct child.
+#[cfg(windows)]
+type ChildJob = Option<JobObject>;
+
+#[cfg(not(windows))]
+struct ChildJob;
+
 struct ProcessGroupDropGuard {
     report_identity: Option<ProcessGroupIdentity>,
     signal_pgid: Option<i32>,
     reporter: Option<HarnessLifecycleReporter>,
+    #[cfg(windows)]
+    job: Option<JobObject>,
 }
 
 impl ProcessGroupDropGuard {
@@ -477,6 +491,48 @@ impl ProcessGroupDropGuard {
             report_identity: identity.clone(),
             signal_pgid: identity.map(|identity| identity.pgid),
             reporter,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_job(&mut self, job: ChildJob) {
+        self.job = job;
+    }
+
+    #[cfg(not(windows))]
+    fn set_job(&mut self, _job: ChildJob) {}
+
+    #[cfg(windows)]
+    fn job(&self) -> Option<&JobObject> {
+        self.job.as_ref()
+    }
+
+    fn force_kill_tree(&self) {
+        #[cfg(unix)]
+        sigkill_group(self.pgid());
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+    }
+
+    async fn group_is_empty_after_kill(&self) -> bool {
+        #[cfg(unix)]
+        {
+            group_is_empty_after_kill(self.pgid()).await
+        }
+        #[cfg(windows)]
+        {
+            match &self.job {
+                Some(job) => wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await,
+                None => true,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            true
         }
     }
 
@@ -496,6 +552,10 @@ impl ProcessGroupDropGuard {
 
     fn disarm(&mut self, group_empty: bool) {
         self.revoke_signal_authority();
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.close();
+        }
         self.report_stopped(group_empty);
     }
 
@@ -506,6 +566,10 @@ impl ProcessGroupDropGuard {
     /// Once the exact leader has been reaped, its numeric PGID is no longer an
     /// authenticated signal target. Keep the reporting identity so Drop can
     /// still publish `Stopped(false)`, but permanently revoke kill authority.
+    ///
+    /// On Windows, the owned Job Object stays attached until `disarm` or `Drop`
+    /// so post-exit drain timeout and residual cleanup can still terminate
+    /// grandchildren safely by kernel handle (never by numeric PID).
     fn revoke_signal_authority(&mut self) {
         self.signal_pgid = None;
     }
@@ -545,6 +609,11 @@ impl ProcessGroupDropGuard {
 impl Drop for ProcessGroupDropGuard {
     fn drop(&mut self) {
         sigkill_group(self.signal_pgid.take());
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            let _ = job.terminate();
+            job.close();
+        }
         self.report_stopped(false);
     }
 }
@@ -571,7 +640,7 @@ async fn establish_lifecycle(
 
     let reaped = force_kill_and_reap(child, guard.pgid(), guard).await;
     if reaped.is_ok() {
-        let group_empty = group_is_empty_after_kill(guard.pgid()).await;
+        let group_empty = guard.group_is_empty_after_kill().await;
         guard.disarm(group_empty);
     }
 
@@ -698,7 +767,7 @@ async fn authorize_and_release_start_gate(
 
     let reaped = force_kill_and_reap(child, guard.pgid(), guard).await;
     if reaped.is_ok() {
-        let group_empty = group_is_empty_after_kill(guard.pgid()).await;
+        let group_empty = guard.group_is_empty_after_kill().await;
         guard.disarm(group_empty);
     }
     let reap_context = match reaped {
@@ -869,6 +938,76 @@ async fn spawn_controlled_harness_child(
         .await
         .map(|child| (child, None))
     }
+}
+
+#[cfg(windows)]
+async fn attach_child_to_job(
+    child: &mut Child,
+    job: JobObject,
+    program: &str,
+) -> Result<Option<JobObject>> {
+    if let Some(handle) = child.raw_handle() {
+        match job.assign(handle) {
+            Ok(()) => return Ok(Some(job)),
+            Err(assign_err) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    job.close();
+                    return Ok(None);
+                }
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                job.close();
+                return Err(VyaneError::with_source(
+                    ErrorKind::Io,
+                    format!(
+                        "failed to assign harness `{program}` to Windows Job Object: {assign_err}"
+                    ),
+                    assign_err,
+                ));
+            }
+        }
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        job.close();
+        return Ok(None);
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    job.close();
+    Err(VyaneError::new(
+        ErrorKind::Io,
+        format!("spawned harness `{program}` did not expose a Windows process handle"),
+    ))
+}
+
+#[cfg(windows)]
+async fn spawn_with_job(
+    command: &mut Command,
+    program: &str,
+    control: ControlledSpawn<'_>,
+) -> Result<(Child, Option<SentinelStatusReader>, ChildJob)> {
+    let job = JobObject::new().map_err(|source| {
+        VyaneError::with_source(
+            ErrorKind::Io,
+            format!("failed to create Windows Job Object for harness `{program}`: {source}"),
+            source,
+        )
+    })?;
+    let (mut child, sentinel_status) =
+        spawn_controlled_harness_child(command, program, control).await?;
+    let attached = attach_child_to_job(&mut child, job, program).await?;
+    Ok((child, sentinel_status, attached))
+}
+
+#[cfg(not(windows))]
+async fn spawn_with_job(
+    command: &mut Command,
+    program: &str,
+    control: ControlledSpawn<'_>,
+) -> Result<(Child, Option<SentinelStatusReader>, ChildJob)> {
+    let (child, sentinel_status) =
+        spawn_controlled_harness_child(command, program, control).await?;
+    Ok((child, sentinel_status, ChildJob))
 }
 
 /// Snapshot the current process environment once, so a run's child environment
@@ -1262,7 +1401,7 @@ async fn run_capture_with_pinned_limit_confined(
     }
 
     let started = Instant::now();
-    let (mut child, sentinel_status) = spawn_controlled_harness_child(
+    let (mut child, sentinel_status, child_job) = spawn_with_job(
         &mut cmd,
         program,
         ControlledSpawn {
@@ -1292,6 +1431,7 @@ async fn run_capture_with_pinned_limit_confined(
     // makes it a group leader (pid == pgid). `None` only if the child already
     // exited, which the wait below handles.
     let mut process_group_guard = ProcessGroupDropGuard::new(child.id(), lifecycle_reporter);
+    process_group_guard.set_job(child_job);
     establish_lifecycle(&mut child, &mut process_group_guard, program).await?;
     if start_gated {
         authorize_and_release_start_gate(
@@ -1387,8 +1527,13 @@ async fn run_capture_with_pinned_limit_confined(
     let group_already_killed = sentinel_controlled || controlled_termination;
     let group_control =
         residual_group_control(leader_identity_error.is_some(), group_already_killed);
-    let drain_completion =
-        wait_for_post_exit_drains(drain_out, drain_err, pgid, group_control.may_signal()).await;
+    let drain_completion = wait_for_post_exit_drains(
+        drain_out,
+        drain_err,
+        &process_group_guard,
+        group_control.may_signal(),
+    )
+    .await;
     let exited_or_identity_unknown = leader_identity_error.is_some()
         || termination
             .as_ref()
@@ -1399,6 +1544,10 @@ async fn run_capture_with_pinned_limit_confined(
         // `terminate_and_reap` already performed TERM -> KILL as needed.
         DrainCompletion::ForcedGroupKill
     };
+    #[cfg(windows)]
+    let group_empty =
+        cleanup_residual_job(process_group_guard.job(), cleanup_mode, group_control).await;
+    #[cfg(not(windows))]
     let group_empty = cleanup_residual_group(pgid, cleanup_mode, group_control).await;
     let stdout = captured_string(&stdout_buf).await;
     let stderr = captured_string(&stderr_buf).await;
@@ -1452,7 +1601,7 @@ where
 async fn wait_for_post_exit_drains(
     mut drain_out: JoinHandle<()>,
     mut drain_err: JoinHandle<()>,
-    pgid: Option<i32>,
+    guard: &ProcessGroupDropGuard,
     signal_on_timeout: bool,
 ) -> DrainCompletion {
     let mut out_done = false;
@@ -1474,7 +1623,7 @@ async fn wait_for_post_exit_drains(
             }
             _ = &mut grace => {
                 if signal_on_timeout {
-                    sigkill_group(pgid);
+                    guard.force_kill_tree();
                 }
                 if !out_done {
                     drain_out.abort();
@@ -1602,7 +1751,7 @@ pub(crate) async fn run_stream_capture_with_pinned(
     }
 
     let started = Instant::now();
-    let (mut child, sentinel_status) = spawn_controlled_harness_child(
+    let (mut child, sentinel_status, child_job) = spawn_with_job(
         &mut cmd,
         program,
         ControlledSpawn {
@@ -1621,6 +1770,7 @@ pub(crate) async fn run_stream_capture_with_pinned(
     .await?;
 
     let mut process_group_guard = ProcessGroupDropGuard::new(child.id(), lifecycle_reporter);
+    process_group_guard.set_job(child_job);
     establish_lifecycle(&mut child, &mut process_group_guard, program).await?;
     if start_gated {
         authorize_and_release_start_gate(
@@ -1715,8 +1865,13 @@ pub(crate) async fn run_stream_capture_with_pinned(
     let group_already_killed = sentinel_controlled || controlled_termination;
     let group_control =
         residual_group_control(leader_identity_error.is_some(), group_already_killed);
-    let drain_completion =
-        wait_for_post_exit_drains(drain_out, drain_err, pgid, group_control.may_signal()).await;
+    let drain_completion = wait_for_post_exit_drains(
+        drain_out,
+        drain_err,
+        &process_group_guard,
+        group_control.may_signal(),
+    )
+    .await;
     let exited_or_identity_unknown = leader_identity_error.is_some()
         || termination
             .as_ref()
@@ -1726,6 +1881,10 @@ pub(crate) async fn run_stream_capture_with_pinned(
     } else {
         DrainCompletion::ForcedGroupKill
     };
+    #[cfg(windows)]
+    let group_empty =
+        cleanup_residual_job(process_group_guard.job(), cleanup_mode, group_control).await;
+    #[cfg(not(windows))]
     let group_empty = cleanup_residual_group(pgid, cleanup_mode, group_control).await;
     let stdout = captured_string(&stdout_buf).await;
     let stderr = captured_string(&stderr_buf).await;
@@ -1948,13 +2107,20 @@ fn install_process_group(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn install_process_group(cmd: &mut Command, _seccomp_filter_fd: Option<InheritedFd>) -> Result<()> {
+    // Isolate every Windows harness child in its own console process group.
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn install_process_group(
     _cmd: &mut Command,
     _seccomp_filter_fd: Option<InheritedFd>,
 ) -> Result<()> {
-    // Non-Unix: no process-group setup. Group-kill semantics degrade to a direct child kill.
-    // v0.1 targets Unix; this stub keeps the crate compiling elsewhere.
+    // Non-Unix, non-Windows: no process-group setup. Group-kill semantics
+    // degrade to a direct child kill.
     Ok(())
 }
 
@@ -2061,7 +2227,46 @@ async fn terminate_and_reap(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn terminate_and_reap(
+    child: &mut Child,
+    _pgid: Option<i32>,
+    program: &str,
+    _sentinel_controlled: bool,
+    guard: &mut ProcessGroupDropGuard,
+) -> TerminateAndReapOutcome {
+    let killed = if let Some(job) = guard.job() {
+        if job.terminate().is_ok() {
+            guard.leader_wait_returned(child.wait().await).map(|_| ())
+        } else {
+            force_kill_direct_and_wait(child, guard).await
+        }
+    } else if matches!(child.try_wait(), Ok(Some(_))) {
+        guard.leader_wait_returned(child.wait().await).map(|_| ())
+    } else {
+        force_kill_direct_and_wait(child, guard).await
+    };
+    if let Some(job) = guard.job() {
+        let _ = wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await;
+    }
+    let leader = if killed.is_ok() {
+        LeaderResolution::Reaped
+    } else {
+        LeaderResolution::IdentityUnknown
+    };
+    TerminateAndReapOutcome {
+        leader,
+        result: killed.map(|()| None).map_err(|source| {
+            VyaneError::with_source(
+                ErrorKind::Io,
+                format!("failed to terminate and reap Windows job for harness `{program}`"),
+                source,
+            )
+        }),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn terminate_and_reap(
     child: &mut Child,
     _pgid: Option<i32>,
@@ -2134,7 +2339,21 @@ async fn force_kill_and_reap(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn force_kill_and_reap(
+    child: &mut Child,
+    _pgid: Option<i32>,
+    guard: &mut ProcessGroupDropGuard,
+) -> std::io::Result<()> {
+    if let Some(job) = guard.job()
+        && job.terminate().is_ok()
+    {
+        return guard.leader_wait_returned(child.wait().await).map(|_| ());
+    }
+    force_kill_direct_and_wait(child, guard).await
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn force_kill_and_reap(
     child: &mut Child,
     _pgid: Option<i32>,
@@ -2149,11 +2368,6 @@ async fn group_is_empty_after_kill(pgid: Option<i32>) -> bool {
         Some(pgid) => wait_for_group_exit(pgid, POST_KILL_SETTLE_GRACE).await,
         None => true,
     }
-}
-
-#[cfg(not(unix))]
-async fn group_is_empty_after_kill(_pgid: Option<i32>) -> bool {
-    true
 }
 
 /// Before publishing `Stopped`, settle any descendants left in the group after
@@ -2179,7 +2393,53 @@ async fn cleanup_residual_group(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn cleanup_residual_job(
+    job: Option<&JobObject>,
+    drain_completion: DrainCompletion,
+    control: ResidualGroupControl,
+) -> bool {
+    let Some(job) = job else {
+        return true;
+    };
+    if !control.may_signal() {
+        return wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await;
+    }
+    match drain_completion {
+        DrainCompletion::Eof => {
+            if job_is_empty(job) {
+                return true;
+            }
+            let _ = job.terminate();
+            wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await
+        }
+        DrainCompletion::ForcedGroupKill | DrainCompletion::PassiveAbort => {
+            wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await
+        }
+    }
+}
+
+#[cfg(windows)]
+fn job_is_empty(job: &JobObject) -> bool {
+    matches!(job.active_processes(), Ok(0))
+}
+
+#[cfg(windows)]
+async fn wait_for_job_exit(job: &JobObject, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if job_is_empty(job) {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep_until(std::cmp::min(deadline, now + GROUP_EXIT_POLL_INTERVAL)).await;
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn cleanup_residual_group(
     _pgid: Option<i32>,
     _drain_completion: DrainCompletion,
@@ -3645,5 +3905,124 @@ mod tests {
         );
         assert!(!executed.exists());
         assert!(!grandchild_pid.exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod process_group_guard_tests {
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    use super::*;
+
+    #[test]
+    fn guard_disarm_reports_stopped_once_and_revokes_signal_authority() {
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        let recorded = StdArc::clone(&events);
+        let reporter = HarnessLifecycleReporter::new(move |event| {
+            recorded.lock().unwrap().push(event);
+            Ok(())
+        });
+
+        {
+            let mut guard = ProcessGroupDropGuard::new(Some(4242), Some(reporter));
+            assert_eq!(guard.pgid(), Some(4242));
+            assert_eq!(guard.signal_pgid, Some(4242));
+            guard.report_started().unwrap();
+
+            let wait_res: std::io::Result<i32> = guard.leader_wait_returned(Ok(0));
+            assert_eq!(wait_res.unwrap(), 0);
+            assert_eq!(guard.signal_pgid, None);
+            assert_eq!(guard.pgid(), Some(4242));
+
+            guard.disarm(true);
+            assert_eq!(guard.pgid(), None);
+        }
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            HarnessLifecycleEvent::Started {
+                pid: 4242,
+                pgid: 4242
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            HarnessLifecycleEvent::Stopped {
+                pid: 4242,
+                pgid: 4242,
+                group_empty: true
+            }
+        ));
+    }
+
+    #[test]
+    fn guard_drop_without_disarm_reports_stopped_false() {
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        let recorded = StdArc::clone(&events);
+        let reporter = HarnessLifecycleReporter::new(move |event| {
+            recorded.lock().unwrap().push(event);
+            Ok(())
+        });
+
+        {
+            // Keep signal_pgid revoked so dropping on Unix never signals an
+            // arbitrary numeric PGID in this unit test.
+            let mut guard = ProcessGroupDropGuard::new(Some(999_999), Some(reporter));
+            guard.revoke_signal_authority();
+            guard.report_started().unwrap();
+        }
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[1],
+            HarnessLifecycleEvent::Stopped {
+                pid: 999_999,
+                pgid: 999_999,
+                group_empty: false
+            }
+        ));
+    }
+
+    #[test]
+    fn residual_group_control_switches_to_passive_when_killed_or_unknown() {
+        assert!(residual_group_control(false, false).may_signal());
+        assert!(!residual_group_control(true, false).may_signal());
+        assert!(!residual_group_control(false, true).may_signal());
+        assert!(!residual_group_control(true, true).may_signal());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_guard_job_polls_empty_and_closes_on_disarm() {
+        let job = JobObject::new().unwrap();
+        let mut guard = ProcessGroupDropGuard::new(Some(1234), None);
+        guard.set_job(Some(job));
+
+        assert!(guard.job().is_some());
+        assert!(guard.group_is_empty_after_kill().await);
+        assert!(
+            cleanup_residual_job(
+                guard.job(),
+                DrainCompletion::Eof,
+                ResidualGroupControl::Active
+            )
+            .await
+        );
+
+        guard.disarm(true);
+        assert!(guard.job().is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_is_empty_returns_false_after_close() {
+        let job = JobObject::new().unwrap();
+        assert!(job_is_empty(&job));
+        job.close();
+        assert!(!job_is_empty(&job));
     }
 }
