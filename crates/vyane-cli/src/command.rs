@@ -69,6 +69,7 @@ fn is_local_detached_dispatch(record: &TaskRecord) -> bool {
 pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Check(args) => run_check(cli.config, args).await,
+        Command::Init(args) => crate::init_cmd::run(args),
         Command::Dispatch(args) => run_dispatch(cli.config, args).await,
         Command::Broadcast(args) => run_broadcast(cli.config, args).await,
         Command::History(args) => run_history(args).await,

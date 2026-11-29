@@ -26,6 +26,7 @@ mod factory;
 mod goal;
 mod goal_runtime;
 mod history_view;
+mod init_cmd;
 mod liveness;
 mod mcp_smoke;
 mod mcp_workflow;
