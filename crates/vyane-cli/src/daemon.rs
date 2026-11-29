@@ -19,6 +19,13 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+#[cfg(windows)]
+use vyane_core::localipc::{LoopbackDatagramListener, send_loopback_datagram};
+#[cfg(windows)]
+use vyane_core::securefile::{
+    PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SecureTarget, fsync_directory, make_private,
+    private_problem, replace as secure_replace,
+};
 use vyane_service::{StoragePaths, VyaneService};
 use vyane_workflow::WORKFLOW_SOURCE_MAX_TOTAL_BYTES;
 
@@ -26,17 +33,24 @@ use crate::cli::{DaemonGoalArgs, DaemonRunArgs, DaemonStartArgs, DaemonStatusArg
 use crate::daemon_workflow::{DaemonWorkflowSupervisor, WORKFLOW_VARS_MAX_TOTAL_BYTES};
 use crate::supervisor::{PreparedShutdownSignal, acquire_task_supervisor_lock};
 use crate::task::LOCAL_TASK_OWNER;
+#[cfg(windows)]
+use crate::task::proc::kill_exact_process_by_fingerprint;
 use crate::task::proc::{
-    IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_start_time,
-    signal_process, spawn_tokio_in_session, verify_controller_identity,
+    IdentityCheck, process_birth_fingerprint, process_start_time, spawn_tokio_in_session,
+    verify_controller_identity,
 };
+#[cfg(not(windows))]
+use crate::task::proc::{SIGKILL, SIGTERM, pgid_of, signal_process};
 
 const DAEMON_DESCRIPTOR_SCHEMA: u32 = 1;
 const DAEMON_DESCRIPTOR_FILE: &str = "daemon.json";
 const DAEMON_TOKEN_FILE: &str = "daemon.token";
+const DAEMON_CONTROL_PORT_FILE: &str = "daemon.control.port";
 const DAEMON_LOG_FILE: &str = "daemon.log";
 const DAEMON_CONTROL_LOCK_FILE: &str = "daemon-control.lock";
 const SUPERVISOR_LOCK_FILE: &str = "task-supervisor.lock";
+#[cfg_attr(not(windows), allow(dead_code))]
+const DAEMON_STOP_PREFIX: &[u8] = b"stop:";
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_BYTES: usize = 128;
 const HEALTH_BODY_LIMIT: usize = 16 * 1024;
@@ -76,6 +90,10 @@ impl DaemonPaths {
 
     fn token(&self) -> PathBuf {
         self.data_dir.join(DAEMON_TOKEN_FILE)
+    }
+
+    fn control_port(&self) -> PathBuf {
+        self.data_dir.join(DAEMON_CONTROL_PORT_FILE)
     }
 
     fn log(&self) -> PathBuf {
@@ -244,7 +262,12 @@ pub(crate) async fn run_daemon(
     let shutdown = PreparedShutdownSignal::install()
         .context("install daemon shutdown handlers before control publication")?;
 
-    let goal_task = publish_control_then_start_goal(&paths, &token, &descriptor, || {
+    #[cfg(windows)]
+    let (mut control_listener, control_stop_cancel) =
+        start_windows_control_listener(&paths.control_port(), descriptor.instance_id.clone())
+            .context("start daemon Windows control listener before control publication")?;
+
+    let publish_result = publish_control_then_start_goal(&paths, &token, &descriptor, || {
         goal_supervisor.map(|supervisor| {
             let cancel = goal_cancel.clone();
             tokio::spawn(async move {
@@ -262,7 +285,13 @@ pub(crate) async fn run_daemon(
                 }
             })
         })
-    })?;
+    });
+    #[cfg(windows)]
+    if publish_result.is_err() {
+        control_listener.close();
+        let _ = std::fs::remove_file(paths.control_port());
+    }
+    let goal_task = publish_result?;
 
     eprintln!("{}", crate::output::format_daemon_listening_line(addr));
     let (signal_seen_tx, signal_seen_rx) = tokio::sync::oneshot::channel();
@@ -271,8 +300,20 @@ pub(crate) async fn run_daemon(
     let shutdown_agents = agents.clone();
     let shutdown_broker_cancel = broker_cancel.clone();
     let shutdown_goal_cancel = goal_cancel.clone();
+    #[cfg(windows)]
+    let shutdown_control_stop = control_stop_cancel.clone();
     let graceful_shutdown = async move {
-        shutdown.wait().await;
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = shutdown.wait() => {}
+                _ = shutdown_control_stop.cancelled() => {}
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            shutdown.wait().await;
+        }
         shutdown_workflows.begin_shutdown();
         #[cfg(target_os = "linux")]
         shutdown_agents.begin_shutdown();
@@ -306,6 +347,8 @@ pub(crate) async fn run_daemon(
     };
     // Stop advertising the endpoint as soon as its listener closes. The
     // supervisor lock remains held until all admitted work has drained.
+    #[cfg(windows)]
+    control_listener.close();
     remove_control_if_matches(&paths, &descriptor.instance_id);
     #[cfg(target_os = "linux")]
     let drain_result = {
@@ -542,14 +585,22 @@ pub(crate) fn read_verified_client_control() -> Result<DaemonClientControl> {
 pub(crate) async fn stop_daemon() -> Result<ExitCode> {
     let storage = StoragePaths::resolve()?;
     let paths = DaemonPaths::from_storage(&storage);
-    let Some(descriptor) = read_descriptor_optional(&paths)? else {
+    stop_daemon_at(&paths, TERM_GRACE, KILL_GRACE).await
+}
+
+async fn stop_daemon_at(
+    paths: &DaemonPaths,
+    term_grace: Duration,
+    kill_grace: Duration,
+) -> Result<ExitCode> {
+    let Some(descriptor) = read_descriptor_optional(paths)? else {
         eprintln!("{}", crate::output::format_daemon_not_running_line());
         return Ok(ExitCode::from(1));
     };
     match classify_descriptor_identity(&descriptor) {
         DescriptorIdentity::Exact => {}
         DescriptorIdentity::Gone => {
-            remove_control_if_matches(&paths, &descriptor.instance_id);
+            remove_control_if_matches(paths, &descriptor.instance_id);
             eprintln!("{}", crate::output::format_daemon_not_running_stale_line());
             return Ok(ExitCode::from(1));
         }
@@ -561,32 +612,134 @@ pub(crate) async fn stop_daemon() -> Result<ExitCode> {
         }
     }
 
-    signal_process(descriptor.pid, SIGTERM);
-    if wait_for_descriptor_exit(&descriptor, TERM_GRACE).await? {
-        remove_control_if_matches(&paths, &descriptor.instance_id);
-        println!("{}", crate::output::format_daemon_stopped_line());
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    // Revalidate immediately before forced termination. A stale numeric pid is
-    // never sufficient authority to send SIGKILL.
-    match classify_descriptor_identity(&descriptor) {
-        DescriptorIdentity::Exact => signal_process(descriptor.pid, SIGKILL),
-        DescriptorIdentity::Gone => {
-            remove_control_if_matches(&paths, &descriptor.instance_id);
+    #[cfg(not(windows))]
+    {
+        signal_process(descriptor.pid, SIGTERM);
+        if wait_for_descriptor_exit(&descriptor, term_grace).await? {
+            remove_control_if_matches(paths, &descriptor.instance_id);
             println!("{}", crate::output::format_daemon_stopped_line());
             return Ok(ExitCode::SUCCESS);
         }
-        DescriptorIdentity::Unverifiable(reason) => {
-            bail!("daemon did not stop after TERM and its identity became unverifiable: {reason}")
+
+        // Revalidate immediately before forced termination. A stale numeric pid is
+        // never sufficient authority to send SIGKILL.
+        match classify_descriptor_identity(&descriptor) {
+            DescriptorIdentity::Exact => signal_process(descriptor.pid, SIGKILL),
+            DescriptorIdentity::Gone => {
+                remove_control_if_matches(paths, &descriptor.instance_id);
+                println!("{}", crate::output::format_daemon_stopped_line());
+                return Ok(ExitCode::SUCCESS);
+            }
+            DescriptorIdentity::Unverifiable(reason) => {
+                bail!(
+                    "daemon did not stop after TERM and its identity became unverifiable: {reason}"
+                )
+            }
+        }
+        if !wait_for_descriptor_exit(&descriptor, kill_grace).await? {
+            bail!("daemon {} remained alive after SIGKILL", descriptor.pid);
         }
     }
-    if !wait_for_descriptor_exit(&descriptor, KILL_GRACE).await? {
-        bail!("daemon {} remained alive after SIGKILL", descriptor.pid);
+
+    #[cfg(windows)]
+    {
+        let payload = encode_stop_datagram(&descriptor.instance_id);
+        let graceful_budget = match send_loopback_datagram(paths.control_port(), &payload, None) {
+            Ok(()) => term_grace,
+            Err(error) if error.refused().is_some() => {
+                bail!(
+                    "refusing to send Windows daemon stop control datagram via {}: {error}",
+                    paths.control_port().display()
+                );
+            }
+            Err(_) => {
+                // Control port file missing or transient send error; poll briefly
+                // in case the daemon is already exiting before revalidated exact kill.
+                CONTROL_POLL.min(term_grace)
+            }
+        };
+        if wait_for_descriptor_exit(&descriptor, graceful_budget).await? {
+            remove_control_if_matches(paths, &descriptor.instance_id);
+            println!("{}", crate::output::format_daemon_stopped_line());
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        // Revalidate immediately before forced termination and kill only via the
+        // exact single-handle birth fingerprint (never a blind numeric PID kill).
+        match classify_descriptor_identity(&descriptor) {
+            DescriptorIdentity::Exact => {
+                let Some(expected_fp) = descriptor.birth_fingerprint.as_deref() else {
+                    bail!(
+                        "refusing to force-kill Windows daemon {} without a recorded birth fingerprint",
+                        descriptor.pid
+                    );
+                };
+                let _ = kill_exact_process_by_fingerprint(descriptor.pid, expected_fp);
+            }
+            DescriptorIdentity::Gone => {
+                remove_control_if_matches(paths, &descriptor.instance_id);
+                println!("{}", crate::output::format_daemon_stopped_line());
+                return Ok(ExitCode::SUCCESS);
+            }
+            DescriptorIdentity::Unverifiable(reason) => {
+                bail!(
+                    "daemon did not stop after graceful stop and its identity became unverifiable: {reason}"
+                )
+            }
+        }
+        if !wait_for_descriptor_exit(&descriptor, kill_grace).await? {
+            bail!(
+                "daemon {} remained alive after exact termination",
+                descriptor.pid
+            );
+        }
     }
-    remove_control_if_matches(&paths, &descriptor.instance_id);
+
+    remove_control_if_matches(paths, &descriptor.instance_id);
     println!("{}", crate::output::format_daemon_stopped_line());
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_stop_datagram(instance_id: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(DAEMON_STOP_PREFIX.len() + instance_id.len());
+    payload.extend_from_slice(DAEMON_STOP_PREFIX);
+    payload.extend_from_slice(instance_id.as_bytes());
+    payload
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn matches_stop_datagram(payload: &[u8], expected_instance_id: &str) -> bool {
+    let Some(raw_id) = payload.strip_prefix(DAEMON_STOP_PREFIX) else {
+        return false;
+    };
+    let Ok(candidate) = std::str::from_utf8(raw_id) else {
+        return false;
+    };
+    validate_instance_id(candidate).is_ok() && bearer_tokens_equal(candidate, expected_instance_id)
+}
+
+#[cfg(windows)]
+fn start_windows_control_listener(
+    port_path: &Path,
+    instance_id: String,
+) -> Result<(LoopbackDatagramListener, vyane_core::CancellationToken)> {
+    let parent = port_path
+        .parent()
+        .with_context(|| format!("{} has no parent", port_path.display()))?;
+    secure_directory(parent)?;
+    let stop_cancel = vyane_core::CancellationToken::new();
+    let cancel_cb = stop_cancel.clone();
+    let mut listener = LoopbackDatagramListener::new(port_path, move |payload| {
+        if matches_stop_datagram(payload, &instance_id) {
+            cancel_cb.cancel();
+        }
+    })
+    .with_context(|| format!("create daemon control listener {}", port_path.display()))?;
+    listener
+        .start()
+        .with_context(|| format!("start daemon control listener {}", port_path.display()))?;
+    Ok((listener, stop_cancel))
 }
 
 fn daemon_router(
@@ -717,12 +870,15 @@ async fn authenticated_health(descriptor: &DaemonDescriptor, token: &str) -> Res
 
 fn current_descriptor(addr: SocketAddr) -> Result<DaemonDescriptor> {
     let pid = i32::try_from(std::process::id()).context("daemon pid does not fit i32")?;
+    #[cfg(not(windows))]
     let pgid = pgid_of(pid).context("read daemon process group")?;
+    #[cfg(windows)]
+    let pgid = pid;
     let started_at = process_start_time(pid).context("read daemon process start time")?;
     let birth_fingerprint = process_birth_fingerprint(pid);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if birth_fingerprint.is_none() {
-        bail!("read daemon Linux birth fingerprint");
+        bail!("read daemon birth fingerprint");
     }
     Ok(DaemonDescriptor {
         schema: DAEMON_DESCRIPTOR_SCHEMA,
@@ -922,6 +1078,11 @@ fn acquire_control_lock(paths: &DaemonPaths) -> Result<DaemonControlLock> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod daemon control lock {}", path.display()))?;
     }
+    #[cfg(windows)]
+    {
+        make_private(&path, Some(PRIVATE_FILE_MODE))
+            .with_context(|| format!("restrict daemon control lock {}", path.display()))?;
+    }
 
     let deadline = std::time::Instant::now() + CONTROL_LOCK_BUDGET;
     loop {
@@ -996,6 +1157,7 @@ fn read_live_control(paths: &DaemonPaths) -> Result<Option<(DaemonDescriptor, St
         DescriptorIdentity::Gone => {
             let _ = std::fs::remove_file(paths.descriptor());
             let _ = std::fs::remove_file(paths.token());
+            let _ = std::fs::remove_file(paths.control_port());
             let _ = sync_directory(&paths.data_dir);
             Ok(None)
         }
@@ -1097,11 +1259,17 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .open(&temp)
         .with_context(|| format!("create {}", temp.display()))?;
     let result = (|| -> Result<()> {
+        #[cfg(windows)]
+        make_private(&temp, Some(PRIVATE_FILE_MODE))
+            .with_context(|| format!("restrict {}", temp.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("write {}", temp.display()))?;
         file.sync_all()
             .with_context(|| format!("sync {}", temp.display()))?;
         drop(file);
+        #[cfg(windows)]
+        secure_replace(&temp, path).with_context(|| format!("publish {}", path.display()))?;
+        #[cfg(not(windows))]
         std::fs::rename(&temp, path).with_context(|| format!("publish {}", path.display()))?;
         sync_directory(parent)?;
         Ok(())
@@ -1119,6 +1287,11 @@ fn secure_directory(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("chmod {}", path.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        make_private(path, Some(PRIVATE_DIR_MODE))
+            .with_context(|| format!("restrict directory {}", path.display()))?;
     }
     Ok(())
 }
@@ -1144,11 +1317,16 @@ fn open_private_log(path: &Path) -> Result<std::fs::File> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod daemon log {}", path.display()))?;
     }
+    #[cfg(windows)]
+    {
+        make_private(path, Some(PRIVATE_FILE_MODE))
+            .with_context(|| format!("restrict daemon log {}", path.display()))?;
+    }
     Ok(file)
 }
 
 fn require_owner_only(path: &Path) -> Result<()> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     #[cfg(unix)]
     {
@@ -1162,6 +1340,17 @@ fn require_owner_only(path: &Path) -> Result<()> {
             bail!("{} is not owner-only (mode {mode:o})", path.display());
         }
     }
+    #[cfg(windows)]
+    {
+        let problem = private_problem(SecureTarget::Path(path), None, true)
+            .with_context(|| format!("inspect private permissions of {}", path.display()))?;
+        if let Some(problem) = problem {
+            bail!(
+                "{} is not owner-only (Windows security descriptor problem: {problem})",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1173,7 +1362,12 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("sync directory {}", path.display()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn sync_directory(path: &Path) -> Result<()> {
+    fsync_directory(path).with_context(|| format!("sync directory {}", path.display()))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn sync_directory(_path: &Path) -> Result<()> {
     Ok(())
 }
@@ -1191,6 +1385,7 @@ fn remove_control_if_matches(paths: &DaemonPaths, instance_id: &str) {
     }
     let _ = std::fs::remove_file(paths.descriptor());
     let _ = std::fs::remove_file(paths.token());
+    let _ = std::fs::remove_file(paths.control_port());
     let _ = sync_directory(&paths.data_dir);
 }
 
@@ -1546,5 +1741,202 @@ mod tests {
         starting.kill_and_reap().await.unwrap();
 
         assert!(!crate::task::proc::pid_alive(pid));
+    }
+
+    #[test]
+    fn stop_datagram_encode_and_match_require_exact_canonical_instance_id() {
+        let encoded_a = encode_stop_datagram(INSTANCE_A);
+        assert_eq!(encoded_a, format!("stop:{INSTANCE_A}").into_bytes());
+        assert!(matches_stop_datagram(&encoded_a, INSTANCE_A));
+        assert!(!matches_stop_datagram(&encoded_a, INSTANCE_B));
+
+        for malformed in [
+            b"".as_slice(),
+            b"stop:",
+            b"stop:not-a-daemon-id",
+            b"stop:daemon:not-a-uuid",
+            b"wake:daemon:01890f3e-7b7c-7cc2-98d2-3f9a2b6c7d8e",
+            b"stop:daemon:01890f3e-7b7c-7cc2-98d2-3f9a2b6c7d8e\n",
+            b"stop:daemon:01890f3e-7b7c-7cc2-98d2-3f9a2b6c7d8e ",
+            b"stop:\xff\xfe",
+        ] {
+            assert!(
+                !matches_stop_datagram(malformed, INSTANCE_A),
+                "expected malformed stop datagram to be ignored: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_port_cleanup_respects_generation_and_clears_stale_entries() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = StoragePaths::from_data_dir(directory.path());
+        let paths = DaemonPaths::from_storage(&storage);
+        let make_desc = |instance_id: &str, pid: i32| DaemonDescriptor {
+            schema: DAEMON_DESCRIPTOR_SCHEMA,
+            instance_id: instance_id.into(),
+            pid,
+            pgid: pid,
+            started_at: Utc::now(),
+            birth_fingerprint: Some(format!("birth-{pid}")),
+            addr: "127.0.0.1:9722".parse().unwrap(),
+        };
+
+        // Old generation cleanup must not delete a newer generation's control port.
+        let old = make_desc(INSTANCE_A, 101);
+        let new = make_desc(INSTANCE_B, 202);
+        publish_control(&paths, &"a".repeat(64), &old).unwrap();
+        publish_control(&paths, &"b".repeat(64), &new).unwrap();
+        write_private_atomic(&paths.control_port(), b"port-new").unwrap();
+        remove_control_if_matches(&paths, &old.instance_id);
+        assert!(paths.control_port().exists());
+
+        // Matching generation cleanup removes descriptor, token, and control port.
+        remove_control_if_matches(&paths, &new.instance_id);
+        assert!(!paths.descriptor().exists());
+        assert!(!paths.token().exists());
+        assert!(!paths.control_port().exists());
+
+        // Stale cleanup on dead PID removes control port alongside descriptor and token.
+        #[cfg(any(unix, windows))]
+        {
+            let stale = make_desc(INSTANCE_A, 2_000_000_000);
+            publish_control(&paths, &"a".repeat(64), &stale).unwrap();
+            write_private_atomic(&paths.control_port(), b"port-stale").unwrap();
+            assert!(read_live_control(&paths).unwrap().is_none());
+            assert!(!paths.descriptor().exists());
+            assert!(!paths.token().exists());
+            assert!(!paths.control_port().exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_loopback_control_listener_triggers_shutdown_only_on_matching_instance_id() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = StoragePaths::from_data_dir(directory.path());
+        let paths = DaemonPaths::from_storage(&storage);
+
+        let (mut listener, stop_cancel) =
+            start_windows_control_listener(&paths.control_port(), INSTANCE_A.to_string()).unwrap();
+        assert!(listener.port().is_some());
+        assert!(paths.control_port().exists());
+        assert_eq!(
+            private_problem(SecureTarget::Path(&paths.control_port()), None, true).unwrap(),
+            None
+        );
+
+        // Malformed payload and mismatched instance id must be ignored.
+        send_loopback_datagram(paths.control_port(), b"malformed", None).unwrap();
+        send_loopback_datagram(
+            paths.control_port(),
+            &encode_stop_datagram(INSTANCE_B),
+            None,
+        )
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), stop_cancel.cancelled())
+                .await
+                .is_err(),
+            "wrong instance_id or malformed datagram must not trigger shutdown"
+        );
+        assert!(!stop_cancel.is_cancelled());
+
+        // Matching instance id triggers shutdown promptly.
+        send_loopback_datagram(
+            paths.control_port(),
+            &encode_stop_datagram(INSTANCE_A),
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stop_cancel.cancelled())
+            .await
+            .expect("matching stop datagram must trigger shutdown");
+        assert!(stop_cancel.is_cancelled());
+
+        listener.close();
+        assert!(listener.port().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_files_and_directory_are_private_via_securefile() {
+        let directory = crate::test_support::private_tempdir();
+        let data_dir = directory.path().join("daemon-data");
+        let storage = StoragePaths::from_data_dir(&data_dir);
+        let paths = DaemonPaths::from_storage(&storage);
+
+        let descriptor = current_descriptor("127.0.0.1:9722".parse().unwrap()).unwrap();
+        assert!(
+            descriptor
+                .birth_fingerprint
+                .as_deref()
+                .is_some_and(|fp| fp.starts_with("windows:"))
+        );
+        assert_eq!(
+            classify_descriptor_identity(&descriptor),
+            DescriptorIdentity::Exact
+        );
+
+        let token = generate_bearer_token().unwrap();
+        publish_control(&paths, &token, &descriptor).unwrap();
+        let log = open_private_log(&paths.log()).unwrap();
+        drop(log);
+        sync_directory(&data_dir).unwrap();
+
+        for target in [
+            data_dir.as_path(),
+            paths.descriptor().as_path(),
+            paths.token().as_path(),
+            paths.log().as_path(),
+            paths.control_lock().as_path(),
+        ] {
+            assert_eq!(
+                private_problem(SecureTarget::Path(target), None, true).unwrap(),
+                None,
+                "expected Windows securefile privacy on {}",
+                target.display()
+            );
+            require_owner_only(target).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stop_daemon_falls_back_to_exact_fingerprint_kill_and_cleans_control() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = StoragePaths::from_data_dir(directory.path());
+        let paths = DaemonPaths::from_storage(&storage);
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let started_at = process_start_time(pid).unwrap();
+        let birth_fingerprint = process_birth_fingerprint(pid).unwrap();
+        let descriptor = DaemonDescriptor {
+            schema: DAEMON_DESCRIPTOR_SCHEMA,
+            instance_id: INSTANCE_A.into(),
+            pid,
+            pgid: pid,
+            started_at,
+            birth_fingerprint: Some(birth_fingerprint),
+            addr: "127.0.0.1:9722".parse().unwrap(),
+        };
+        publish_control(&paths, &generate_bearer_token().unwrap(), &descriptor).unwrap();
+
+        let code = stop_daemon_at(&paths, Duration::from_millis(150), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let _ = child.wait();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!crate::task::proc::pid_alive(pid));
+        assert!(!paths.descriptor().exists());
+        assert!(!paths.token().exists());
+        assert!(!paths.control_port().exists());
     }
 }
