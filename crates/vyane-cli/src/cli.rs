@@ -1222,6 +1222,12 @@ pub struct HistoryArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+    /// Read monthly history-archive files together with the live ledger.
+    #[arg(long, conflicts_with = "outcomes")]
+    pub include_archives: bool,
+    /// Show read-only unit-price provenance for each listed run.
+    #[arg(long, conflicts_with_all = ["stats", "outcomes"])]
+    pub provenance: bool,
 }
 
 #[derive(Debug, Args)]
