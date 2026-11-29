@@ -1,46 +1,46 @@
 {
   "schema_version": 1,
   "source": "README.md",
-  "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834",
-  "implementation_baseline": "fe4394190c0cc0497b916337e7c4b404cd162b51",
+  "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b",
+  "implementation_baseline": "a409e8916ad8937334b83a28d7903721e1b78805",
   "workspace_version": "0.1.0",
-  "updated": "2026-10-15",
+  "updated": "2026-11-29",
   "scope": "complete_readme",
   "locales": {
     "README.de.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.es.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.fr.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.ja.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.ko.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.pt-BR.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     },
     "README.zh-CN.md": {
       "status": "machine_assisted_draft",
       "native_human_review": "pending",
-      "source_sha256": "967a14d3f460b1ac19fd4e2de1530d46d98eb43f894ceb2984a8db95fdd2b834"
+      "source_sha256": "240583895e1bd64293f5c5b42d120c3c601fa13afd8967ad9b72162230f0292b"
     }
   },
   "meaning": "Hashes detect source drift only. They do not certify semantic accuracy or native-speaker review."

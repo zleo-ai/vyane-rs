@@ -1,3 +1,5 @@
+![Vyane — オープンソース・マルチモデルルーティングエンジン](assets/readme-hero.webp)
+
 # Vyane
 
 **1 つの Rust CLI からコーディングエージェントとモデル API を実行。**
@@ -6,7 +8,7 @@
 
 複数のコーディングエージェントやモデル提供元を使う開発者向けです。実行先に名前を付け、1 つまたは複数の実行先にタスクを送り、結果と試行履歴をまとめて残せます。コーディングには Claude Code や Codex CLI を使い、テキスト応答にはモデル API を直接呼び出せます。
 
-> **開発初期段階です。** 現在はソースからのインストールのみで、API は不安定です。未完成・未実装の機能があります。ネイティブセッションの再開と再起動後の自動再実行は未完成です。[現在の制約](docs/PROJECT-STATUS.md)を確認してください。
+> **開発初期段階です。** 18 クレートの Rust ワークスペース（`0.1.0`、MSRV Rust 1.88、MIT OR Apache-2.0）からのソースインストールのみで、API は不安定です。一部機能は部分実装、未接続のライブラリモジュール、または未実装のままです。ネイティブセッションの再開と再起動後の自動再実行は未完成です。[現在の制約](docs/PROJECT-STATUS.md)を確認してください。
 
 ## 動作を見る
 
@@ -29,7 +31,7 @@ failover: fixture: review-model; recorded attempts=2
 
 ## クイックスタート
 
-**1. ソースからインストール。** stable Rust/Cargo（Rust 1.88 以上）と C/C++ ビルドツールが必要です。CI 対象は Linux と macOS です。Windows 対応は表明していません。
+**1. ソースからインストール。** stable Rust/Cargo（Rust 1.88 以上）と C/C++ ビルドツールが必要です。CI は Linux、macOS、Windows のビルドとテストを検証します。Windows では [MSVC の設定と機能境界](docs/WINDOWS.md)を確認してください。Windows での全機能同等は表明していません。
 
 ```sh
 git clone https://github.com/zleo-ai/vyane-rs.git
@@ -54,19 +56,34 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ## 現在使える機能
 
-| ソースで利用できる機能 | 制約 |
+### CLI 接続済みのアクティブランタイム
+
+| CLI および接続済みランタイムで利用できる機能 | 制約 |
 | --- | --- |
-| 単一実行、同時送信、明示的フェイルオーバー、ストリーミング | 直接 HTTP はモデルのテキストを返します。ローカルファイルの添付やシェルツールは提供しません。 |
-| Claude Code と Codex CLI のアダプター | CLI 子プロセス経由であり、Codex App Server RPC や Claude Agent SDK の直接統合ではありません。CLI とアクセス手段は各自で用意し、サンドボックスの適用はハーネスに委ねます。 |
-| プロファイルに基づくルーティングとローカル実行履歴 | 設定に従うルーティングであり、回答品質は保証しません。 |
-| CLI、REST、MCP の入口 | 利用できる操作は入口ごとに異なります。[CLI ガイド](docs/CLI-GUIDE.md)を参照してください。 |
+| 単一実行、同時送信、明示的フェイルオーバー、ストリーミング（`dispatch`、`broadcast`、`--stream`） | 直接 HTTP はモデルのテキストを返します。ローカルファイルの添付やシェルツールは提供しません。カーネルのリトライ・活性監視制御（`Dispatcher::dispatch_with_options`）やサービス層の呼び出し元除外・リトライ分類補助はオプトインの Rust API であり、既定の CLI 実行動作は変更しません。 |
+| Claude Code と Codex CLI のアダプターおよび BatBadBut 対策付き起動 | CLI 子プロセス経由であり、Codex App Server RPC や Claude Agent SDK の直接統合ではありません。探索と起動は `vyane_core::binaries` に委譲されます（Windows で起動可能な `PATHEXT` を検証し、スクリプトホストや暗黙の現在ディレクトリ一致を防ぎ、純転送 `.cmd`/`.bat` シムを直接展開し、危険なバッチ起動を起動前に拒否します）。CLI とアクセス手段は各自で用意し、サンドボックスの適用はハーネスに委ねます。 |
+| プロファイルに基づくルーティング、ローカル実行履歴、アーカイブ、単価出典表示 | `route`、`check`、`history`（`--stats`、`--outcomes`、`--include-archives`、`--provenance`）、`archive`（月次 `.jsonl.gz` ローテーション）、`export`、`clean`、`feedback`。設定に従うルーティングであり回答品質は保証しません。`--provenance` は読み取り専用で、保存済みの `cost_usd` は変更しません。 |
+| Windows プロセスツリー管理、`localipc` デーモン停止、`securefile` 権限保護 | Windows では、ハーネス起動と `vyane goal verify`（`cmd:` 検証）が `JobObject` プロセスツリー（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）と大文字小文字非区別の `EnvPolicy` 環境洗浄で実行されます。`vyane task` は Windows PID 起動時刻フィンガープリントと単一ハンドル厳密終了を使います。`vyane daemon start`/`stop` は認証付きループバックデータグラム IPC（`vyane_core::localipc`）による安全停止とフィンガープリント代替終了を行います。セッション保存（`FsSessionStore`）、デーモン制御ファイル、SQLite ストア（`vyane-task`、`vyane-message`、`vyane-agent`、`vyane-goal`）は `vyane_core::securefile` で非公開 DACL とシンボリックリンク/ジャンクション非追跡を強制します。Linux の固定作業ディレクトリ記述子や Bubblewrap ネイティブサンドボックスを含む完全な Windows 同等は表明していません。[Windows の制約](docs/WINDOWS.md)を参照してください。 |
+| CLI、REST、MCP とローカルワークフロー・目標・受信箱の入口 | `vyane serve`（Bearer 認証ループバック REST）、`vyane mcp`（12 の stdio ツール）と `vyane mcp-smoke`、`vyane daemon`、`vyane workflow`、`vyane goal`、`vyane a2a`（ローカル SQLite 受信箱）、`vyane presence`、`vyane waiting`、`vyane liveness sandbox-orphans`、`vyane acp`（固定応答 stdio スタブ）。利用できる操作は入口ごとに異なります。[CLI ガイド](docs/CLI-GUIDE.md)を参照してください。 |
+
+### 明示構成アダプターと未接続ライブラリモジュール
+
+以下の機能は 18 クレートの Rust ワークスペースに統合・コンパイル・単体テスト済みですが、**そのまま使える CLI コマンドや自動ルーティングプールではありません**：
+
+| クレート / モジュール | ライブラリ機能と接続境界 |
+| --- | --- |
+| `vyane-harness` + `vyane-service::AssemblerFactory::make_explicit` | 呼び出し側が明示的に構築する CLI アダプター：`GrokBuildHarness`（git 作業ツリー外の非公開一時 UTF-8 LF プロンプト転送、`Write`/`Full` 時の `--always-approve`、`ReadOnly` の起動前拒否を含む Windows ネイティブ対応）、`CursorCliHarness`、`KimiCodeHarness`、`OpencodeHarness`、`CodebuddyHarness`、`AgyHarness`（Linux Bubblewrap 読み取り専用ビュー限定）、`GenericCliHarness`。既定の CLI プロファイル、`route`、`auto` 実行、フェイルオーバー、ブロードキャストプールには含まれません。 |
+| `vyane-router::{dag, decompose}` | Kahn 法による依存ウェーブ分割、タスク分解 JSON パーサー、統合プロンプト生成。未接続のライブラリのみで、`vyane route`、ワークフロー、CLI からは呼ばれません。 |
+| `vyane-ledger::{audit, directory_lock}` | owner 分離・リンク非追跡の JSONL 監査ログ（実行・セキュリティスキャン・デバイスイベント）と `fs4` チェックアウト書き込みロック。未接続のライブラリのみで、CLI、デーモン、`JsonlLedger` からは呼ばれません。 |
+| `vyane-quota::{quota_equiv, subscription_fee, refresh_failures}` | ローカルクォータ標本と API 相当 USD ウィンドウ推計台帳、サブスクリプション料金の期間按分、連続更新失敗トラッカー。未接続のライブラリのみで、`vyane quota-snapshot`、ルーティング、コスト集計、CLI からは呼ばれません。 |
+| `vyane-config::{profile_writer, profile_activation, init_template, security, policy}` | SHA-256 楽観的排他制御付き TOML プロファイル原子書き込み（`.bak-*` バックアップと `securefile` 原子置換）、4 層アクティベーション計画、初期設定テンプレート生成、線形時間のプロンプト/秘密情報スキャン・マスク、fail-closed な JSON ポリシールールエンジン（`ceiling ∩ role`）。未接続のライブラリのみで、`vyane-service` や CLI には未接続です。 |
 
 常駐実行、永続ワークフロー、ローカル目標管理は発展途上です。ネイティブ実行は毎回新規でセッションを持ちません。ネイティブの承認・セッション再開と再起動後の自動再実行は未対応です。owner フィールドとループバック認証は、悪意ある同一ユーザーや複数ユーザー間の分離を提供しません。これらを利用する前に[状況と制限](docs/PROJECT-STATUS.md)を確認してください。
 
 ## 詳しく知る
 
-- [アーキテクチャと実行先モデル](docs/ARCHITECTURE.md) · [設定リファレンス](profiles.example.toml) · [CLI・REST・MCP ガイド](docs/CLI-GUIDE.md)
-- [機能一覧と再現可能な証拠](docs/PROJECT-STATUS.md#relationship-to-python-vyane) · [ロードマップ](docs/ROADMAP.md)
+- [ドキュメントサイト](https://docs.zleo.ai/vyane/open-source) · [アーキテクチャと実行先モデル](docs/ARCHITECTURE.md) · [設定リファレンス](profiles.example.toml) · [CLI・REST・MCP ガイド](docs/CLI-GUIDE.md)
+- [Windows ビルドと制約](docs/WINDOWS.md) · [機能一覧と再現可能な証拠](docs/PROJECT-STATUS.md#relationship-to-python-vyane) · [ロードマップ](docs/ROADMAP.md)
 - [変更履歴](docs/CHANGELOG.md) · [バージョンとリリース方針](docs/RELEASING.md)
 
 <details>
@@ -80,7 +97,7 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ## 貢献と問い合わせ
 
-例を試す、再現可能な不具合を報告する、翻訳を改善する、既知の機能不足を補う、といった貢献を歓迎します。[Issues](https://github.com/zleo-ai/vyane-rs/issues) と[進行中の PR](https://github.com/zleo-ai/vyane-rs/pulls)を確認し、[CONTRIBUTING.md](CONTRIBUTING.md)を読んでください。ソースのリビジョンと機密情報を除いた出力を添え、キー、非公開プロンプト、個人のパスは含めないでください。脆弱性は [SECURITY.md](SECURITY.md) に従って報告してください。
+例を試す、再現可能な不具合を報告する、翻訳を改善する、既知の機能不足を補う、といった貢献を歓迎します。[Issues](https://github.com/zleo-ai/vyane-rs/issues) と[進行中の PR](https://github.com/zleo-ai/vyane-rs/pulls)を確認し、[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) を読んでください。ソースのリビジョンと機密情報を除いた出力を添え、キー、非公開プロンプト、個人のパスは含めないでください。脆弱性は [SECURITY.md](SECURITY.md) に従って報告してください。
 
 ## ライセンス
 
@@ -88,4 +105,4 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ---
 
-ソース基準：`fe43941` · ワークスペース：`0.1.0` · 更新：2026-10-15。英語版が正本です。本訳は機械支援による草稿で、母語話者による確認待ちです。[翻訳範囲と確認状況](docs/TRANSLATING.md)を参照してください。ロードマップの節目は公開済みリリースを意味しません。
+ソース基準：`a409e89` · ワークスペース：`0.1.0`（18 クレート、MSRV Rust 1.88） · 更新：2026-11-29。英語版が正本です。本訳は機械支援による草稿で、母語話者による確認待ちです。[翻訳範囲と確認状況](docs/TRANSLATING.md)を参照してください。ロードマップの節目は公開済みリリースを意味しません。
