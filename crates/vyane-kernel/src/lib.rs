@@ -47,8 +47,8 @@ pub use capability::{
 pub use collab::{RoundOutcome, RoundRecord};
 pub use digest::task_digest;
 pub use dispatch::{
-    DispatchOutcome, DispatchPersistence, Dispatcher, PersistenceStep, PreparedDispatch,
-    StreamDispatchEvent,
+    DispatchExecutionOptions, DispatchOutcome, DispatchPersistence, Dispatcher, PersistenceStep,
+    PreparedDispatch, StreamDispatchEvent, classify_vyane_error_for_retry,
 };
 pub use executor::{Executor, ExecutorFactory};
 pub use retry_policy::{
