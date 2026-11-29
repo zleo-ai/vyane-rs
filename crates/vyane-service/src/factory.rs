@@ -15,7 +15,10 @@ use vyane_core::{
     HarnessExecutionContext, HarnessJob, HarnessKind, HarnessOutcome, HarnessStreamEvent, Protocol,
     Result, VyaneError,
 };
-use vyane_harness::{ClaudeCodeHarness, CodexCliHarness};
+use vyane_harness::{
+    AgyHarness, ClaudeCodeHarness, CodebuddyHarness, CodexCliHarness, CursorCliHarness,
+    GrokBuildHarness, KimiCodeHarness, OpencodeHarness,
+};
 use vyane_kernel::{CapabilityManifest, Executor, ExecutorFactory, IsolationStrength};
 use vyane_protocol::{
     AnthropicMessagesClient, ClientOptions, OpenAiChatClient, OpenAiResponsesClient, RetryConfig,
@@ -30,6 +33,96 @@ pub struct AssemblerFactory {
 impl AssemblerFactory {
     pub fn new(config: ResolvedConfig) -> Self {
         Self { config }
+    }
+
+    /// Whether `bound` is supported by the explicit-only assembly seam
+    /// (built-in matrix plus the 6 explicit-only CLI harnesses).
+    #[must_use]
+    pub fn supports_explicit_target(bound: &BoundTarget) -> bool {
+        validate_explicit_assembler_combo(
+            bound.transport,
+            bound.target.protocol,
+            bound.target.harness.as_ref(),
+        )
+        .is_ok()
+    }
+
+    /// Capability manifest for targets assembled through [`Self::make_explicit`].
+    ///
+    /// `agy` is strictly read-only and stays `chat_only`; the other explicit CLI
+    /// adapters and built-in local CLI harnesses declare adapter-delegated local
+    /// workdir editing. Invalid or non-CLI targets stay `chat_only`.
+    #[must_use]
+    pub fn explicit_capability_manifest(&self, bound: &BoundTarget) -> CapabilityManifest {
+        if validate_explicit_assembler_combo(
+            bound.transport,
+            bound.target.protocol,
+            bound.target.harness.as_ref(),
+        )
+        .is_err()
+        {
+            return CapabilityManifest::chat_only();
+        }
+        match (bound.transport, bound.target.harness.as_ref()) {
+            (AdapterTransport::CliWrap, Some(kind)) if kind.as_str() == "agy" => {
+                CapabilityManifest::chat_only()
+            }
+            (AdapterTransport::CliWrap, Some(kind)) if kind.is_supported_cli() => {
+                CapabilityManifest::local_workdir_editing(IsolationStrength::AdapterDelegated)
+            }
+            _ => CapabilityManifest::chat_only(),
+        }
+    }
+
+    /// Assemble an [`Executor`] for an explicitly selected target, including
+    /// the 6 explicit-only CLI adapters (`opencode`, `cursor-cli`, `grok-build`,
+    /// `kimi-code`, `codebuddy`, and `agy`).
+    ///
+    /// Automatic routing, failover, and broadcast keep using the narrower
+    /// [`ExecutorFactory::make`] seam and never call this method.
+    pub fn make_explicit(&self, bound: &BoundTarget) -> Result<Executor> {
+        validate_explicit_assembler_combo(
+            bound.transport,
+            bound.target.protocol,
+            bound.target.harness.as_ref(),
+        )
+        .map_err(assembler_support_error)?;
+
+        match bound.transport {
+            AdapterTransport::DirectHttp => {
+                let client = direct_http_client(bound)?;
+                Ok(Executor::Chat(client))
+            }
+            AdapterTransport::CliWrap => {
+                let Some(harness_kind) = bound.target.harness.as_ref() else {
+                    return Err(assembler_support_error(
+                        AssemblerSupportError::HarnessRequired,
+                    ));
+                };
+                if harness_kind.is_builtin_pool() {
+                    return self.make(bound);
+                }
+                let env = match bound.endpoint {
+                    Some(_)
+                        if self
+                            .config
+                            .providers
+                            .get(bound.target.provider.as_str())
+                            .is_ok() =>
+                    {
+                        self.config.env_policy_for(bound)?.unwrap_or_default()
+                    }
+                    _ => EnvPolicy::default(),
+                };
+                let harness = explicit_harness(harness_kind)?;
+                Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
+                    harness, env,
+                ))))
+            }
+            _ => Err(assembler_support_error(
+                AssemblerSupportError::UnsupportedTransport,
+            )),
+        }
     }
 }
 
@@ -88,6 +181,32 @@ pub(crate) fn validate_assembler_combo(
         }
         (AdapterTransport::CliWrap, Some(_), _) => Err(AssemblerSupportError::UnsupportedProtocol),
         _ => Err(AssemblerSupportError::UnsupportedTransport),
+    }
+}
+
+/// Explicit-only support matrix used by [`AssemblerFactory::make_explicit`] and
+/// [`AssemblerFactory::explicit_capability_manifest`].
+///
+/// Accepts everything [`validate_assembler_combo`] accepts plus explicit-only
+/// CLI harnesses (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`,
+/// `codebuddy`, `agy`). Unknown harnesses fail with
+/// [`AssemblerSupportError::UnsupportedHarness`].
+pub(crate) fn validate_explicit_assembler_combo(
+    transport: AdapterTransport,
+    protocol: Protocol,
+    harness: Option<&HarnessKind>,
+) -> std::result::Result<(), AssemblerSupportError> {
+    match validate_assembler_combo(transport, protocol, harness) {
+        Ok(()) => Ok(()),
+        Err(AssemblerSupportError::UnsupportedHarness)
+            if matches!(
+                (transport, harness),
+                (AdapterTransport::CliWrap, Some(kind)) if kind.is_explicit_only()
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -309,6 +428,24 @@ fn concrete_harness(kind: HarnessKind) -> Result<Arc<dyn Harness>> {
             ErrorKind::Unsupported,
             format!("unsupported CLI harness `{kind}`"),
         )),
+    }
+}
+
+fn explicit_harness(kind: &HarnessKind) -> Result<Arc<dyn Harness>> {
+    match kind {
+        HarnessKind::OpenCode => Ok(Arc::new(OpencodeHarness::new())),
+        HarnessKind::Other(name) => match name.as_str() {
+            "opencode" => Ok(Arc::new(OpencodeHarness::new())),
+            "cursor-cli" => Ok(Arc::new(CursorCliHarness::new())),
+            "grok-build" => Ok(Arc::new(GrokBuildHarness::new())),
+            "kimi-code" => Ok(Arc::new(KimiCodeHarness::new())),
+            "codebuddy" => Ok(Arc::new(CodebuddyHarness::new())),
+            "agy" => Ok(Arc::new(AgyHarness::new())),
+            _ => Err(assembler_support_error(
+                AssemblerSupportError::UnsupportedHarness,
+            )),
+        },
+        HarnessKind::ClaudeCode | HarnessKind::CodexCli => concrete_harness(kind.clone()),
     }
 }
 
@@ -822,5 +959,172 @@ mod tests {
             Some("kept")
         );
         assert!(!env.inject.contains_key("CALLER_ONLY"));
+    }
+
+    #[test]
+    fn make_explicit_constructs_all_six_explicit_adapters_while_default_make_rejects_them() {
+        let mut providers = vyane_provider::ProviderRegistry::new();
+        let mut env_inject = std::collections::BTreeMap::new();
+        env_inject.insert(
+            "TEST_PROVIDER_BASE_URL".to_owned(),
+            vyane_provider::EnvInjectSource::BaseUrl,
+        );
+        providers.insert(
+            "test",
+            vyane_provider::Provider {
+                base_url: "https://provider.example/v1".to_owned(),
+                api_key_env: None,
+                auth_style: AuthStyle::Bearer,
+                protocol: Protocol::OpenaiResponses,
+                default_model: Some(ModelId::new("model")),
+                extra: Default::default(),
+                env_inject,
+            },
+        );
+        let config = ResolvedConfig {
+            providers,
+            ..ResolvedConfig::default()
+        };
+        let factory = AssemblerFactory::new(config);
+
+        let cases = [
+            (HarnessKind::OpenCode, "opencode"),
+            (HarnessKind::Other("opencode".into()), "opencode"),
+            (HarnessKind::Other("cursor-cli".into()), "cursor-cli"),
+            (HarnessKind::Other("grok-build".into()), "grok-build"),
+            (HarnessKind::Other("kimi-code".into()), "kimi-code"),
+            (HarnessKind::Other("codebuddy".into()), "codebuddy"),
+            (HarnessKind::Other("agy".into()), "agy"),
+        ];
+
+        for (kind, expected_token) in cases {
+            // 1. Default `make` MUST still refuse every explicit-only harness.
+            let bound_no_ep = bound_target(
+                AdapterTransport::CliWrap,
+                Some(kind.clone()),
+                Protocol::OpenaiResponses,
+            );
+            assert_eq!(
+                factory.make(&bound_no_ep).err().unwrap().kind,
+                ErrorKind::Unsupported,
+                "default make must reject {expected_token}"
+            );
+
+            // 2. Explicit seam supports and builds with `endpoint: None`.
+            assert!(AssemblerFactory::supports_explicit_target(&bound_no_ep));
+            let Executor::Agent(agent_no_ep) = factory.make_explicit(&bound_no_ep).unwrap() else {
+                panic!("expected agent executor for {expected_token}");
+            };
+            assert_eq!(agent_no_ep.kind().as_str(), expected_token);
+
+            // 3. Explicit seam also builds with `endpoint: Some(...)` and provider env policy.
+            let bound_with_ep = endpoint_bound_target(
+                AdapterTransport::CliWrap,
+                Some(kind.clone()),
+                Protocol::OpenaiResponses,
+                "https://provider.example/v1",
+            );
+            let Executor::Agent(agent_with_ep) = factory.make_explicit(&bound_with_ep).unwrap()
+            else {
+                panic!("expected agent executor with endpoint for {expected_token}");
+            };
+            assert_eq!(agent_with_ep.kind().as_str(), expected_token);
+        }
+    }
+
+    #[test]
+    fn explicit_capability_manifest_keeps_agy_chat_only_and_others_local_editing() {
+        let factory = AssemblerFactory::new(ResolvedConfig::default());
+
+        // `agy` is strictly read-only -> chat_only.
+        let agy_bound = bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::Other("agy".into())),
+            Protocol::OpenaiResponses,
+        );
+        assert_eq!(
+            factory.explicit_capability_manifest(&agy_bound),
+            CapabilityManifest::chat_only()
+        );
+
+        // Other 5 explicit adapters + OpenCode + built-ins -> local_workdir_editing.
+        for (kind, protocol) in [
+            (HarnessKind::ClaudeCode, Protocol::AnthropicMessages),
+            (HarnessKind::CodexCli, Protocol::OpenaiResponses),
+            (HarnessKind::OpenCode, Protocol::OpenaiChat),
+            (HarnessKind::Other("opencode".into()), Protocol::OpenaiChat),
+            (
+                HarnessKind::Other("cursor-cli".into()),
+                Protocol::OpenaiResponses,
+            ),
+            (
+                HarnessKind::Other("grok-build".into()),
+                Protocol::OpenaiResponses,
+            ),
+            (
+                HarnessKind::Other("kimi-code".into()),
+                Protocol::OpenaiResponses,
+            ),
+            (
+                HarnessKind::Other("codebuddy".into()),
+                Protocol::OpenaiResponses,
+            ),
+        ] {
+            let bound = bound_target(AdapterTransport::CliWrap, Some(kind.clone()), protocol);
+            assert_eq!(
+                factory.explicit_capability_manifest(&bound),
+                CapabilityManifest::local_workdir_editing(IsolationStrength::AdapterDelegated),
+                "unexpected explicit manifest for {}",
+                kind.as_str()
+            );
+        }
+
+        // Unknown harness and DirectHttp stay chat_only.
+        let unknown = bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::Other("unknown-cli".into())),
+            Protocol::OpenaiChat,
+        );
+        assert!(!AssemblerFactory::supports_explicit_target(&unknown));
+        assert_eq!(
+            factory.explicit_capability_manifest(&unknown),
+            CapabilityManifest::chat_only()
+        );
+        assert_eq!(
+            factory.explicit_capability_manifest(&bound_target(
+                AdapterTransport::DirectHttp,
+                None,
+                Protocol::OpenaiChat,
+            )),
+            CapabilityManifest::chat_only()
+        );
+    }
+
+    #[test]
+    fn make_explicit_unknown_harness_error_is_static_and_redacted() {
+        let factory = AssemblerFactory::new(ResolvedConfig::default());
+        let mut bound = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::Other("TEST_EXPLICIT_HARNESS_CANARY".into())),
+            Protocol::OpenaiResponses,
+            "https://TEST_EXPLICIT_ENDPOINT_CANARY.invalid",
+        );
+        bound.target.provider = ProviderId::new("TEST_EXPLICIT_PROVIDER_CANARY");
+
+        let error = factory.make_explicit(&bound).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(
+            error.message,
+            "CLI harness is not supported by this assembler"
+        );
+        let diagnostic = format!("{error:?} {error}");
+        for canary in [
+            "TEST_FACTORY_SECRET_CANARY",
+            "TEST_EXPLICIT_HARNESS_CANARY",
+            "TEST_EXPLICIT_ENDPOINT_CANARY",
+            "TEST_EXPLICIT_PROVIDER_CANARY",
+        ] {
+            assert!(!diagnostic.contains(canary));
+        }
     }
 }

@@ -181,6 +181,16 @@ pub fn route_task(config: &ResolvedConfig, params: RouteParams) -> Result<RouteR
         }
     }
 
+    // Explicit-only CLI harnesses (`opencode`, `cursor-cli`, `grok-build`,
+    // `kimi-code`, `codebuddy`, `agy`) are never admitted into automatic
+    // routing pools.
+    candidates.retain(|(_, patch)| !profile_uses_explicit_only_harness(patch));
+    if candidates.is_empty() {
+        bail!(
+            "no eligible auto-routing candidate profiles remain after excluding explicit-only harnesses"
+        );
+    }
+
     // A profile without a provider cannot resolve into an executable target
     // and cannot produce a provider-truthful RouteDecision. Exclude it before
     // building the keyed preference table so every possible decision carries
@@ -534,6 +544,13 @@ pub fn resolve_auto_route_candidate_chains(
     } else {
         params.candidate_profiles.clone()
     };
+    names.retain(|name| {
+        loaded
+            .config
+            .profiles
+            .get(name)
+            .is_some_and(|patch| !profile_uses_explicit_only_harness(patch))
+    });
     if !params.allow_frontier {
         names.retain(|name| {
             loaded
@@ -589,8 +606,14 @@ pub fn replay_recorded_auto_chain(
     Ok(chain)
 }
 
-/// Enforce the frontier guard across the selected profile's resolved failover
+/// Enforce the explicit-only harness guard (always) and the frontier guard
+/// (when frontier is disabled) across the selected profile's resolved failover
 /// chain while preserving each leg's provenance.
+///
+/// Explicit-only harnesses (`opencode`, `cursor-cli`, `grok-build`,
+/// `kimi-code`, `codebuddy`, `agy`) are always excluded from automatic routes:
+/// an explicit-only primary is rejected and explicit-only failover legs are
+/// dropped even when `allow_frontier` is `true`.
 ///
 /// Policy when frontier is disabled:
 ///
@@ -610,8 +633,30 @@ fn guard_route_chain(
     chain: Vec<BoundTarget>,
     allow_frontier: bool,
 ) -> Result<Vec<BoundTarget>> {
+    let chain_len = chain.len();
+    let mut resolved = chain.into_iter();
+    let primary = resolved.next().ok_or_else(|| {
+        anyhow::anyhow!("selected profile `{profile}` resolved to an empty chain")
+    })?;
+    if loaded
+        .config
+        .profiles
+        .get(profile)
+        .is_some_and(profile_uses_explicit_only_harness)
+        || bound_uses_explicit_only_harness(&primary)
+    {
+        bail!("automatic routing cannot select explicit-only harness profile `{profile}`");
+    }
+
     if allow_frontier {
-        return Ok(chain);
+        let mut guarded = Vec::with_capacity(chain_len);
+        guarded.push(primary);
+        for bound in resolved {
+            if !bound_uses_explicit_only_harness(&bound) {
+                guarded.push(bound);
+            }
+        }
+        return Ok(guarded);
     }
 
     let patch = loaded
@@ -624,28 +669,29 @@ fn guard_route_chain(
     }
 
     let failover = patch.failover.as_deref().unwrap_or_default();
-    if chain.len() != failover.len() + 1 {
+    if chain_len != failover.len() + 1 {
         bail!(
             "resolved profile `{profile}` produced {} targets for {} declared failover legs",
-            chain.len(),
+            chain_len,
             failover.len()
         );
     }
 
-    let mut resolved = chain.into_iter();
-    let primary = resolved.next().ok_or_else(|| {
-        anyhow::anyhow!("selected profile `{profile}` resolved to an empty chain")
-    })?;
     let mut guarded = Vec::with_capacity(failover.len() + 1);
     guarded.push(primary);
 
     for (element, bound) in failover.iter().zip(resolved) {
+        if bound_uses_explicit_only_harness(&bound) {
+            continue;
+        }
         match element {
             RawFailoverElement::ProfileName(name) => {
                 let failover_patch = loaded.config.profiles.get(name).ok_or_else(|| {
                     anyhow::anyhow!("profile `{profile}` names unknown failover profile `{name}`")
                 })?;
-                if !profile_is_frontier(failover_patch) {
+                if !profile_uses_explicit_only_harness(failover_patch)
+                    && !profile_is_frontier(failover_patch)
+                {
                     guarded.push(bound);
                 }
             }
@@ -664,6 +710,21 @@ fn guard_route_chain(
     }
 
     Ok(guarded)
+}
+
+fn profile_uses_explicit_only_harness(patch: &vyane_config::ProfilePatch) -> bool {
+    patch
+        .harness
+        .as_deref()
+        .is_some_and(|raw| vyane_core::HarnessKind::from(raw).is_explicit_only())
+}
+
+fn bound_uses_explicit_only_harness(bound: &BoundTarget) -> bool {
+    bound
+        .target
+        .harness
+        .as_ref()
+        .is_some_and(vyane_core::HarnessKind::is_explicit_only)
 }
 
 fn profile_is_frontier(patch: &vyane_config::ProfilePatch) -> bool {
@@ -1936,5 +1997,184 @@ tier = "economy"
         assert!(home_for_quota_snapshot(true, Some(home), Some(OsStr::new(""))).is_none());
         assert!(home_for_quota_snapshot(false, None, Some(profile)).is_none());
         assert!(home_for_quota_snapshot(false, Some(OsStr::new("")), Some(profile)).is_none());
+    }
+
+    #[test]
+    fn route_task_excludes_explicit_only_harnesses_from_auto_pool() {
+        let mut config = make_config();
+        // Add an explicit-only profile with matching economy tier and tag;
+        // automatic routing must never pick it.
+        config.profiles.insert(
+            "cursor-auto".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("example-openai".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("cursor-cli".into()),
+                model: Some(ModelId::new("cursor-model")),
+                tier: Some("economy".into()),
+                stage: Some("special-stage".into()),
+                ..Default::default()
+            },
+        );
+        let result = route_task(
+            &config,
+            RouteParams {
+                task: "run special-stage task".into(),
+                stage: Some("special-stage".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(result.profile, "cursor-auto");
+
+        // When ONLY explicit-only profiles exist in candidates, routing errors.
+        for explicit_harness in vyane_core::EXPLICIT_ONLY_HARNESSES {
+            let mut only_explicit = ResolvedConfig::default();
+            only_explicit.profiles.insert(
+                "only-explicit".into(),
+                vyane_config::ProfilePatch {
+                    provider: Some("example-openai".into()),
+                    protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                    harness: Some((*explicit_harness).to_owned()),
+                    model: Some(ModelId::new("explicit-model")),
+                    tier: Some("economy".into()),
+                    ..Default::default()
+                },
+            );
+            let err = route_task(
+                &only_explicit,
+                RouteParams {
+                    task: "hello".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("explicit-only"),
+                "expected explicit-only error for {explicit_harness}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_dispatch_auto_drops_explicit_only_failover_legs_even_when_frontier_allowed() {
+        let mut providers = vyane_provider::ProviderRegistry::new();
+        providers.insert(
+            "example-openai",
+            vyane_provider::Provider {
+                base_url: "https://api.example.test/v1".into(),
+                api_key_env: None,
+                auth_style: vyane_core::AuthStyle::Bearer,
+                protocol: vyane_core::Protocol::OpenaiResponses,
+                default_model: Some(ModelId::new("main-model")),
+                extra: Default::default(),
+                env_inject: Default::default(),
+            },
+        );
+
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "primary".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("example-openai".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("codex-cli".into()),
+                model: Some(ModelId::new("main-model")),
+                tier: Some("economy".into()),
+                failover: Some(vec![
+                    RawFailoverElement::ProfileName("cursor-leg".into()),
+                    RawFailoverElement::ProfileName("agy-leg".into()),
+                    RawFailoverElement::ProfileName("fallback-safe".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "cursor-leg".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("example-openai".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("cursor-cli".into()),
+                model: Some(ModelId::new("cursor-model")),
+                tier: Some("mainline".into()),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "agy-leg".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("example-openai".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("agy".into()),
+                model: Some(ModelId::new("agy-model")),
+                tier: Some("mainline".into()),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "fallback-safe".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("example-openai".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("codex-cli".into()),
+                model: Some(ModelId::new("backup-model")),
+                tier: Some("mainline".into()),
+                ..Default::default()
+            },
+        );
+
+        let loaded = LoadedConfig {
+            config: ResolvedConfig {
+                providers,
+                profiles,
+                native_permission_ceilings: Vec::new(),
+                harness_permission_ceilings: Vec::new(),
+                model_rates: Default::default(),
+            },
+            files: Vec::new(),
+            secrets: BTreeMap::new(),
+        };
+
+        // allow_frontier = true: explicit-only failover legs still dropped.
+        let mut task_frontier = TaskSpec::new("fix bug");
+        task_frontier
+            .labels
+            .insert("routing.allow_frontier".into(), "true".into());
+        let plan_frontier = plan_dispatch(&loaded, "auto", &mut task_frontier).unwrap();
+        assert_eq!(plan_frontier.selector, "primary");
+        assert_eq!(plan_frontier.chain.len(), 2);
+        assert_eq!(plan_frontier.chain[0].target.model.as_str(), "main-model");
+        assert_eq!(plan_frontier.chain[1].target.model.as_str(), "backup-model");
+
+        // allow_frontier = false: explicit-only failover legs also dropped.
+        let mut task_safe = TaskSpec::new("fix bug");
+        task_safe
+            .labels
+            .insert("routing.allow_frontier".into(), "false".into());
+        let plan_safe = plan_dispatch(&loaded, "auto", &mut task_safe).unwrap();
+        assert_eq!(plan_safe.selector, "primary");
+        assert_eq!(plan_safe.chain.len(), 2);
+        assert!(
+            plan_safe
+                .chain
+                .iter()
+                .all(|bound| !bound_uses_explicit_only_harness(bound))
+        );
+
+        // Explicit non-auto selector still resolves cursor-leg directly.
+        let mut task_explicit = TaskSpec::new("explicit run");
+        let plan_explicit = plan_dispatch(&loaded, "cursor-leg", &mut task_explicit).unwrap();
+        assert_eq!(plan_explicit.selector, "cursor-leg");
+        assert_eq!(plan_explicit.chain.len(), 1);
+        assert_eq!(
+            plan_explicit.chain[0].target.harness,
+            Some(vyane_core::HarnessKind::Other("cursor-cli".into()))
+        );
+
+        // Direct guard_route_chain rejects an explicit-only primary for both
+        // allow_frontier = true and allow_frontier = false.
+        let cursor_chain = resolve_target_chain(&loaded, "cursor-leg").unwrap();
+        assert!(guard_route_chain(&loaded, "cursor-leg", cursor_chain.clone(), true).is_err());
+        assert!(guard_route_chain(&loaded, "cursor-leg", cursor_chain, false).is_err());
     }
 }
