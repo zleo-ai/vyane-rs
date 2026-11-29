@@ -121,6 +121,14 @@ fn private_tempdir() -> TempDir {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("restrict tempdir permissions");
     }
+    #[cfg(windows)]
+    {
+        vyane_core::securefile::make_private(
+            directory.path(),
+            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
+        )
+        .expect("restrict tempdir permissions");
+    }
     directory
 }
 
@@ -970,6 +978,9 @@ fn version_one_database_migrates_atomically_with_existing_truth() {
     drop(connection);
     #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    vyane_core::securefile::make_private(&path, Some(vyane_core::securefile::PRIVATE_FILE_MODE))
+        .unwrap();
 
     let store = SqliteAgentStore::open(&path).unwrap();
     assert_eq!(
@@ -1000,6 +1011,9 @@ fn drifted_version_one_schema_is_rejected_without_partial_migration() {
     drop(connection);
     #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    vyane_core::securefile::make_private(&path, Some(vyane_core::securefile::PRIVATE_FILE_MODE))
+        .unwrap();
 
     assert!(matches!(
         SqliteAgentStore::open(&path),

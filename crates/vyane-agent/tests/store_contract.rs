@@ -117,6 +117,14 @@ fn private_tempdir() -> TempDir {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("restrict tempdir permissions");
     }
+    #[cfg(windows)]
+    {
+        vyane_core::securefile::make_private(
+            directory.path(),
+            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
+        )
+        .expect("restrict tempdir permissions");
+    }
     directory
 }
 
