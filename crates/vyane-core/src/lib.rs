@@ -112,8 +112,8 @@ pub use session::{
     SessionRecord, SessionRef, SessionSnapshot, SessionUpdate,
 };
 pub use target::{
-    AdapterTransport, AuthMaterial, AuthStyle, BoundTarget, Endpoint, HarnessKind, ModelId,
-    Protocol, ProviderId, Sandbox, Secret, Target,
+    AdapterTransport, AuthMaterial, AuthStyle, BoundTarget, EXPLICIT_ONLY_HARNESSES, Endpoint,
+    HarnessKind, ModelId, Protocol, ProviderId, Sandbox, Secret, Target,
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,

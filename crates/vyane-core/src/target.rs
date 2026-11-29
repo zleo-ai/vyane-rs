@@ -80,6 +80,17 @@ impl fmt::Display for Protocol {
     }
 }
 
+/// CLI harnesses assembled only through explicit caller selection and never
+/// admitted into automatic routing, failover, or broadcast default pools.
+pub const EXPLICIT_ONLY_HARNESSES: &[&str] = &[
+    "opencode",
+    "cursor-cli",
+    "grok-build",
+    "kimi-code",
+    "codebuddy",
+    "agy",
+];
+
 /// The execution shell a run works inside.
 ///
 /// A harness decides workspace capabilities: files, shell, tools, MCP,
@@ -102,6 +113,32 @@ impl HarnessKind {
             HarnessKind::OpenCode => "opencode",
             HarnessKind::Other(s) => s,
         }
+    }
+
+    /// Whether this harness belongs to the built-in default pool
+    /// (`claude-code` or `codex-cli`).
+    #[must_use]
+    pub fn is_builtin_pool(&self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::CodexCli)
+    }
+
+    /// Whether this harness is assembled only through explicit selection
+    /// (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`, or
+    /// `agy`; case-sensitive lowercase).
+    #[must_use]
+    pub fn is_explicit_only(&self) -> bool {
+        match self {
+            Self::OpenCode => true,
+            Self::Other(name) => EXPLICIT_ONLY_HARNESSES.contains(&name.as_str()),
+            Self::ClaudeCode | Self::CodexCli => false,
+        }
+    }
+
+    /// Whether this harness is a supported CLI harness (built-in pool or
+    /// explicit-only).
+    #[must_use]
+    pub fn is_supported_cli(&self) -> bool {
+        self.is_builtin_pool() || self.is_explicit_only()
     }
 }
 
@@ -397,5 +434,60 @@ mod tests {
     fn adapter_transport_tokens_match_serde_snake_case() {
         assert_eq!(AdapterTransport::CliWrap.as_str(), "cli_wrap");
         assert_eq!(AdapterTransport::DirectHttp.to_string(), "direct_http");
+    }
+
+    #[test]
+    fn harness_kind_pool_and_explicit_only_classification() {
+        assert_eq!(
+            EXPLICIT_ONLY_HARNESSES,
+            &[
+                "opencode",
+                "cursor-cli",
+                "grok-build",
+                "kimi-code",
+                "codebuddy",
+                "agy",
+            ]
+        );
+
+        for builtin in [HarnessKind::ClaudeCode, HarnessKind::CodexCli] {
+            assert!(builtin.is_builtin_pool());
+            assert!(!builtin.is_explicit_only());
+            assert!(builtin.is_supported_cli());
+        }
+
+        assert!(!HarnessKind::OpenCode.is_builtin_pool());
+        assert!(HarnessKind::OpenCode.is_explicit_only());
+        assert!(HarnessKind::OpenCode.is_supported_cli());
+
+        for name in EXPLICIT_ONLY_HARNESSES {
+            let from_str = HarnessKind::from(*name);
+            assert!(!from_str.is_builtin_pool(), "{name}");
+            assert!(from_str.is_explicit_only(), "{name}");
+            assert!(from_str.is_supported_cli(), "{name}");
+
+            let other = HarnessKind::Other((*name).to_owned());
+            assert!(!other.is_builtin_pool(), "Other({name})");
+            assert!(other.is_explicit_only(), "Other({name})");
+            assert!(other.is_supported_cli(), "Other({name})");
+        }
+
+        // Case-sensitive lowercase only, and unknown names stay unsupported.
+        for rejected in [
+            "OpenCode",
+            "OPENCODE",
+            "Cursor-Cli",
+            "GROK-BUILD",
+            "KIMI-CODE",
+            "CodeBuddy",
+            "AGY",
+            "custom-shell",
+            "",
+        ] {
+            let kind = HarnessKind::from(rejected);
+            assert!(!kind.is_builtin_pool(), "{rejected}");
+            assert!(!kind.is_explicit_only(), "{rejected}");
+            assert!(!kind.is_supported_cli(), "{rejected}");
+        }
     }
 }
