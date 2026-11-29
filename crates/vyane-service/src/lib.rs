@@ -55,6 +55,7 @@ mod outcomes;
 mod owner;
 mod quota_route;
 mod quota_snapshot_view;
+mod retry;
 mod routing;
 mod selector;
 mod service;
@@ -178,9 +179,14 @@ pub use quota_snapshot_view::{
     QUOTA_SNAPSHOT_STALE_AFTER_MS, QuotaSnapshotReadReason, QuotaSnapshotReadState,
     QuotaSnapshotReadView, quota_snapshot_read_view,
 };
+pub use retry::{
+    classify_attempt_error_class, classify_attempt_failover_reason, classify_attempt_retry,
+    is_attempt_fatal_error, retry_reason_detail,
+};
 pub use routing::{
-    DispatchPlan, RouteParams, RouteResult, plan_dispatch, plan_dispatch_with,
-    replay_recorded_auto_chain, resolve_auto_route_candidate_chains, route_task,
+    CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, effective_caller_exclusions,
+    plan_dispatch, plan_dispatch_with, replay_recorded_auto_chain,
+    resolve_auto_route_candidate_chains, route_task, route_task_with_exclusions,
     validate_auto_route_candidates,
 };
 pub use selector::{resolve_target_chain, split_targets};
@@ -193,6 +199,7 @@ pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
+pub use vyane_kernel::retry_policy::{RetryDisposition, SupervisionTermination};
 pub use waiting::{
     WAITING_LIST_SCHEMA, WAITING_SOURCE_LIMIT, WaitingItem, WaitingList, WaitingPage, WaitingQuery,
     WaitingQueryError, WaitingRead, WaitingSourceName, WaitingSourceReason, WaitingSourceReport,

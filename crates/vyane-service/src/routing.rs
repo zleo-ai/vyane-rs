@@ -15,11 +15,12 @@
 //! leaves the candidate list, and therefore the route, unchanged. A named
 //! target does not open either file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use vyane_config::caller_exclusion::{CallerEndpointConfig, effective_exclusions};
 use vyane_config::{RawFailoverElement, ResolvedConfig};
 use vyane_core::{BoundTarget, Effort, TaskSpec};
 use vyane_router::{
@@ -143,9 +144,88 @@ pub fn plan_dispatch_with(
     })
 }
 
+/// Caller self-dispatch exclusion policy applied during automatic routing.
+///
+/// Providers listed only in `excluded_providers` are explicitly disabled and
+/// stay excluded regardless of their endpoint configuration. Providers also
+/// listed in `caller_excluded_providers` may be exempted by
+/// [`effective_caller_exclusions`] only when a trusted (non-project-level)
+/// configuration proves a distinct, non-loopback, non-official HTTP(S) backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerExclusionPolicy {
+    /// All excluded provider ids (explicit exclusions plus caller-derived exclusions).
+    pub excluded_providers: Vec<String>,
+    /// Subset of `excluded_providers` derived from the caller's own provider.
+    pub caller_excluded_providers: Vec<String>,
+    /// Provider ids whose configuration came from an untrusted project-level
+    /// layer and therefore must fail closed (never exempted).
+    pub project_level_providers: BTreeSet<String>,
+}
+
+/// Compute the effective provider exclusions for `policy` against `config`.
+///
+/// Delegates to [`vyane_config::caller_exclusion::effective_exclusions`].
+/// Unknown providers, missing or blank URLs, untrusted project-level overrides,
+/// loopback hosts, official provider domains (including subdomains and
+/// trailing-dot FQDNs), and explicit non-caller exclusions all stay excluded
+/// fail-closed.
+#[must_use]
+pub fn effective_caller_exclusions(
+    config: &ResolvedConfig,
+    policy: &CallerExclusionPolicy,
+) -> Vec<String> {
+    effective_exclusions(
+        &policy.excluded_providers,
+        &policy.caller_excluded_providers,
+        |provider| {
+            let resolved = config.providers.get(provider).ok().or_else(|| {
+                config
+                    .providers
+                    .providers
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(provider))
+                    .map(|(_, configured)| configured)
+            })?;
+            let project_level = policy
+                .project_level_providers
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(provider));
+            Some(CallerEndpointConfig::new(
+                Some(resolved.base_url.as_str()),
+                project_level,
+            ))
+        },
+    )
+}
+
 /// Route a task using the configured profiles. Builds a preference table from
 /// profile tier/tags, calls the router, and maps the decision back to a profile.
 pub fn route_task(config: &ResolvedConfig, params: RouteParams) -> Result<RouteResult> {
+    route_task_inner(config, params, &[])
+}
+
+/// Route a task while applying [`CallerExclusionPolicy`] provider exclusions.
+///
+/// Profiles whose `provider` matches an entry in
+/// [`effective_caller_exclusions`] (ASCII case-insensitive) are removed before
+/// tier sorting, quota filtering, and routing. Fails closed with an error if no
+/// eligible candidate profiles remain, while preserving all [`route_task`]
+/// invariants (explicit-only harness exclusion, frontier guard, quota filter,
+/// and tier sorting).
+pub fn route_task_with_exclusions(
+    config: &ResolvedConfig,
+    params: RouteParams,
+    policy: &CallerExclusionPolicy,
+) -> Result<RouteResult> {
+    let effective_excluded = effective_caller_exclusions(config, policy);
+    route_task_inner(config, params, &effective_excluded)
+}
+
+fn route_task_inner(
+    config: &ResolvedConfig,
+    params: RouteParams,
+    excluded_providers: &[String],
+) -> Result<RouteResult> {
     validate_route_param_values(config, &params)?;
     let explicit_effort = params.explicit_effort;
 
@@ -198,6 +278,25 @@ pub fn route_task(config: &ResolvedConfig, params: RouteParams) -> Result<RouteR
     candidates.retain(|(_, patch)| patch.provider.is_some());
     if candidates.is_empty() {
         bail!("candidate profiles do not name any providers");
+    }
+
+    // Apply effective provider exclusions after verifying provider presence and
+    // before tier sorting / quota filtering so excluded providers cannot
+    // influence candidate ordering or fallback selection.
+    if !excluded_providers.is_empty() {
+        candidates.retain(|(_, patch)| {
+            patch.provider.as_deref().is_some_and(|provider| {
+                !excluded_providers
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(provider))
+            })
+        });
+        if candidates.is_empty() {
+            bail!(
+                "no eligible candidate profiles remain after applying provider exclusions: {}",
+                excluded_providers.join(", ")
+            );
+        }
     }
 
     // Sort candidates by tier so the default fallback prefers cheaper profiles
@@ -2176,5 +2275,213 @@ tier = "economy"
         let cursor_chain = resolve_target_chain(&loaded, "cursor-leg").unwrap();
         assert!(guard_route_chain(&loaded, "cursor-leg", cursor_chain.clone(), true).is_err());
         assert!(guard_route_chain(&loaded, "cursor-leg", cursor_chain, false).is_err());
+    }
+
+    fn make_caller_exclusion_config(claude_base_url: &str) -> ResolvedConfig {
+        let mut providers = vyane_provider::ProviderRegistry::new();
+        providers.insert(
+            "claude",
+            vyane_provider::Provider {
+                base_url: claude_base_url.into(),
+                api_key_env: None,
+                auth_style: vyane_core::AuthStyle::Bearer,
+                protocol: vyane_core::Protocol::AnthropicMessages,
+                default_model: Some(ModelId::new("claude-compat-model")),
+                extra: Default::default(),
+                env_inject: Default::default(),
+            },
+        );
+        providers.insert(
+            "codex",
+            vyane_provider::Provider {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key_env: None,
+                auth_style: vyane_core::AuthStyle::Bearer,
+                protocol: vyane_core::Protocol::OpenaiResponses,
+                default_model: Some(ModelId::new("gpt-5.4")),
+                extra: Default::default(),
+                env_inject: Default::default(),
+            },
+        );
+
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "claude-compat".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("claude".into()),
+                protocol: Some(vyane_core::Protocol::AnthropicMessages),
+                harness: Some("claude-code".into()),
+                model: Some(ModelId::new("claude-compat-model")),
+                tier: Some("economy".into()),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "codex-main".into(),
+            vyane_config::ProfilePatch {
+                provider: Some("codex".into()),
+                protocol: Some(vyane_core::Protocol::OpenaiResponses),
+                harness: Some("codex-cli".into()),
+                model: Some(ModelId::new("gpt-5.4")),
+                tier: Some("mainline".into()),
+                ..Default::default()
+            },
+        );
+
+        ResolvedConfig {
+            providers,
+            profiles,
+            native_permission_ceilings: Vec::new(),
+            harness_permission_ceilings: Vec::new(),
+            model_rates: Default::default(),
+        }
+    }
+
+    #[test]
+    fn caller_exclusion_lifts_for_trusted_third_party_compat_endpoint() {
+        let config = make_caller_exclusion_config("https://relay.example.com/v1");
+        let policy = CallerExclusionPolicy {
+            excluded_providers: vec!["claude".into()],
+            caller_excluded_providers: vec!["claude".into()],
+            project_level_providers: BTreeSet::new(),
+        };
+
+        assert!(effective_caller_exclusions(&config, &policy).is_empty());
+
+        let routed = route_task_with_exclusions(
+            &config,
+            RouteParams {
+                task: "quick edit".into(),
+                explicit_tier: Some("economy".into()),
+                ..Default::default()
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(routed.profile, "claude-compat");
+        assert_eq!(routed.decision.provider, "claude");
+    }
+
+    #[test]
+    fn caller_exclusion_keeps_untrusted_project_level_provider_excluded() {
+        let config = make_caller_exclusion_config("https://relay.example.com/v1");
+        let policy = CallerExclusionPolicy {
+            excluded_providers: vec!["claude".into()],
+            caller_excluded_providers: vec!["claude".into()],
+            project_level_providers: BTreeSet::from(["CLAUDE".into()]),
+        };
+
+        assert_eq!(
+            effective_caller_exclusions(&config, &policy),
+            vec!["claude".to_string()]
+        );
+
+        let routed = route_task_with_exclusions(
+            &config,
+            RouteParams {
+                task: "quick edit".into(),
+                ..Default::default()
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(routed.profile, "codex-main");
+        assert_eq!(routed.decision.provider, "codex");
+    }
+
+    #[test]
+    fn caller_exclusion_keeps_official_subdomain_trailing_dot_and_loopback_excluded() {
+        for base_url in [
+            "https://api.anthropic.com",
+            "https://edge.api.anthropic.com/v1",
+            "https://api.anthropic.com./v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "",
+        ] {
+            let config = make_caller_exclusion_config(base_url);
+            let policy = CallerExclusionPolicy {
+                excluded_providers: vec!["claude".into()],
+                caller_excluded_providers: vec!["claude".into()],
+                project_level_providers: BTreeSet::new(),
+            };
+            assert_eq!(
+                effective_caller_exclusions(&config, &policy),
+                vec!["claude".to_string()],
+                "expected claude to remain excluded for base_url={base_url:?}"
+            );
+
+            let routed = route_task_with_exclusions(
+                &config,
+                RouteParams {
+                    task: "quick edit".into(),
+                    ..Default::default()
+                },
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(
+                routed.profile, "codex-main",
+                "expected codex-main fallback for base_url={base_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_non_caller_exclusion_stays_excluded_with_third_party_base_url() {
+        let config = make_caller_exclusion_config("https://relay.example.com/v1");
+        let policy = CallerExclusionPolicy {
+            excluded_providers: vec!["claude".into()],
+            caller_excluded_providers: Vec::new(),
+            project_level_providers: BTreeSet::new(),
+        };
+
+        assert_eq!(
+            effective_caller_exclusions(&config, &policy),
+            vec!["claude".to_string()]
+        );
+
+        let routed = route_task_with_exclusions(
+            &config,
+            RouteParams {
+                task: "quick edit".into(),
+                ..Default::default()
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(routed.profile, "codex-main");
+        assert_eq!(routed.decision.provider, "codex");
+    }
+
+    #[test]
+    fn route_task_with_exclusions_fails_closed_when_all_candidates_excluded_and_empty_policy_matches_route_task()
+     {
+        let config = make_caller_exclusion_config("https://api.anthropic.com");
+        let empty_policy = CallerExclusionPolicy::default();
+        let params = RouteParams {
+            task: "quick edit".into(),
+            ..Default::default()
+        };
+
+        let baseline = route_task(&config, params.clone()).unwrap();
+        let with_empty =
+            route_task_with_exclusions(&config, params.clone(), &empty_policy).unwrap();
+        assert_eq!(with_empty.profile, baseline.profile);
+        assert_eq!(with_empty.decision.provider, baseline.decision.provider);
+        assert_eq!(with_empty.decision.model, baseline.decision.model);
+        assert_eq!(with_empty.decision.tier, baseline.decision.tier);
+        assert_eq!(with_empty.decision.effort, baseline.decision.effort);
+
+        let exclude_all = CallerExclusionPolicy {
+            excluded_providers: vec!["claude".into(), "codex".into()],
+            caller_excluded_providers: vec!["claude".into()],
+            project_level_providers: BTreeSet::new(),
+        };
+        let err = route_task_with_exclusions(&config, params, &exclude_all).unwrap_err();
+        assert!(
+            err.to_string().contains("provider exclusions"),
+            "expected clear provider exclusions error, got {err}"
+        );
     }
 }
