@@ -5,12 +5,12 @@
 //! [`crate::GoalStore::satisfy_criterion`] operation; this module never marks
 //! a goal complete and never performs network or shell interpretation.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Read;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -216,7 +216,7 @@ impl AcceptanceVerifier {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn verify_command(
         &self,
         index: usize,
@@ -409,6 +409,197 @@ impl AcceptanceVerifier {
         }
     }
 
+    #[cfg(windows)]
+    fn verify_command(
+        &self,
+        index: usize,
+        key: String,
+        kind: String,
+        target: String,
+        cancel: &CancellationToken,
+    ) -> Option<CriterionResult> {
+        let Some(command) = parse_command(&target) else {
+            return Some(self.result(
+                index,
+                key,
+                kind,
+                target,
+                CriterionStatus::Error,
+                Vec::new(),
+                None,
+                "command criteria require a cmd: prefix and non-empty argv",
+            ));
+        };
+        let resolved = if vyane_core::binaries::has_path_separator(&command[0]) {
+            let candidate = if std::path::Path::new(&command[0]).is_absolute() {
+                PathBuf::from(&command[0])
+            } else {
+                self.workdir.join(&command[0])
+            };
+            vyane_core::binaries::resolve_executable_path(&candidate)
+        } else {
+            vyane_core::binaries::which(&command[0], None)
+        };
+        let Some(resolved) = resolved else {
+            let detail = format!(
+                "failed to start acceptance command: executable `{}` not found or not launchable",
+                command[0]
+            );
+            return Some(self.result(
+                index,
+                key,
+                kind,
+                target,
+                CriterionStatus::Error,
+                command,
+                None,
+                &detail,
+            ));
+        };
+        let mut resolved_argv = Vec::with_capacity(command.len());
+        resolved_argv.push(resolved.to_string_lossy().into_owned());
+        resolved_argv.extend(command.iter().skip(1).cloned());
+        let launched = match vyane_core::binaries::launch_argv(&resolved_argv) {
+            Ok(launched) => launched,
+            Err(error) => {
+                return Some(self.result(
+                    index,
+                    key,
+                    kind,
+                    target,
+                    CriterionStatus::Error,
+                    command,
+                    None,
+                    &format!("failed to start acceptance command: {error}"),
+                ));
+            }
+        };
+        let (launch_program, launch_args) = match launched.split_first() {
+            Some((program, args)) => (program.clone(), args.to_vec()),
+            None => {
+                return Some(self.result(
+                    index,
+                    key,
+                    kind,
+                    target,
+                    CriterionStatus::Error,
+                    command,
+                    None,
+                    "failed to start acceptance command: resolved launch argv was empty",
+                ));
+            }
+        };
+        let parent_env: Vec<(String, String)> = std::env::vars().collect();
+        let scrubbed_env = vyane_core::EnvPolicy::default().build(parent_env);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let started = Instant::now();
+        let kwargs = vyane_core::proc::SpawnKwargs {
+            env: Some(scrubbed_env),
+            cwd: Some(self.workdir.clone()),
+            stdin: vyane_core::proc::StdioMode::Null,
+            stdout: vyane_core::proc::StdioMode::Piped,
+            stderr: vyane_core::proc::StdioMode::Piped,
+            ..vyane_core::proc::SpawnKwargs::default()
+        };
+        let mut child =
+            match vyane_core::proc::popen_contained(&launch_program, &launch_args, kwargs) {
+                Ok(child) => child,
+                Err(error) => {
+                    return Some(self.result(
+                        index,
+                        key,
+                        kind,
+                        target,
+                        CriterionStatus::Error,
+                        command,
+                        None,
+                        &format!("failed to start acceptance command: {error}"),
+                    ));
+                }
+            };
+        let stdout = child.take_stdout().map(spawn_tail_reader);
+        let stderr = child.take_stderr().map(spawn_tail_reader);
+        loop {
+            if cancel.is_cancelled() {
+                terminate_windows_tree(&mut child);
+                drop(child);
+                let _ = join_tail_bounded(stdout);
+                let _ = join_tail_bounded(stderr);
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = vyane_core::proc::kill_process_tree(&mut child);
+                    if let Some(job) = vyane_core::proc::process_job(&child) {
+                        job.close();
+                    }
+                    drop(child);
+                    let stdout = join_tail_bounded(stdout);
+                    let stderr = join_tail_bounded(stderr);
+                    let status_kind = if status.success() {
+                        CriterionStatus::Satisfied
+                    } else {
+                        CriterionStatus::Unsatisfied
+                    };
+                    return Some(self.result_with_output(
+                        index,
+                        key,
+                        kind,
+                        target,
+                        status_kind,
+                        command,
+                        status.code(),
+                        started.elapsed(),
+                        stdout,
+                        stderr,
+                        if status.success() {
+                            "acceptance command passed"
+                        } else {
+                            "acceptance command failed"
+                        },
+                    ));
+                }
+                Ok(None) if started.elapsed() < self.timeout => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    terminate_windows_tree(&mut child);
+                    drop(child);
+                    let _ = join_tail_bounded(stdout);
+                    let _ = join_tail_bounded(stderr);
+                    return Some(self.result(
+                        index,
+                        key,
+                        kind,
+                        target,
+                        CriterionStatus::Error,
+                        command,
+                        None,
+                        "acceptance command timed out",
+                    ));
+                }
+                Err(error) => {
+                    terminate_windows_tree(&mut child);
+                    drop(child);
+                    let _ = join_tail_bounded(stdout);
+                    let _ = join_tail_bounded(stderr);
+                    return Some(self.result(
+                        index,
+                        key,
+                        kind,
+                        target,
+                        CriterionStatus::Error,
+                        command,
+                        None,
+                        &format!("failed to poll acceptance command: {error}"),
+                    ));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn result(
         &self,
@@ -554,7 +745,7 @@ pub fn parse_command(target: &str) -> Option<Vec<String>> {
     (!argv.is_empty() && argv.iter().all(|part| !part.contains('\0'))).then_some(argv)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spawn_tail_reader(mut reader: impl Read + Send + 'static) -> thread::JoinHandle<String> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -575,7 +766,7 @@ fn spawn_tail_reader(mut reader: impl Read + Send + 'static) -> thread::JoinHand
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_tail_bounded(reader: Option<thread::JoinHandle<String>>) -> String {
     let Some(reader) = reader else {
         return String::new();
@@ -611,6 +802,15 @@ fn terminate_child_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[cfg(windows)]
+fn terminate_windows_tree(child: &mut vyane_core::proc::TrackedProcess) {
+    let _ = vyane_core::proc::kill_process_tree(child);
+    if let Some(job) = vyane_core::proc::process_job(child) {
+        job.close();
+    }
+    let _ = child.wait();
+}
+
 fn summarize(results: &[CriterionResult]) -> String {
     let mut satisfied = 0;
     let mut unsatisfied = 0;
@@ -632,6 +832,8 @@ fn summarize(results: &[CriterionResult]) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
+    #[cfg(windows)]
+    use std::thread;
 
     fn record(criteria: Vec<AcceptanceCriterion>) -> GoalRecord {
         GoalRecord {
@@ -717,7 +919,7 @@ mod tests {
         assert_eq!(result.results[1].status, CriterionStatus::Inconclusive);
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn command_verification_reports_unsupported_without_spawning() {
         let verifier = AcceptanceVerifier::new(".", Duration::from_secs(1)).expect("cwd");
@@ -925,5 +1127,369 @@ mod tests {
         );
         assert_eq!(result.results[0].detail, "acceptance command timed out");
         assert_eq!(result.results[1].detail, "verification budget exhausted");
+    }
+
+    #[cfg(windows)]
+    fn windows_token(path: &std::path::Path) -> String {
+        let raw = path.to_str().expect("utf-8 acceptance path");
+        let stripped = vyane_core::strip_extended_path_prefix(raw);
+        assert!(
+            !stripped.chars().any(char::is_whitespace),
+            "acceptance command tokens cannot contain whitespace: {stripped}"
+        );
+        stripped
+    }
+
+    #[cfg(windows)]
+    fn windows_wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ready() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_read_pid(path: &std::path::Path) -> u32 {
+        std::fs::read_to_string(path)
+            .expect("grandchild pidfile was not written")
+            .trim()
+            .parse()
+            .expect("grandchild pid")
+    }
+
+    #[cfg(windows)]
+    fn windows_assert_pid_gone(pid: u32) {
+        assert!(
+            windows_wait_until(Duration::from_secs(5), || {
+                vyane_core::proc::probe_pid(i64::from(pid)).is_err()
+            }),
+            "grandchild {pid} was still running"
+        );
+    }
+
+    #[cfg(windows)]
+    const WINDOWS_HELPER_MODE_FILE: &str = "windows-helper-mode.txt";
+    #[cfg(windows)]
+    const WINDOWS_HELPER_PID_FILE: &str = "grandchild.pid";
+
+    #[cfg(windows)]
+    fn windows_helper_target(dir: &std::path::Path, mode: &str) -> String {
+        std::fs::write(dir.join(WINDOWS_HELPER_MODE_FILE), mode).expect("write helper mode");
+        let exe = std::env::current_exe().expect("current test executable");
+        format!(
+            "cmd:{} --exact acceptance::tests::windows_acceptance_test_helper --ignored --nocapture",
+            windows_token(&exe)
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess helper for Windows acceptance verifier tests"]
+    #[allow(clippy::zombie_processes)]
+    fn windows_acceptance_test_helper() {
+        let cwd = std::env::current_dir().expect("helper cwd");
+        let mode_path = cwd.join(WINDOWS_HELPER_MODE_FILE);
+        let Ok(mode) = std::fs::read_to_string(&mode_path) else {
+            return;
+        };
+        match mode.trim() {
+            "env" => {
+                for (name, _) in std::env::vars() {
+                    println!("ENV_KEY={name}");
+                }
+            }
+            "wait" | "exit0" => {
+                let system_root = std::env::var("SystemRoot").expect("SystemRoot");
+                let ping = std::path::Path::new(&system_root)
+                    .join("System32")
+                    .join("ping.exe");
+                let mut child = std::process::Command::new(&ping)
+                    .args(["-n", "30", "127.0.0.1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn ping grandchild");
+                let pidfile = cwd.join(WINDOWS_HELPER_PID_FILE);
+                let tmp = cwd.join("grandchild.pid.tmp");
+                std::fs::write(&tmp, child.id().to_string()).expect("write tmp pidfile");
+                std::fs::rename(&tmp, &pidfile).expect("publish pidfile");
+                if mode.trim() == "wait" {
+                    let _ = child.wait();
+                }
+            }
+            other => panic!("unexpected windows helper mode: {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_env_name_allowed(name: &str) -> bool {
+        vyane_core::BASELINE_ENV
+            .iter()
+            .chain(vyane_core::WINDOWS_BASELINE_ENV.iter())
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_pass_fail_output_bound_and_env_scrub() {
+        let directory = crate::test_support::private_tempdir();
+        let flood = directory.path().join("flood.txt");
+        std::fs::write(&flood, vec![b'x'; 6_000]).expect("write flood");
+        let env_target = windows_helper_target(directory.path(), "env");
+        let verifier =
+            AcceptanceVerifier::new(directory.path(), Duration::from_secs(15)).expect("verifier");
+        let result = verifier.verify(&record(vec![
+            AcceptanceCriterion::new("custom", "cmd:cmd.exe /c echo ok"),
+            AcceptanceCriterion::new("custom", "cmd:cmd.exe /c exit 7"),
+            AcceptanceCriterion::new(
+                "custom",
+                format!("cmd:cmd.exe /c type {}", windows_token(&flood)),
+            ),
+            AcceptanceCriterion::new("custom", env_target),
+        ]));
+
+        let passed = &result.results[0];
+        assert_eq!(
+            passed.status,
+            CriterionStatus::Satisfied,
+            "{}",
+            passed.detail
+        );
+        assert_eq!(passed.exit_code, Some(0));
+        assert!(passed.stdout_tail.contains("ok"), "{}", passed.stdout_tail);
+
+        let failed = &result.results[1];
+        assert_eq!(
+            failed.status,
+            CriterionStatus::Unsatisfied,
+            "{}",
+            failed.detail
+        );
+        assert_eq!(failed.exit_code, Some(7));
+
+        let bounded = &result.results[2];
+        assert_eq!(
+            bounded.status,
+            CriterionStatus::Satisfied,
+            "{}",
+            bounded.detail
+        );
+        assert!(bounded.stdout_tail.len() <= MAX_OUTPUT_TAIL_BYTES);
+        assert_eq!(bounded.stdout_tail.len(), MAX_OUTPUT_TAIL_BYTES);
+        assert!(bounded.stdout_tail.bytes().all(|byte| byte == b'x'));
+
+        let scrubbed = &result.results[3];
+        assert_eq!(
+            scrubbed.status,
+            CriterionStatus::Satisfied,
+            "detail={} stdout={} stderr={}",
+            scrubbed.detail,
+            scrubbed.stdout_tail,
+            scrubbed.stderr_tail
+        );
+        let env_keys: Vec<&str> = scrubbed
+            .stdout_tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("ENV_KEY="))
+            .collect();
+        assert!(
+            env_keys
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("PATH")),
+            "PATH missing from scrubbed environment: {:?}",
+            env_keys
+        );
+        assert!(
+            env_keys
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("SystemRoot")),
+            "SystemRoot missing from scrubbed environment: {:?}",
+            env_keys
+        );
+        for name in env_keys {
+            assert!(
+                windows_env_name_allowed(name),
+                "leaked environment variable {name}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_timeout_kills_child_and_grandchild_tree() {
+        let directory = crate::test_support::private_tempdir();
+        let verifier = AcceptanceVerifier::new(directory.path(), Duration::from_millis(300))
+            .expect("verifier");
+        let direct = verifier.verify(&record(vec![AcceptanceCriterion::new(
+            "custom",
+            "cmd:ping -n 30 127.0.0.1",
+        )]));
+        assert_eq!(direct.results[0].status, CriterionStatus::Error);
+        assert_eq!(direct.results[0].detail, "acceptance command timed out");
+
+        let budget = verifier.verify_with_budget(
+            &record(vec![
+                AcceptanceCriterion::new("custom", "cmd:ping -n 30 127.0.0.1"),
+                AcceptanceCriterion::new("custom", "cmd:cmd.exe /c exit 0"),
+            ]),
+            Duration::from_millis(300),
+        );
+        assert_eq!(budget.results[0].detail, "acceptance command timed out");
+        assert_eq!(budget.results[1].detail, "verification budget exhausted");
+        assert!(budget.results[1].command.is_empty());
+
+        let pidfile = directory.path().join(WINDOWS_HELPER_PID_FILE);
+        let target = windows_helper_target(directory.path(), "wait");
+        let slow = AcceptanceVerifier::new(directory.path(), Duration::from_secs(2))
+            .expect("slow verifier");
+        let timed_out = slow.verify(&record(vec![AcceptanceCriterion::new("custom", target)]));
+        assert_eq!(
+            timed_out.results[0].status,
+            CriterionStatus::Error,
+            "detail={} exit={:?}\nstdout={}\nstderr={}",
+            timed_out.results[0].detail,
+            timed_out.results[0].exit_code,
+            timed_out.results[0].stdout_tail,
+            timed_out.results[0].stderr_tail
+        );
+        assert_eq!(timed_out.results[0].detail, "acceptance command timed out");
+        let grandchild = windows_read_pid(&pidfile);
+        windows_assert_pid_gone(grandchild);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancellation_returns_none_and_kills_grandchild() {
+        let directory = crate::test_support::private_tempdir();
+        let pidfile = directory.path().join(WINDOWS_HELPER_PID_FILE);
+        let target = windows_helper_target(directory.path(), "wait");
+        let verifier =
+            AcceptanceVerifier::new(directory.path(), Duration::from_secs(20)).expect("verifier");
+        let cancel = CancellationToken::new();
+        let cancel_worker = cancel.clone();
+        let pidfile_worker = pidfile.clone();
+        let canceller = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !pidfile_worker.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            cancel_worker.cancel();
+        });
+        let result = verifier.verify_with_budget_and_cancel(
+            &record(vec![AcceptanceCriterion::new("custom", target)]),
+            Duration::from_secs(20),
+            &cancel,
+        );
+        canceller.join().expect("join canceller");
+        assert!(result.is_none());
+        let grandchild = windows_read_pid(&pidfile);
+        windows_assert_pid_gone(grandchild);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_successful_command_does_not_leave_background_grandchild() {
+        let directory = crate::test_support::private_tempdir();
+        let pidfile = directory.path().join(WINDOWS_HELPER_PID_FILE);
+        let target = windows_helper_target(directory.path(), "exit0");
+        let verifier =
+            AcceptanceVerifier::new(directory.path(), Duration::from_secs(15)).expect("verifier");
+        let result = verifier.verify(&record(vec![AcceptanceCriterion::new("custom", target)]));
+        assert_eq!(
+            result.results[0].status,
+            CriterionStatus::Satisfied,
+            "detail={} exit={:?}\nstdout={}\nstderr={}",
+            result.results[0].detail,
+            result.results[0].exit_code,
+            result.results[0].stdout_tail,
+            result.results[0].stderr_tail
+        );
+        let grandchild = windows_read_pid(&pidfile);
+        windows_assert_pid_gone(grandchild);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_non_launchable_and_unsafe_batch_are_errors() {
+        let directory = crate::test_support::private_tempdir();
+        let script = directory.path().join("not-launchable.ps1");
+        std::fs::write(&script, "exit 0\n").expect("write ps1");
+        let unsafe_cmd = directory.path().join("unsafe.cmd");
+        std::fs::write(&unsafe_cmd, "@echo hello\r\n").expect("write unsafe cmd");
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot");
+        let where_exe = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("where.exe");
+        assert!(
+            where_exe.is_file(),
+            "where.exe is required to test shim unwrap"
+        );
+        let shim = directory.path().join("where-shim.cmd");
+        std::fs::write(&shim, format!("@\"{}\" %*\r\n", where_exe.display()))
+            .expect("write forwarding shim");
+
+        let verifier =
+            AcceptanceVerifier::new(directory.path(), Duration::from_secs(15)).expect("verifier");
+        let result = verifier.verify(&record(vec![
+            AcceptanceCriterion::new("custom", "cmd:definitely-not-a-real-binary-vyane"),
+            AcceptanceCriterion::new("custom", format!("cmd:{}", windows_token(&script))),
+            AcceptanceCriterion::new("custom", format!("cmd:{} a&b", windows_token(&unsafe_cmd))),
+            AcceptanceCriterion::new("custom", format!("cmd:{} cmd", windows_token(&shim))),
+        ]));
+
+        let missing = &result.results[0];
+        assert_eq!(missing.status, CriterionStatus::Error, "{}", missing.detail);
+        assert!(
+            missing.detail.contains("not found or not launchable"),
+            "{}",
+            missing.detail
+        );
+        assert_eq!(missing.exit_code, None);
+
+        let ps1 = &result.results[1];
+        assert_eq!(ps1.status, CriterionStatus::Error, "{}", ps1.detail);
+        assert!(
+            ps1.detail.contains("not found or not launchable"),
+            "{}",
+            ps1.detail
+        );
+        assert_eq!(ps1.exit_code, None);
+
+        let unsafe_batch = &result.results[2];
+        assert_eq!(
+            unsafe_batch.status,
+            CriterionStatus::Error,
+            "{}",
+            unsafe_batch.detail
+        );
+        assert!(
+            unsafe_batch.detail.contains("refusing"),
+            "{}",
+            unsafe_batch.detail
+        );
+        assert_eq!(unsafe_batch.exit_code, None);
+
+        let shimmed = &result.results[3];
+        assert_eq!(
+            shimmed.status,
+            CriterionStatus::Satisfied,
+            "detail={} stdout={} stderr={}",
+            shimmed.detail,
+            shimmed.stdout_tail,
+            shimmed.stderr_tail
+        );
+        assert_eq!(shimmed.exit_code, Some(0));
+        assert!(
+            shimmed.stdout_tail.to_ascii_lowercase().contains("cmd.exe"),
+            "{}",
+            shimmed.stdout_tail
+        );
     }
 }

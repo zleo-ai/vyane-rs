@@ -346,6 +346,20 @@ impl TrackedProcess {
         }
     }
 
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        match &mut self.kind {
+            ProcessKind::Std(child) => child.stdout.take(),
+            ProcessKind::Manual(_) => None,
+        }
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        match &mut self.kind {
+            ProcessKind::Std(child) => child.stderr.take(),
+            ProcessKind::Manual(_) => None,
+        }
+    }
+
     #[cfg(any(windows, test))]
     fn kill_direct(&mut self) -> Result<(), ProcError> {
         match &mut self.kind {

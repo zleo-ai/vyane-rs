@@ -132,6 +132,14 @@ This is a curated history, not a complete reconstruction of all development.
   settle grace instead of assuming an empty group. If job assignment fails for
   a still-running child, the child is killed and reaped and an `Io` error is
   returned. Unix process-group and sentinel behavior is unchanged.
+- `vyane-goal` (`AcceptanceVerifier`) now runs `cmd:` acceptance criteria on Windows
+  using `vyane_core::binaries` (resolving executables, unwrapping safe forwarding
+  `.cmd`/`.bat` shims, and refusing unsafe batch launches before spawn), a
+  `vyane_core::EnvPolicy` scrubbed environment, and `vyane_core::proc::popen_contained`
+  Job Objects with bounded output capture and full process-tree cleanup on exit,
+  timeout, or cancellation. `TrackedProcess` gains `take_stdout` and `take_stderr`.
+  The Windows `vyane-core::proc` grandchild job-close test writes its pidfile
+  atomically and allows 20 seconds for startup.
 
 ### Fixed
 
