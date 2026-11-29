@@ -27,6 +27,8 @@ pub struct Cli {
 pub enum Command {
     /// Validate configuration and show local readiness.
     Check(CheckArgs),
+    /// Generate a starter Vyane configuration file (non-interactive).
+    Init(InitArgs),
     /// Run one task against a profile, provider/model, or auto-routed target.
     Dispatch(DispatchArgs),
     /// Run one task against several targets concurrently.
@@ -211,6 +213,31 @@ fn parse_warn_after_seconds(raw: &str) -> Result<u64, String> {
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Emit static configuration diagnostics as JSON without probing harnesses.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Starter provider preset (`openai`, `anthropic`) or `<name>=<protocol>` (`openai_chat`, `openai_responses`, `anthropic_messages`); repeatable. Defaults to `openai` and `anthropic`.
+    #[arg(long = "provider", value_name = "SPEC")]
+    pub providers: Vec<String>,
+    /// Default profile name to emit in the starter config.
+    #[arg(long, value_name = "NAME")]
+    pub default_profile: Option<String>,
+    /// Destination config file path; defaults to the user config path unless `--project` is set.
+    #[arg(long, value_name = "PATH", conflicts_with = "project")]
+    pub output: Option<PathBuf>,
+    /// Write project configuration (`.vyane/config.toml`) instead of user configuration.
+    #[arg(long, conflicts_with = "output")]
+    pub project: bool,
+    /// Render the starter configuration without creating or modifying any files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Back up an existing regular config file privately (`.bak-*`) and overwrite it atomically.
+    #[arg(long)]
+    pub force: bool,
+    /// Emit machine-readable JSON (`vyane-init.v1`).
     #[arg(long)]
     pub json: bool,
 }
