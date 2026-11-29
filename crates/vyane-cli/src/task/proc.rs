@@ -12,6 +12,12 @@
 //!
 //! Process inspection and signalling use rustix's safe POSIX wrappers; this
 //! crate therefore needs no local FFI or pre-exec unsafe blocks.
+//!
+//! On Windows, liveness, birth time, and exact termination delegate to
+//! `vyane_core::proc` with no `unsafe` in this module. A bare PID is never
+//! killed here; exact termination goes through
+//! [`kill_exact_process_by_fingerprint`]. Targets that are neither Unix nor
+//! Windows keep fail-closed stubs.
 
 #[cfg(unix)]
 use std::process::Command;
@@ -24,7 +30,6 @@ use rustix::process::{
     test_kill_process_group,
 };
 
-#[cfg(unix)]
 use chrono::{DateTime, Utc};
 
 #[cfg(unix)]
@@ -57,8 +62,47 @@ pub const SIGKILL: i32 = 9;
 /// scheduling jitter and process-start skew, yet far tighter than any realistic
 /// pid-reuse interval (a reused pid would have a start time differing by
 /// minutes/hours, not seconds).
-#[cfg(unix)]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub const IDENTITY_START_TOLERANCE_SECS: i64 = 30;
+
+/// 100 ns ticks between 1601-01-01T00:00:00Z and the Unix epoch.
+const WINDOWS_FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+/// Convert a Windows `FILETIME` to UTC.
+///
+/// `filetime` counts 100-nanosecond ticks since 1601-01-01T00:00:00Z. Values
+/// before the Unix epoch, and values chrono cannot represent, return `None`.
+#[allow(dead_code)]
+pub fn windows_filetime_to_utc(filetime: u64) -> Option<DateTime<Utc>> {
+    if filetime < WINDOWS_FILETIME_UNIX_EPOCH {
+        return None;
+    }
+    let unix_ticks = filetime - WINDOWS_FILETIME_UNIX_EPOCH;
+    let secs = i64::try_from(unix_ticks / 10_000_000).ok()?;
+    let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+    DateTime::<Utc>::from_timestamp(secs, nanos)
+}
+
+/// Parse `windows:<boot_id>:<start_time>`.
+///
+/// `boot_id` must be non-empty and contain neither `:` nor whitespace.
+/// `start_time` must be a non-empty run of ASCII digits with no sign, no
+/// whitespace, and no extra `:` separators.
+#[allow(dead_code)]
+pub fn parse_windows_birth_fingerprint(fingerprint: &str) -> Option<(&str, u64)> {
+    let rest = fingerprint.strip_prefix("windows:")?;
+    let (boot_id, start_time) = rest.split_once(':')?;
+    if boot_id.is_empty()
+        || boot_id.chars().any(char::is_whitespace)
+        || start_time.is_empty()
+        || start_time.chars().any(char::is_whitespace)
+        || !start_time.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let start_time = start_time.parse::<u64>().ok()?;
+    Some((boot_id, start_time))
+}
 
 /// Fixed descriptor carrying a parent's pinned workdir into its detached
 /// worker. Harness children use 8 and lifecycle sentinels use 9.
@@ -123,9 +167,10 @@ pub fn signal_group(pgid: i32, sig: i32) {
 
 #[cfg(not(unix))]
 pub fn signal_group(_pgid: i32, _sig: i32) {
-    // Durable controller verification fails closed on platforms where Vyane
-    // cannot establish or signal a process group. The stub keeps the CLI
-    // buildable without pretending cancellation was delivered.
+    // Fail closed. Windows has no POSIX process group, and a bare PID must not
+    // be killed without creation-time proof. Exact Windows termination is
+    // [`kill_exact_process_by_fingerprint`]. Other targets cannot signal a
+    // process group either; this stub does not pretend a signal was delivered.
 }
 
 /// Send `sig` to one exact process id. Callers must verify the recorded birth
@@ -140,8 +185,47 @@ pub fn signal_process(pid: i32, sig: i32) {
 
 #[cfg(not(unix))]
 pub fn signal_process(_pid: i32, _sig: i32) {
-    // The resident daemon is Unix-first; unsupported platforms fail their
-    // identity checks rather than pretending a signal was delivered.
+    // Fail closed. A numeric PID can be reused after exit, so this stub never
+    // kills a bare PID. Exact Windows termination is
+    // [`kill_exact_process_by_fingerprint`], which checks the boot id and
+    // creation time on one process handle before it terminates.
+}
+
+/// Terminate `pid` only when `expected_fingerprint` is still that process's
+/// Windows birth identity.
+///
+/// The fingerprint form is `windows:<boot id>:<creation FILETIME>`. This
+/// returns `false` without killing when the pid is not positive, the
+/// fingerprint is malformed, the recorded boot id is not the current boot, or
+/// the creation time no longer matches. It is Windows-only exact-handle
+/// termination: Unix callers keep using [`verify_controller_identity`] with
+/// [`signal_group`] or [`signal_process`], and this function returns `false`
+/// there.
+#[allow(dead_code)]
+pub fn kill_exact_process_by_fingerprint(pid: i32, expected_fingerprint: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if pid <= 0 {
+            return false;
+        }
+        let Some((expected_boot_id, expected_start_time)) =
+            parse_windows_birth_fingerprint(expected_fingerprint)
+        else {
+            return false;
+        };
+        let Some(current_boot_id) = vyane_core::proc::boot_id().ok().flatten() else {
+            return false;
+        };
+        if expected_boot_id != current_boot_id {
+            return false;
+        }
+        vyane_core::proc::kill_exact_process(i64::from(pid), expected_start_time).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, expected_fingerprint);
+        false
+    }
 }
 
 /// Does a process group still contain at least one member? Signal 0 probes the
@@ -157,6 +241,8 @@ pub fn process_group_alive(pgid: i32) -> bool {
 
 #[cfg(not(unix))]
 pub fn process_group_alive(pgid: i32) -> bool {
+    // Windows has no POSIX process group, so this is exact PID liveness. Other
+    // non-Unix targets keep the `pid_alive` stub.
     pid_alive(pgid)
 }
 
@@ -177,7 +263,17 @@ pub fn pid_alive(pid: i32) -> bool {
     positive_pid(pid).is_some_and(|pid| probe_exists(test_kill_process(pid)))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // `pid_running` already treats permission denied as alive and a missing
+    // process as dead. Any other OS error fails closed as not alive.
+    vyane_core::proc::pid_running(i64::from(pid)).unwrap_or(false)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn pid_alive(_pid: i32) -> bool {
     // Without POSIX signals we cannot cheaply probe; assume alive so we never
     // mislabel a run as orphaned on an unsupported platform.
@@ -219,7 +315,7 @@ pub enum IdentityCheck {
     /// task's record: it is (to a very high confidence) the same worker.
     Match,
     /// No process currently holds this pid — the worker is gone.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     Dead,
     /// A process holds the pid but its group or start time does not match the
     /// task's record: the pid was almost certainly reused by an unrelated
@@ -270,7 +366,20 @@ pub fn process_birth_fingerprint(pid: i32) -> Option<String> {
     (!started.is_empty()).then(|| format!("ps-lstart:{started}"))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn process_birth_fingerprint(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let start_time = vyane_core::proc::windows_process_start_time(i64::from(pid)).ok()?;
+    let boot_id = vyane_core::proc::boot_id().ok().flatten()?;
+    if boot_id.is_empty() || boot_id.contains(':') || boot_id.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("windows:{boot_id}:{start_time}"))
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn process_birth_fingerprint(_pid: i32) -> Option<String> {
     None
 }
@@ -308,7 +417,33 @@ pub fn verify_controller_identity(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn verify_controller_identity(
+    pid: i32,
+    _expected_pgid: i32,
+    _started_at: DateTime<Utc>,
+    expected_fingerprint: Option<&str>,
+) -> IdentityCheck {
+    if pid <= 0 || !pid_alive(pid) {
+        return IdentityCheck::Dead;
+    }
+    let Some(expected) = expected_fingerprint else {
+        return IdentityCheck::Mismatch("process birth fingerprint was not recorded");
+    };
+    match process_birth_fingerprint(pid) {
+        Some(actual) if actual == expected => IdentityCheck::Match,
+        Some(_) => IdentityCheck::Mismatch("process birth fingerprint mismatch"),
+        None => {
+            if !pid_alive(pid) {
+                IdentityCheck::Dead
+            } else {
+                IdentityCheck::Mismatch("could not read process birth fingerprint")
+            }
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn verify_controller_identity(
     _pid: i32,
     _expected_pgid: i32,
@@ -375,15 +510,40 @@ pub fn verify_identity(pid: i32, expected_pgid: i32, started_at: DateTime<Utc>) 
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn verify_identity(pid: i32, _expected_pgid: i32, started_at: DateTime<Utc>) -> IdentityCheck {
+    if pid <= 0 || !pid_alive(pid) {
+        return IdentityCheck::Dead;
+    }
+    match process_start_time(pid) {
+        // Fail closed: a live PID whose start time cannot be read is not proof
+        // that it is still the recorded worker.
+        None => {
+            if !pid_alive(pid) {
+                IdentityCheck::Dead
+            } else {
+                IdentityCheck::Mismatch("could not read process start time")
+            }
+        }
+        Some(actual_start) => {
+            if (actual_start - started_at).num_seconds().abs() <= IDENTITY_START_TOLERANCE_SECS {
+                IdentityCheck::Match
+            } else {
+                IdentityCheck::Mismatch("process start time mismatch")
+            }
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn verify_identity(
     _pid: i32,
     _expected_pgid: i32,
     _started_at: chrono::DateTime<chrono::Utc>,
 ) -> IdentityCheck {
-    // Without POSIX we cannot cheaply establish identity; report Match so the
-    // (Unix-only) detach feature's callers degrade to their pre-identity
-    // behaviour rather than refusing every operation on an unsupported platform.
+    // Platforms other than Unix and Windows cannot cheaply establish identity.
+    // Report Match so detach callers degrade to their pre-identity behaviour
+    // rather than refusing every operation on an unsupported platform.
     IdentityCheck::Match
 }
 
@@ -503,7 +663,16 @@ fn parse_etime_secs(etime: &str) -> Option<i64> {
         .checked_add(seconds)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn process_start_time(pid: i32) -> Option<DateTime<Utc>> {
+    if pid <= 0 {
+        return None;
+    }
+    let filetime = vyane_core::proc::windows_process_start_time(i64::from(pid)).ok()?;
+    windows_filetime_to_utc(filetime)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn process_start_time(_pid: i32) -> Option<chrono::DateTime<chrono::Utc>> {
     None
 }
@@ -852,5 +1021,220 @@ mod tests {
             !group_has_members(stored_pgid),
             "process group {stored_pgid} still has members after group kill"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod windows_format_tests {
+    use super::{parse_windows_birth_fingerprint, windows_filetime_to_utc};
+    use chrono::{DateTime, Utc};
+
+    #[test]
+    fn windows_filetime_to_utc_converts_known_instants() {
+        assert_eq!(
+            windows_filetime_to_utc(116_444_736_000_000_000),
+            DateTime::<Utc>::from_timestamp(0, 0)
+        );
+        assert_eq!(windows_filetime_to_utc(0), None);
+        assert_eq!(windows_filetime_to_utc(116_444_735_999_999_999), None);
+
+        // 2026-11-29T00:00:00.123456700Z as 100 ns ticks since 1601-01-01Z.
+        let expected: DateTime<Utc> = "2026-11-29T00:00:00.123456700Z"
+            .parse()
+            .expect("known timestamp");
+        assert_eq!(expected.timestamp_subsec_nanos(), 123_456_700);
+        assert_eq!(
+            windows_filetime_to_utc(134_403_840_001_234_567),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn parse_windows_birth_fingerprint_accepts_only_the_exact_form() {
+        assert_eq!(
+            parse_windows_birth_fingerprint("windows:windows-boot-42:133500000000000000"),
+            Some(("windows-boot-42", 133_500_000_000_000_000))
+        );
+        assert_eq!(parse_windows_birth_fingerprint("linux:abc:123"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows::123"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:a:b:123"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:boot:abc"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:boot:+123"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:boot: 123"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:boot:"), None);
+        assert_eq!(parse_windows_birth_fingerprint("windows:boot id:123"), None);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod windows_tests {
+    use super::{
+        IdentityCheck, kill_exact_process_by_fingerprint, parse_windows_birth_fingerprint,
+        pid_alive, process_birth_fingerprint, process_group_alive, process_start_time,
+        verify_controller_identity, verify_identity,
+    };
+    use chrono::Utc;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_ping() -> ChildGuard {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let ping = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("ping.exe");
+        let child = std::process::Command::new(&ping)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {}: {error}", ping.display()));
+        ChildGuard(child)
+    }
+
+    #[test]
+    fn pid_alive_matches_live_and_reaped_processes() {
+        let me = std::process::id() as i32;
+        assert!(pid_alive(me));
+        assert_eq!(process_group_alive(me), pid_alive(me));
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(-1));
+        assert_eq!(process_group_alive(0), pid_alive(0));
+        assert_eq!(process_group_alive(-1), pid_alive(-1));
+
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        assert!(pid_alive(pid));
+        assert_eq!(process_group_alive(pid), pid_alive(pid));
+
+        child.0.kill().expect("kill ping");
+        child.0.wait().expect("reap ping");
+        assert!(!pid_alive(pid));
+        assert_eq!(process_group_alive(pid), pid_alive(pid));
+    }
+
+    #[test]
+    fn process_start_time_is_recent_for_a_live_child() {
+        assert!(process_start_time(0).is_none());
+        assert!(process_start_time(-1).is_none());
+
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        let start = process_start_time(pid).expect("live child start time");
+        let skew = (Utc::now() - start).num_seconds().abs();
+        assert!(
+            skew <= 5,
+            "child start time skew {skew}s exceeds 5s (start {start})"
+        );
+
+        child.0.kill().expect("kill ping");
+        child.0.wait().expect("reap ping");
+        assert!(process_start_time(pid).is_none());
+    }
+
+    #[test]
+    fn birth_fingerprint_authorizes_controller_identity() {
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        let fingerprint = process_birth_fingerprint(pid).expect("birth fingerprint");
+        assert!(fingerprint.starts_with("windows:"));
+        assert!(parse_windows_birth_fingerprint(&fingerprint).is_some());
+
+        let year_ago = Utc::now() - chrono::Duration::days(365);
+        assert_eq!(
+            verify_controller_identity(pid, pid, year_ago, Some(&fingerprint)),
+            IdentityCheck::Match
+        );
+        assert_eq!(
+            verify_controller_identity(pid, pid, year_ago, None),
+            IdentityCheck::Mismatch("process birth fingerprint was not recorded")
+        );
+        assert_eq!(
+            verify_controller_identity(pid, pid, year_ago, Some("windows:wrong-boot:1")),
+            IdentityCheck::Mismatch("process birth fingerprint mismatch")
+        );
+        assert_eq!(
+            verify_controller_identity(0, 0, year_ago, Some(&fingerprint)),
+            IdentityCheck::Dead
+        );
+        assert_eq!(
+            verify_controller_identity(-1, -1, year_ago, Some(&fingerprint)),
+            IdentityCheck::Dead
+        );
+
+        child.0.kill().expect("kill ping");
+        child.0.wait().expect("reap ping");
+        assert_eq!(
+            verify_controller_identity(pid, pid, year_ago, Some(&fingerprint)),
+            IdentityCheck::Dead
+        );
+    }
+
+    #[test]
+    fn verify_identity_matches_only_a_recent_live_start() {
+        assert_eq!(verify_identity(0, 0, Utc::now()), IdentityCheck::Dead);
+        assert_eq!(verify_identity(-1, -1, Utc::now()), IdentityCheck::Dead);
+
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        assert_eq!(verify_identity(pid, pid, Utc::now()), IdentityCheck::Match);
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(
+            verify_identity(pid, pid, hour_ago),
+            IdentityCheck::Mismatch("process start time mismatch")
+        );
+
+        child.0.kill().expect("kill ping");
+        child.0.wait().expect("reap ping");
+        assert_eq!(verify_identity(pid, pid, Utc::now()), IdentityCheck::Dead);
+    }
+
+    #[test]
+    fn kill_exact_process_by_fingerprint_requires_the_live_birth() {
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        let fingerprint = process_birth_fingerprint(pid).expect("birth fingerprint");
+        let (boot_id, start_time) =
+            parse_windows_birth_fingerprint(&fingerprint).expect("parse fingerprint");
+
+        let wrong_start_time = start_time.wrapping_add(1);
+        let wrong_start = format!("windows:{boot_id}:{wrong_start_time}");
+        assert!(!kill_exact_process_by_fingerprint(pid, &wrong_start));
+        assert!(
+            pid_alive(pid),
+            "wrong start time must leave the child alive"
+        );
+
+        let wrong_boot = format!("windows:wrong-{boot_id}:{start_time}");
+        assert!(!kill_exact_process_by_fingerprint(pid, &wrong_boot));
+        assert!(pid_alive(pid), "wrong boot id must leave the child alive");
+
+        assert!(!kill_exact_process_by_fingerprint(pid, "not-a-fingerprint"));
+        assert!(!kill_exact_process_by_fingerprint(pid, "windows:boot:+123"));
+        assert!(
+            pid_alive(pid),
+            "malformed fingerprint must leave the child alive"
+        );
+
+        assert!(!kill_exact_process_by_fingerprint(0, &fingerprint));
+        assert!(!kill_exact_process_by_fingerprint(-1, &fingerprint));
+        assert!(
+            pid_alive(pid),
+            "non-positive pid must leave the child alive"
+        );
+
+        assert!(kill_exact_process_by_fingerprint(pid, &fingerprint));
+        child.0.wait().expect("reap terminated ping");
+        assert!(!pid_alive(pid));
+        assert!(!kill_exact_process_by_fingerprint(pid, &fingerprint));
     }
 }
