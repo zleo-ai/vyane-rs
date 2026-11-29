@@ -13,8 +13,10 @@
 pub mod caller_exclusion;
 mod layer;
 mod model;
+pub mod policy;
 mod resolve;
 mod secrets;
+pub mod security;
 
 pub use caller_exclusion::{
     CallerEndpointConfig, OFFICIAL_ENDPOINT_DOMAINS, effective_exclusions, has_distinct_backend,
@@ -29,8 +31,17 @@ pub use model::{
     NativeWebSearchPolicyConfig, ProfilePatch, RawCostTable, RawFailoverElement, RawModelRate,
     RawRoot,
 };
+pub use policy::{
+    EffectiveAgentPolicy, MAX_POLICY_BYTES, ParsePermissionModeError, Policy, PolicyCeiling,
+    PolicyCheckRequest, PolicyResult, ToolPermissionMode, check_policy, intersect_ceiling_and_role,
+    load_policy_from_path, parse_permission_mode, stricter_permission_mode, stricter_sandbox,
+};
 pub use resolve::ResolvedConfig;
 pub use secrets::{env_lookup_with_secrets, load_secrets_file};
+pub use security::{
+    FindingCategory, MAX_MATCH_LEN, SecurityFinding, SecurityPolicyConfig, SecurityResult,
+    ThreatLevel, redact_secret, scan_text,
+};
 
 use std::path::PathBuf;
 
