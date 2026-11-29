@@ -200,6 +200,7 @@ pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
+pub use vyane_config::{Policy, SecurityPolicyConfig};
 pub use vyane_kernel::DispatchExecutionOptions;
 pub use vyane_kernel::retry_policy::{RetryDisposition, SupervisionTermination};
 pub use waiting::{
