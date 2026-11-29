@@ -2778,6 +2778,9 @@ async fn run_history(args: HistoryArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if args.include_archives {
+        return run_history_archives(&args, status, &labels).await;
+    }
     let has_local_filters = args.session.is_some() || !labels.is_empty();
     // These predicates inspect only the already owner-scoped local records.
     // They are not fields of the generic HTTP/MCP history filters or views.
@@ -2802,83 +2805,7 @@ async fn run_history(args: HistoryArgs) -> Result<ExitCode> {
             .await?;
         records.retain(matches_local);
         let stats = vyane_service::HistoryStats::from_records(&records);
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&stats)?);
-        } else {
-            let rate = stats
-                .counts
-                .success_rate()
-                .map_or_else(|| "n/a".to_string(), |rate| format!("{rate:.1}%"));
-            println!(
-                "Total: {} (success: {}, error: {}, timeout: {}, cancelled: {}, success rate: {rate})",
-                stats.counts.total,
-                stats.counts.success,
-                stats.counts.error,
-                stats.counts.timeout,
-                stats.counts.cancelled
-            );
-            let total_duration = stats
-                .duration
-                .total_ms()
-                .map_or_else(|| "n/a".to_string(), |value| format!("{value} ms"));
-            let mean_duration = stats
-                .duration
-                .mean_ms()
-                .map_or_else(|| "n/a".to_string(), |value| format!("{value:.1} ms"));
-            println!(
-                "Duration: total {total_duration}, mean {mean_duration} (samples: {}, invalid: {})",
-                stats.duration.samples, stats.duration.invalid
-            );
-            let known_cost = stats
-                .cost
-                .known_total_usd()
-                .map_or_else(|| "n/a".to_string(), |value| value.to_string());
-            println!(
-                "Known saved cost: {known_cost} USD (known: {}, unknown: {}, invalid: {}, overflowed: {})",
-                stats.cost.known, stats.cost.unknown, stats.cost.invalid, stats.cost.overflowed
-            );
-            for (label, tokens) in [
-                ("Input tokens", &stats.usage.input_tokens),
-                ("Output tokens", &stats.usage.output_tokens),
-                ("Reasoning tokens", &stats.usage.reasoning_tokens),
-                ("Cached input tokens", &stats.usage.cached_input_tokens),
-            ] {
-                let total = tokens
-                    .total_tokens()
-                    .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
-                println!(
-                    "{label}: {total} (known: {}, unknown: {}, overflowed: {})",
-                    tokens.known,
-                    tokens.unknown,
-                    tokens.overflowed()
-                );
-            }
-            println!(
-                "PROVIDER\tTOTAL\tSUCCESS\tERROR\tTIMEOUT\tCANCELLED\tSUCCESS RATE\tDURATION TOTAL\tDURATION MEAN\tDURATION SAMPLES\tDURATION INVALID"
-            );
-            for (provider, counts) in &stats.by_provider {
-                let rate = counts
-                    .success_rate()
-                    .map_or_else(|| "n/a".to_string(), |rate| format!("{rate:.1}%"));
-                let duration = &stats.by_provider_duration[provider];
-                let total_duration = duration
-                    .total_ms()
-                    .map_or_else(|| "n/a".to_string(), |value| format!("{value} ms"));
-                let mean_duration = duration
-                    .mean_ms()
-                    .map_or_else(|| "n/a".to_string(), |value| format!("{value:.1} ms"));
-                println!(
-                    "{provider}\t{}\t{}\t{}\t{}\t{}\t{rate}\t{total_duration}\t{mean_duration}\t{}\t{}",
-                    counts.total,
-                    counts.success,
-                    counts.error,
-                    counts.timeout,
-                    counts.cancelled,
-                    duration.samples,
-                    duration.invalid
-                );
-            }
-        }
+        crate::history_view::emit_stats(&stats, args.json)?;
         return Ok(ExitCode::SUCCESS);
     }
     let runtime = Runtime::new(ResolvedConfig::default(), StoragePaths::resolve()?)?;
@@ -2902,7 +2829,9 @@ async fn run_history(args: HistoryArgs) -> Result<ExitCode> {
         records.truncate(args.limit);
     }
 
-    if args.json {
+    if args.provenance {
+        crate::history_view::emit_provenance(&records, args.json)?;
+    } else if args.json {
         println!("{}", serde_json::to_string_pretty(&records)?);
     } else {
         for record in &records {
@@ -2910,6 +2839,41 @@ async fn run_history(args: HistoryArgs) -> Result<ExitCode> {
         }
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_history_archives(
+    args: &HistoryArgs,
+    status: Option<RunStatus>,
+    labels: &[(&str, &str)],
+) -> Result<ExitCode> {
+    let paths = StoragePaths::resolve()?;
+    let mut records = crate::history_view::query_including_archives(
+        &paths.ledger_path,
+        &crate::history_view::HistorySelect {
+            provider: args.provider.as_deref(),
+            status,
+            since: args.since,
+            until: args.until,
+            session: args.session.as_deref(),
+            labels,
+        },
+    )?;
+    if args.stats {
+        let stats = vyane_service::HistoryStats::from_records(&records);
+        crate::history_view::emit_stats(&stats, args.json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    records.truncate(args.limit);
+    if args.provenance {
+        crate::history_view::emit_provenance(&records, args.json)?;
+    } else if args.json {
+        println!("{}", serde_json::to_string_pretty(&records)?);
+    } else {
+        for record in &records {
+            crate::output::print_record_line(record);
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
