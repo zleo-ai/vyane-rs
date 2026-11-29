@@ -1464,13 +1464,13 @@ mod tests {
         publish_control(&paths, &"a".repeat(64), &descriptor).unwrap();
         write_private_atomic(&paths.token(), b"malformed").unwrap();
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             assert!(read_live_control(&paths).unwrap().is_none());
             assert!(!paths.descriptor().exists());
             assert!(!paths.token().exists());
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let error = read_live_control(&paths).unwrap_err();
             assert!(error.to_string().contains("identity is unverifiable"));

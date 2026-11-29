@@ -103,6 +103,12 @@ This is a curated history, not a complete reconstruction of all development.
   files. Read-only shell commands such as `git log` are no longer available
   to it either. Hooks configured in those settings files still run, as in
   an interactive session.
+- On Windows, task process checks delegate to `vyane_core::proc` for exact PID
+  liveness, a `windows:<boot id>:<creation FILETIME>` birth fingerprint, and a
+  ±30 second start-time match. `kill_exact_process_by_fingerprint` terminates a
+  process only when that fingerprint still matches. `signal_process` and
+  `signal_group` stay no-ops off Unix. Unix behavior is unchanged, and other
+  targets keep the previous safe stubs.
 - Rust embedders: `JournalStep` gains `worktrees`, `WorkflowPlanStep` and
   `WorkflowStep` gain `isolation` and `isolation_base`, `StoragePaths` gains
   `worktrees_dir`, `vyane_workflow::WorkflowError` gains
