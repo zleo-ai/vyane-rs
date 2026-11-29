@@ -23,8 +23,8 @@ Full provider setup, architecture and parity detail live in linked English guide
 | Deutsch | [README.de.md](../README.de.md) | English README | Machine-assisted draft; native-speaker review pending |
 | Português (Brasil) | [README.pt-BR.md](../README.pt-BR.md) | English README | Machine-assisted draft; native-speaker review pending |
 
-Each README records source baseline `fe43941`, workspace `0.1.0`, and update date
-2026-10-15. The baseline identifies the implementation whose facts were checked;
+Each README records source baseline `a409e89`, workspace `0.1.0`, and update date
+2026-11-29. The baseline identifies the implementation whose facts were checked;
 the English text is the README in the same documentation revision. The source
 text hash in `translation-source.json` detects English text drift, not semantic
 accuracy. Git history identifies the exact English documentation revision.
