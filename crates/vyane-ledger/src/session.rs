@@ -18,11 +18,11 @@
 //! temp file with an atomic rename. Readers therefore observe either the old
 //! complete record or the new complete record, never a partial JSON document.
 //! Before publication, the temp file is synced; after rename, the containing
-//! directory is synced on Unix. This prevents a successfully acknowledged
+//! directory is synced. This prevents a successfully acknowledged
 //! binding transition from reverting to an older directory entry after a
 //! crash on filesystems that honour the usual `fsync` contract.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
+use vyane_core::securefile::{
+    OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SecureFileError, fsync_directory, make_private,
+    make_private_fd, open_nofollow, replace,
+};
 use vyane_core::{
     NativeSessionBinding, NativeSessionState, NativeSessionTransition, SessionExecutionLease,
     SessionRecord, SessionRef, SessionSnapshot, SessionStore, SessionUpdate,
@@ -965,7 +969,7 @@ fn write_envelope_atomic_with_sync(
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, target)?;
+        replace(&tmp, target).map_err(secure_file_error_to_io)?;
         sync_parent(owner_root).map_err(|source| {
             VyaneError::with_source(
                 ErrorKind::Indeterminate,
@@ -1367,32 +1371,21 @@ fn private_directory_exists(path: &Path) -> Result<bool> {
 }
 
 fn read_envelope(path: &Path) -> Result<Option<SessionEnvelope>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => metadata,
-        Ok(_) => {
+    let mut file = match open_nofollow(path, OpenFlags::RDONLY, 0) {
+        Ok(file) => file,
+        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) if is_non_regular_open_error(path, &error) => {
             return Err(VyaneError::config(format!(
                 "session storage entry {} is not a regular file",
                 path.display()
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(secure_file_error_to_io(error).into()),
     };
-    if metadata.len() > MAX_SESSION_RECORD_BYTES {
-        return Err(VyaneError::new(
-            ErrorKind::Io,
-            format!(
-                "session record {} exceeds {MAX_SESSION_RECORD_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
-
-    let mut file = File::open(path)?;
     let opened_metadata = file.metadata()?;
     if !opened_metadata.file_type().is_file() {
         return Err(VyaneError::config(format!(
-            "session storage entry {} changed identity while opening",
+            "session storage entry {} is not a regular file",
             path.display()
         )));
     }
@@ -1405,7 +1398,7 @@ fn read_envelope(path: &Path) -> Result<Option<SessionEnvelope>> {
             ),
         ));
     }
-    set_private_file_permissions(path)?;
+    set_private_file_permissions(&file)?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_SESSION_RECORD_BYTES.saturating_add(1))
@@ -1614,36 +1607,37 @@ fn collect_namespace(
 }
 
 fn open_private_lock(path: &Path) -> Result<File> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && !metadata.file_type().is_file()
-    {
+    let file = match open_nofollow(path, OpenFlags::RDWR | OpenFlags::CREAT, PRIVATE_FILE_MODE) {
+        Ok(file) => file,
+        Err(error) if is_non_regular_open_error(path, &error) => {
+            return Err(VyaneError::config(format!(
+                "session lock entry {} is not a regular file",
+                path.display()
+            )));
+        }
+        Err(error) => return Err(secure_file_error_to_io(error).into()),
+    };
+    if !file.metadata()?.file_type().is_file() {
         return Err(VyaneError::config(format!(
             "session lock entry {} is not a regular file",
             path.display()
         )));
     }
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(path)?;
-    set_private_file_permissions(path)?;
+    set_private_file_permissions(&file)?;
     Ok(file)
 }
 
 fn create_private_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    let file = open_nofollow(
+        path,
+        OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::EXCL,
+        PRIVATE_FILE_MODE,
+    )
+    .map_err(|error| VyaneError::from(secure_file_error_to_io(error)))?;
+    if let Err(error) = set_private_file_permissions(&file) {
+        drop(file);
+        return Err(error);
     }
-    let file = options.open(path)?;
-    set_private_file_permissions(path)?;
     Ok(file)
 }
 
@@ -1689,38 +1683,37 @@ fn finish_locked<T>(lock: File, result: Result<T>) -> Result<T> {
     result
 }
 
-#[cfg(unix)]
+fn secure_file_error_to_io(error: SecureFileError) -> std::io::Error {
+    match error {
+        SecureFileError::Io { source, .. } => source,
+        other => std::io::Error::other(other),
+    }
+}
+
+/// `ErrorKind::FilesystemLoop` is still unstable. A symlink or other
+/// non-regular leaf is classified from the open error and `symlink_metadata`.
+fn is_non_regular_open_error(path: &Path, error: &SecureFileError) -> bool {
+    if error.io_kind() == Some(std::io::ErrorKind::IsADirectory) {
+        return true;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => !metadata.file_type().is_file(),
+        Err(_) => false,
+    }
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+    fsync_directory(path).map_err(secure_file_error_to_io)
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn set_private_directory_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    make_private(path, Some(PRIVATE_DIR_MODE))
+        .map_err(|error| VyaneError::from(secure_file_error_to_io(error)))
 }
 
-#[cfg(not(unix))]
-fn set_private_directory_permissions(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> Result<()> {
-    Ok(())
+fn set_private_file_permissions(file: &File) -> Result<()> {
+    make_private_fd(file, PRIVATE_FILE_MODE)
+        .map_err(|error| VyaneError::from(secure_file_error_to_io(error)))
 }
 
 #[cfg(test)]
@@ -1729,6 +1722,7 @@ mod tests {
     use std::cell::RefCell;
 
     use chrono::Utc;
+    use vyane_core::securefile::{SecureTarget, private_problem};
     use vyane_core::{ModelId, Protocol, ProviderId, Target};
 
     use super::*;
@@ -1960,5 +1954,17 @@ mod tests {
         assert!(seen.contains(&root));
         assert!(seen.contains(&owner));
         assert!(seen.contains(&parent.path().to_path_buf()));
+    }
+
+    #[test]
+    fn directory_sync_reports_missing_directories_and_private_mode_sticks() {
+        let tempdir = tempfile::tempdir().unwrap();
+        assert!(sync_directory(tempdir.path()).is_ok());
+        assert!(sync_directory(&tempdir.path().join("missing-dir")).is_err());
+        assert!(set_private_directory_permissions(tempdir.path()).is_ok());
+        assert_eq!(
+            private_problem(SecureTarget::Path(tempdir.path()), None, false).unwrap(),
+            None
+        );
     }
 }
