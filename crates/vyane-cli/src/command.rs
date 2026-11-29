@@ -91,6 +91,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Review(args) => run_review_command(cli.config, args).await,
         Command::Route(args) => run_route_command(cli.config, args).await,
         Command::QuotaSnapshot(args) => crate::quota_snapshot::run(args),
+        Command::Quota(command) => crate::quota_view::run(command),
         Command::Task(task) => run_task(task).await,
         Command::Serve(args) => run_serve(cli.config, args).await,
         Command::Daemon(command) => match command {
@@ -324,7 +325,100 @@ fn print_check_json_error(kind: vyane_service::DiagnosticErrorKind) -> ExitCode 
     ExitCode::from(2)
 }
 
+struct ExplicitAssemblerFactory(vyane_service::AssemblerFactory);
+
+impl vyane_kernel::ExecutorFactory for ExplicitAssemblerFactory {
+    fn make(&self, bound: &BoundTarget) -> vyane_core::Result<vyane_kernel::Executor> {
+        self.0.make_explicit(bound)
+    }
+
+    fn capability_manifest(&self, bound: &BoundTarget) -> vyane_kernel::CapabilityManifest {
+        self.0.explicit_capability_manifest(bound)
+    }
+}
+
+fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
+    if !args.allow_explicit_harness {
+        return None;
+    }
+    let message = if args.target.trim().eq_ignore_ascii_case("auto") {
+        "--allow-explicit-harness cannot be combined with --target auto"
+    } else if args.stream {
+        "--allow-explicit-harness cannot be combined with --stream"
+    } else if args.detach {
+        "--allow-explicit-harness cannot be combined with --detach"
+    } else {
+        return None;
+    };
+    eprintln!("{}", crate::output::format_config_error_line(message));
+    Some(ExitCode::from(2))
+}
+
+fn explicit_harness_failover_rejected(args: &DispatchArgs, chain: &[BoundTarget]) -> bool {
+    args.allow_explicit_harness
+        && chain.len() > 1
+        && chain.iter().any(|bound| {
+            bound
+                .target
+                .harness
+                .as_ref()
+                .is_some_and(HarnessKind::is_explicit_only)
+        })
+}
+
+async fn run_explicit_harness_dispatch(
+    loaded: LoadedConfig,
+    task: TaskSpec,
+    chain: Vec<BoundTarget>,
+    json: bool,
+) -> Result<ExitCode> {
+    let harness_sandbox_ceiling = loaded
+        .config
+        .harness_permission_ceilings
+        .iter()
+        .fold(Sandbox::Full, |current, ceiling| {
+            current.restrict_with(ceiling.max_sandbox)
+        });
+    let model_rates = loaded.config.model_rates.clone();
+    let runtime = Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?;
+    let explicit_dispatcher = vyane_kernel::Dispatcher::new(
+        Arc::new(ExplicitAssemblerFactory(
+            vyane_service::AssemblerFactory::new(loaded.config),
+        )),
+        Arc::clone(&runtime.ledger),
+        Arc::clone(&runtime.sessions),
+    )
+    .with_harness_sandbox_ceiling(harness_sandbox_ceiling)
+    .with_model_rates(model_rates);
+    let outcome = explicit_dispatcher
+        .dispatch(&task, chain, cancellation_token())
+        .await?;
+    finish_foreground_dispatch(json, outcome)
+}
+
+fn finish_foreground_dispatch(
+    json: bool,
+    outcome: vyane_kernel::DispatchOutcome,
+) -> Result<ExitCode> {
+    let status = outcome.record.status;
+    let persistence = outcome.persistence;
+    let output = outcome.output;
+
+    if json {
+        print_run_json(outcome.record, output, persistence)?;
+    } else if let Some(text) = output.as_deref() {
+        println!("{text}");
+    } else if let Some(error) = &outcome.record.error {
+        eprintln!("{}", crate::output::format_run_failure_line(error));
+    }
+
+    Ok(exit_for_completed_dispatch(status, &persistence))
+}
+
 async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Result<ExitCode> {
+    if let Some(code) = explicit_harness_flag_rejection(&args) {
+        return Ok(code);
+    }
     // Input-phase failures exit 2 (mirroring `check`), so wrappers can tell
     // "fix your invocation/config" apart from "the run failed" (exit 1). This
     // validation runs FIRST — before `--detach` spawns anything — so bad input
@@ -361,6 +455,11 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
             &mut task,
             args.quota_snapshot.as_deref(),
         )?;
+        if explicit_harness_failover_rejected(&args, &plan.chain) {
+            bail!(
+                "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
+            );
+        }
         Ok((loaded, plan, task))
     });
     let (loaded, plan, task) = match phase {
@@ -420,6 +519,9 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
     let json = args.json;
     let want_stream = args.stream;
     let chain = plan.chain;
+    if args.allow_explicit_harness {
+        return run_explicit_harness_dispatch(loaded, task, chain, json).await;
+    }
     let runtime = Runtime::new(loaded.config, StoragePaths::resolve()?)?;
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
@@ -460,19 +562,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         }
         None => runtime.dispatcher.dispatch(&task, chain, cancel).await?,
     };
-    let status = outcome.record.status;
-    let persistence = outcome.persistence;
-    let output = outcome.output;
-
-    if json {
-        print_run_json(outcome.record, output, persistence)?;
-    } else if let Some(text) = output.as_deref() {
-        println!("{text}");
-    } else if let Some(error) = &outcome.record.error {
-        eprintln!("{}", crate::output::format_run_failure_line(error));
-    }
-
-    Ok(exit_for_completed_dispatch(status, &persistence))
+    finish_foreground_dispatch(json, outcome)
 }
 
 /// The chain qualifies for `--stream` when it is one direct-HTTP or CLI-harness

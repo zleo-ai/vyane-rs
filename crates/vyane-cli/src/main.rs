@@ -38,6 +38,7 @@ mod native_agent_spool;
 mod output;
 mod presence;
 mod quota_snapshot;
+mod quota_view;
 mod review;
 mod supervisor;
 mod task;
