@@ -68,6 +68,9 @@ pub enum Command {
         long_about = "Print a read-only view of the local quota snapshot as one quota-snapshot-read.v1 JSON document. state is fresh, stale, or missing. The command does not probe a provider, write the file, or change routing."
     )]
     QuotaSnapshot(QuotaSnapshotArgs),
+    /// Inspect configured subscription fees and local API-equivalent quota views (read-only).
+    #[command(subcommand)]
+    Quota(QuotaCommand),
     /// Inspect and manage detached background runs.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -1099,6 +1102,12 @@ pub struct DispatchArgs {
     /// snapshot keeps the unfiltered route.
     #[arg(long, value_name = "PATH")]
     pub quota_snapshot: Option<PathBuf>,
+    /// Opt in to dispatching a single explicitly named target whose harness is
+    /// explicit-only (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`,
+    /// `codebuddy`, `agy`). Rejected for `--target auto`, failover chains,
+    /// `--stream`, and `--detach`.
+    #[arg(long)]
+    pub allow_explicit_harness: bool,
     /// Run in the background: spawn a detached worker, print its id, and exit
     /// without waiting. Inspect it later with `vyane task`.
     #[arg(long)]
@@ -1427,6 +1436,43 @@ pub struct QuotaSnapshotArgs {
     /// empty.
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QuotaCommand {
+    /// Validate configured subscription fees and optionally allocate over a recent window (read-only).
+    Fee(QuotaFeeArgs),
+    /// Summarize local quota samples and API-equivalent window estimates (read-only).
+    Equiv(QuotaEquivArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct QuotaFeeArgs {
+    /// Subscription fee JSON file (list of records or object with `subscriptions` list).
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+    /// Optional positive window duration in hours ending now for pro-rata allocation.
+    #[arg(long, value_name = "HOURS", allow_negative_numbers = true)]
+    pub window_hours: Option<f64>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QuotaEquivArgs {
+    /// Local quota samples JSONL file.
+    #[arg(long, value_name = "PATH")]
+    pub samples: PathBuf,
+    /// Optional priced call records JSONL file.
+    #[arg(long, value_name = "PATH")]
+    pub calls: Option<PathBuf>,
+    /// Provider exclusion cutoff as `<provider>=<RFC3339 with timezone>` or `none`; repeatable.
+    #[arg(long = "exclude", value_name = "PROVIDER=ISO8601|none")]
+    pub exclude: Vec<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
