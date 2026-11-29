@@ -229,6 +229,8 @@ impl SqliteGoalStore {
         let mut connection = open_database(&self.path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         configure_connection(&connection)?;
+        #[cfg(windows)]
+        validate_database_files(&self.path)?;
 
         let found = user_version(&connection)?;
         if found > SCHEMA_VERSION {
@@ -276,7 +278,11 @@ impl SqliteGoalStore {
             transaction.pragma_update(None, "user_version", found)?;
         }
         validate_schema(&transaction)?;
+        #[cfg(windows)]
+        validate_database_files(&self.path)?;
         transaction.commit()?;
+        #[cfg(windows)]
+        validate_database_files(&self.path)?;
         Ok(())
     }
 
@@ -291,6 +297,8 @@ impl SqliteGoalStore {
             configure_readonly_connection(&connection)?;
         } else {
             configure_connection(&connection)?;
+            #[cfg(windows)]
+            validate_database_files(&self.path)?;
         }
         let found = user_version(&connection)?;
         if found != SCHEMA_VERSION {
@@ -3019,6 +3027,8 @@ fn configure_readonly_connection(connection: &Connection) -> Result<()> {
 }
 
 fn open_readonly_database(path: &Path) -> Result<Connection> {
+    #[cfg(windows)]
+    require_existing_goal_database(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -3035,6 +3045,11 @@ fn require_existing_goal_database(path: &Path) -> Result<()> {
         return Err(GoalStoreError::InvalidInput(
             "goal database parent must be a real directory".into(),
         ));
+    }
+    #[cfg(windows)]
+    {
+        let pinned = vyane_core::securefile::pin_directory(parent).map_err(map_securefile_error)?;
+        drop(pinned);
     }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -3061,6 +3076,11 @@ fn require_existing_goal_database(path: &Path) -> Result<()> {
                 "goal database must be a private regular file".into(),
             ));
         }
+    }
+    #[cfg(windows)]
+    {
+        reject_existing_sidecar_symlinks(path)?;
+        validate_database_files_strict(path)?;
     }
     Ok(())
 }
@@ -3152,6 +3172,12 @@ fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
+    #[cfg(windows)]
+    {
+        reject_symlink_components(path)?;
+        reject_existing_sidecar_symlinks(path)?;
+        validate_database_files_strict(path)?;
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -3207,7 +3233,307 @@ fn prepare_database_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+const DATABASE_CREATE_ATTEMPTS: usize = 128;
+#[cfg(windows)]
+const DATABASE_CREATE_PREFIX: &str = ".vyane-goal-db-create";
+#[cfg(windows)]
+static DATABASE_CREATE_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+#[cfg(windows)]
+fn map_securefile_error(error: vyane_core::securefile::SecureFileError) -> GoalStoreError {
+    match error {
+        vyane_core::securefile::SecureFileError::Io { message, source } => {
+            if message.contains("Too many levels of symbolic links")
+                || matches!(
+                    source.kind(),
+                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::NotADirectory
+                )
+            {
+                GoalStoreError::InvalidInput(message)
+            } else {
+                GoalStoreError::Io(source)
+            }
+        }
+        other => GoalStoreError::InvalidInput(other.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn ensure_parent_directory(parent: &Path) -> Result<()> {
+    let absolute_parent = std::path::absolute(parent)?;
+    let mut existing = absolute_parent.clone();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+                    return Err(error.into());
+                };
+                missing.push(name);
+                if !existing.pop() {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let pinned = vyane_core::securefile::pin_directory(&existing).map_err(map_securefile_error)?;
+    drop(pinned);
+    for name in missing.into_iter().rev() {
+        existing.push(name);
+        match std::fs::create_dir(&existing) {
+            Ok(()) => {
+                vyane_core::securefile::make_private(
+                    &existing,
+                    Some(vyane_core::securefile::PRIVATE_DIR_MODE),
+                )
+                .map_err(map_securefile_error)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let pinned =
+        vyane_core::securefile::pin_directory(&absolute_parent).map_err(map_securefile_error)?;
+    drop(pinned);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
+    use std::sync::atomic::Ordering;
+    use vyane_core::securefile::{
+        OpenFlags as SecureOpenFlags, PRIVATE_FILE_MODE, SecureTarget, make_private_fd,
+        open_nofollow, private_problem,
+    };
+
+    for _ in 0..DATABASE_CREATE_ATTEMPTS {
+        let sequence = DATABASE_CREATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            "{DATABASE_CREATE_PREFIX}-{}-{sequence}",
+            std::process::id()
+        ));
+        match open_nofollow(
+            &candidate,
+            SecureOpenFlags::RDWR | SecureOpenFlags::CREAT | SecureOpenFlags::EXCL,
+            PRIVATE_FILE_MODE,
+        ) {
+            Ok(file) => {
+                let configured = (|| -> Result<()> {
+                    make_private_fd(&file, PRIVATE_FILE_MODE).map_err(map_securefile_error)?;
+                    if private_problem(SecureTarget::File(&file), None, false)
+                        .map_err(map_securefile_error)?
+                        .is_some()
+                    {
+                        return Err(GoalStoreError::InvalidInput(
+                            "new goal database candidate is not a private regular file".into(),
+                        ));
+                    }
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(error) = configured {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::AlreadyExists) => {}
+            Err(error) => return Err(map_securefile_error(error)),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not reserve a unique goal database candidate",
+    )
+    .into())
+}
+
+#[cfg(windows)]
+fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
+    let published = std::fs::hard_link(candidate, path);
+    let _ = std::fs::remove_file(candidate);
+    match published {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_database_files_strict(path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn prepare_database_path(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_parent_directory(parent)?;
+    reject_symlink_components(path)?;
+    reject_existing_sidecar_symlinks(path)?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let candidate = create_closed_database_candidate(parent)?;
+            publish_database_candidate(&candidate, path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    validate_database_files_strict(path)
+}
+
+#[cfg(windows)]
+fn reject_symlink_components(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pinned = vyane_core::securefile::pin_directory(parent).map_err(map_securefile_error)?;
+    drop(pinned);
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(GoalStoreError::InvalidInput(
+            "goal database path must not be a symlink".into(),
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(GoalStoreError::InvalidInput(
+            "goal database must be a regular file".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
+    for candidate in [sqlite_sidecar(path, "-wal"), sqlite_sidecar(path, "-shm")] {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(GoalStoreError::InvalidInput(
+                    "goal database sidecars must not be symlinks".into(),
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(GoalStoreError::InvalidInput(
+                    "goal database files must be regular files".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_database_files_strict(path: &Path) -> Result<()> {
+    validate_database_file(path, true, false)?;
+    validate_database_file(&sqlite_sidecar(path, "-wal"), false, false)?;
+    validate_database_file(&sqlite_sidecar(path, "-shm"), false, false)
+}
+
+#[cfg(windows)]
+fn validate_database_files(path: &Path) -> Result<()> {
+    use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
+
+    validate_database_file(path, true, false)?;
+    let parent = path
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_is_non_private_mode = matches!(
+        private_problem(SecureTarget::Path(parent), None, false),
+        Ok(Some(PrivateProblem::Mode))
+    );
+    validate_database_file(
+        &sqlite_sidecar(path, "-wal"),
+        false,
+        parent_is_non_private_mode,
+    )?;
+    validate_database_file(
+        &sqlite_sidecar(path, "-shm"),
+        false,
+        parent_is_non_private_mode,
+    )
+}
+
+#[cfg(windows)]
+fn validate_database_file(
+    path: &Path,
+    required: bool,
+    tighten_inherited_sidecar: bool,
+) -> Result<()> {
+    use vyane_core::securefile::{
+        PRIVATE_FILE_MODE, PrivateProblem, SecureTarget, make_private, private_problem,
+    };
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(GoalStoreError::InvalidInput(
+                "goal database files must not be symlinks".into(),
+            ));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(GoalStoreError::InvalidInput(
+                "goal database must be a regular file".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    match private_problem(SecureTarget::Path(path), None, false) {
+        Ok(None) => Ok(()),
+        Ok(Some(PrivateProblem::Mode)) if tighten_inherited_sidecar => {
+            match make_private(path, Some(PRIVATE_FILE_MODE)) {
+                Ok(()) => {}
+                Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(map_securefile_error(error)),
+            }
+            match private_problem(SecureTarget::Path(path), None, false) {
+                Ok(None) => Ok(()),
+                Ok(Some(PrivateProblem::Owner)) => Err(GoalStoreError::InvalidInput(
+                    "goal database file must be owned by the current user and must not be a symlink or junction"
+                        .into(),
+                )),
+                Ok(Some(PrivateProblem::Mode)) => Err(GoalStoreError::InvalidInput(
+                    "goal database must be a private regular file".into(),
+                )),
+                Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                    Ok(())
+                }
+                Err(error) => Err(map_securefile_error(error)),
+            }
+        }
+        Ok(Some(PrivateProblem::Owner)) => Err(GoalStoreError::InvalidInput(
+            "goal database file must be owned by the current user and must not be a symlink or junction"
+                .into(),
+        )),
+        Ok(Some(PrivateProblem::Mode)) => Err(GoalStoreError::InvalidInput(
+            "goal database must be a private regular file".into(),
+        )),
+        Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => Ok(()),
+        Err(error) => Err(map_securefile_error(error)),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn prepare_database_path(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -3219,4 +3545,187 @@ fn prepare_database_path(path: &Path) -> Result<()> {
         .truncate(false)
         .open(path)?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod windows_securefile_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
+
+    use super::*;
+
+    fn grant_everyone_read(path: &Path, inheritable: bool) {
+        let permission = if inheritable {
+            "*S-1-1-0:(OI)(CI)R"
+        } else {
+            "*S-1-1-0:R"
+        };
+        let output = Command::new("icacls")
+            .arg(path)
+            .arg("/grant")
+            .arg(permission)
+            .output()
+            .expect("run icacls");
+        assert!(
+            output.status.success(),
+            "icacls failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn create_junction(link: &Path, target: &Path) {
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed for {}: {}",
+            link.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn open_creates_private_nested_parent_and_database_file() {
+        let root = crate::test_support::private_tempdir();
+        let nested = root.path().join("nested").join("goals");
+        let path = nested.join("goals.sqlite");
+
+        let store = SqliteGoalStore::open(&path).unwrap();
+        assert_eq!(
+            private_problem(SecureTarget::Path(&nested), None, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            private_problem(SecureTarget::Path(&path), None, false).unwrap(),
+            None
+        );
+        assert_eq!(store.get("local", "goal-missing").unwrap(), None);
+
+        let ro = SqliteGoalStore::open_readonly(&path).unwrap();
+        assert_eq!(ro.get("local", "goal-missing").unwrap(), None);
+    }
+
+    #[test]
+    fn open_and_open_readonly_fail_closed_on_non_private_database_or_wal_sidecar() {
+        let root = crate::test_support::private_tempdir();
+        let db_path = root.path().join("goals.sqlite");
+        let store = SqliteGoalStore::open(&db_path).unwrap();
+        let ro = SqliteGoalStore::open_readonly(&db_path).unwrap();
+
+        grant_everyone_read(&db_path, false);
+        assert_eq!(
+            private_problem(SecureTarget::Path(&db_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+        assert!(matches!(
+            SqliteGoalStore::open(&db_path),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            SqliteGoalStore::open_readonly(&db_path),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.get("local", "goal-any"),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ro.get("local", "goal-any"),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+
+        let wal_db = root.path().join("wal-check.sqlite");
+        let wal_store = SqliteGoalStore::open(&wal_db).unwrap();
+        let wal_ro = SqliteGoalStore::open_readonly(&wal_db).unwrap();
+        let wal_path = sqlite_sidecar(&wal_db, "-wal");
+        std::fs::write(&wal_path, b"wal-fixture").unwrap();
+        grant_everyone_read(&wal_path, false);
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+        assert!(matches!(
+            SqliteGoalStore::open(&wal_db),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            SqliteGoalStore::open_readonly(&wal_db),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            wal_store.get("local", "goal-any"),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            wal_ro.get("local", "goal-any"),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn open_fails_closed_on_directories_and_junctions() {
+        let root = crate::test_support::private_tempdir();
+
+        let dir_as_db = root.path().join("dir.sqlite");
+        std::fs::create_dir(&dir_as_db).unwrap();
+        assert!(matches!(
+            SqliteGoalStore::open(&dir_as_db),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+
+        let wal_dir_db = root.path().join("wal-dir.sqlite");
+        std::fs::create_dir(sqlite_sidecar(&wal_dir_db, "-wal")).unwrap();
+        assert!(matches!(
+            SqliteGoalStore::open(&wal_dir_db),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+
+        let real_target = root.path().join("real-target");
+        std::fs::create_dir(&real_target).unwrap();
+        let _existing = SqliteGoalStore::open(real_target.join("goals.sqlite")).unwrap();
+        let junction_parent = root.path().join("junction-parent");
+        create_junction(&junction_parent, &real_target);
+        let open_result = SqliteGoalStore::open(junction_parent.join("goals.sqlite"));
+        let ro_result = SqliteGoalStore::open_readonly(junction_parent.join("goals.sqlite"));
+        let _ = std::fs::remove_dir(&junction_parent);
+        assert!(matches!(open_result, Err(GoalStoreError::InvalidInput(_))));
+        assert!(matches!(ro_result, Err(GoalStoreError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn open_tightens_newly_created_sidecars_in_non_private_temp_parent() {
+        let root = tempfile::tempdir().unwrap();
+        grant_everyone_read(root.path(), true);
+        assert_eq!(
+            private_problem(SecureTarget::Path(root.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = root.path().join("goals.sqlite");
+        let store = SqliteGoalStore::open(&path).unwrap();
+        assert_eq!(
+            private_problem(SecureTarget::Path(&path), None, false).unwrap(),
+            None
+        );
+        let goal = NewGoal::new("win goal", Utc::now());
+        let created = store.create("local", goal).unwrap();
+        assert_eq!(created.title, "win goal");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None
+                );
+            }
+        }
+    }
 }

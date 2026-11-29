@@ -94,7 +94,12 @@ fn restrict_private(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("restrict directory permissions: {error}"))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        vyane_core::securefile::make_private(path, Some(vyane_core::securefile::PRIVATE_DIR_MODE))
+            .map_err(|error| format!("restrict directory permissions: {error}"))?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
     }
