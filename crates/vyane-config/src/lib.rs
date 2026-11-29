@@ -11,15 +11,21 @@
 //! the CLI. See `docs/plan/WP-01.md` for the work-package plan.
 
 pub mod caller_exclusion;
+pub mod init_template;
 mod layer;
 mod model;
 pub mod policy;
+pub mod profile_activation;
+pub mod profile_writer;
 mod resolve;
 mod secrets;
 pub mod security;
 
 pub use caller_exclusion::{
     CallerEndpointConfig, OFFICIAL_ENDPOINT_DOMAINS, effective_exclusions, has_distinct_backend,
+};
+pub use init_template::{
+    InitConfigSpec, StarterProvider, render_starter_config_toml, write_starter_config,
 };
 pub use layer::ConfigLayers;
 pub use model::{
@@ -35,6 +41,15 @@ pub use policy::{
     EffectiveAgentPolicy, MAX_POLICY_BYTES, ParsePermissionModeError, Policy, PolicyCeiling,
     PolicyCheckRequest, PolicyResult, ToolPermissionMode, check_policy, intersect_ceiling_and_role,
     load_policy_from_path, parse_permission_mode, stricter_permission_mode, stricter_sandbox,
+};
+pub use profile_activation::{
+    ActivationPlan, PROFILE_ACTIVATION_SCHEMA_VERSION, ProfileActivationError, ProviderEnvShape,
+    STATUS_ACTIVATING, STATUS_FAILED, STATUS_RUNNING, is_official_claude_login_profile,
+    plan_profile_activation, profile_harness_kind,
+};
+pub use profile_writer::{
+    MAX_DESCRIPTION_LEN, MAX_MODEL_LEN, ProfileEdit, ProfileEditOutcome, ProfileWriteError,
+    apply_profile_edit, normalize_provider_models, profile_config_version,
 };
 pub use resolve::ResolvedConfig;
 pub use secrets::{env_lookup_with_secrets, load_secrets_file};
