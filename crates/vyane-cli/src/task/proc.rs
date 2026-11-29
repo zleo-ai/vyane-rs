@@ -184,6 +184,7 @@ pub fn signal_process(pid: i32, sig: i32) {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(windows, allow(dead_code))]
 pub fn signal_process(_pid: i32, _sig: i32) {
     // Fail closed. A numeric PID can be reused after exit, so this stub never
     // kills a bare PID. Exact Windows termination is
