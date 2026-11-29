@@ -378,3 +378,86 @@ fn init_template_renders_valid_raw_root_and_writes_privately() {
         assert!(matches!(sym_err, ProfileWriteError::UntrustedSymlink(_)));
     }
 }
+
+#[test]
+fn init_template_default_profile_matching_non_first_provider_preserves_all_providers() {
+    let base = InitConfigSpec::default();
+
+    // Case 1: default_profile matches the second (non-first) provider id.
+    let second_default = InitConfigSpec {
+        default_profile: Some("anthropic".to_owned()),
+        ..base.clone()
+    };
+    let rendered = render_starter_config_toml(&second_default);
+    let parsed: RawRoot = toml::from_str(&rendered).unwrap();
+    assert_eq!(parsed.profiles.len(), 2);
+    let anthropic = parsed.profiles.get("anthropic").unwrap();
+    assert_eq!(anthropic.provider.as_deref(), Some("anthropic"));
+    assert_eq!(anthropic.protocol, Some(Protocol::AnthropicMessages));
+    assert_eq!(anthropic.harness.as_deref(), Some("claude-code"));
+    assert_eq!(
+        anthropic.model.as_ref().map(ModelId::as_str),
+        Some("your-anthropic-model")
+    );
+    let openai = parsed.profiles.get("openai").unwrap();
+    assert_eq!(openai.provider.as_deref(), Some("openai"));
+    assert_eq!(openai.protocol, Some(Protocol::OpenaiResponses));
+    assert_eq!(openai.harness.as_deref(), Some("codex-cli"));
+
+    let mut layers = ConfigLayers::new();
+    layers.merge(&parsed).unwrap();
+    assert!(layers.profiles.contains_key("anthropic"));
+    assert!(layers.profiles.contains_key("openai"));
+
+    // Case 2: default_profile matches the first provider id.
+    let first_default = InitConfigSpec {
+        default_profile: Some("openai".to_owned()),
+        ..base.clone()
+    };
+    let parsed_first: RawRoot =
+        toml::from_str(&render_starter_config_toml(&first_default)).unwrap();
+    assert_eq!(parsed_first.profiles.len(), 2);
+    assert_eq!(
+        parsed_first.profiles["openai"].provider.as_deref(),
+        Some("openai")
+    );
+    assert_eq!(
+        parsed_first.profiles["anthropic"].provider.as_deref(),
+        Some("anthropic")
+    );
+
+    // Case 3: default_profile is custom ("default") -> binds to first provider while keeping all providers.
+    let parsed_default: RawRoot = toml::from_str(&render_starter_config_toml(&base)).unwrap();
+    assert_eq!(parsed_default.profiles.len(), 3);
+    assert_eq!(
+        parsed_default.profiles["default"].provider.as_deref(),
+        Some("openai")
+    );
+    assert_eq!(
+        parsed_default.profiles["openai"].provider.as_deref(),
+        Some("openai")
+    );
+    assert_eq!(
+        parsed_default.profiles["anthropic"].provider.as_deref(),
+        Some("anthropic")
+    );
+
+    // Case 4: default_profile is None -> emits one profile per configured provider.
+    let no_default = InitConfigSpec {
+        default_profile: None,
+        ..base
+    };
+    let parsed_none: RawRoot = toml::from_str(&render_starter_config_toml(&no_default)).unwrap();
+    assert_eq!(parsed_none.profiles.len(), 2);
+    assert_eq!(
+        parsed_none.profiles["openai"].provider.as_deref(),
+        Some("openai")
+    );
+    assert_eq!(
+        parsed_none.profiles["anthropic"].provider.as_deref(),
+        Some("anthropic")
+    );
+    let mut layers_none = ConfigLayers::new();
+    layers_none.merge(&parsed_none).unwrap();
+    assert_eq!(layers_none.profiles.len(), 2);
+}

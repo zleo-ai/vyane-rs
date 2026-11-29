@@ -410,3 +410,125 @@ fn intersect_ceiling_and_role_tightens_monotonically_and_records_ceiling_applied
     assert_eq!(unchanged.budget_tokens, Some(50_000));
     assert!(unchanged.ceiling_applied.is_empty());
 }
+
+#[test]
+fn intersect_ceiling_and_role_disjoint_allowlists_fail_closed_and_stay_restricted() {
+    // Disjoint non-empty allowlists MUST NOT degrade to unrestricted `[]`.
+    let role_policy = Policy {
+        allowed_providers: vec!["claude".into()],
+        ..Default::default()
+    };
+    let disjoint_ceiling = PolicyCeiling {
+        allowed_providers: vec!["codex".into()],
+        ..Default::default()
+    };
+
+    let effective =
+        intersect_ceiling_and_role("implementer", &role_policy, None, Some(&disjoint_ceiling));
+    assert!(effective.allowed_providers.is_empty());
+    assert!(effective.allowlist_enforced);
+    assert!(
+        effective
+            .ceiling_applied
+            .iter()
+            .any(|field| field == "allowed_providers")
+    );
+
+    let effective_policy = effective.to_policy();
+    assert!(effective_policy.allowlist_enforced);
+    assert!(effective_policy.allowed_providers.is_empty());
+    for provider in ["claude", "codex", "gemini"] {
+        let verdict = check_policy(
+            &effective_policy,
+            &PolicyCheckRequest {
+                provider: provider.into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !verdict.allowed,
+            "disjoint allowlist must deny provider {provider:?}"
+        );
+        assert!(
+            verdict.reason.to_ascii_lowercase().contains("allowlist"),
+            "unexpected deny reason: {}",
+            verdict.reason
+        );
+    }
+
+    // Further intersections (with unconstrained or non-empty ceilings) MUST preserve deny-all.
+    let after_unconstrained =
+        intersect_ceiling_and_role("implementer", &effective_policy, None, None);
+    assert!(after_unconstrained.allowlist_enforced);
+    assert!(after_unconstrained.allowed_providers.is_empty());
+    assert!(
+        !check_policy(
+            &after_unconstrained.to_policy(),
+            &PolicyCheckRequest {
+                provider: "claude".into(),
+                ..Default::default()
+            },
+        )
+        .allowed
+    );
+
+    let after_reintersect = intersect_ceiling_and_role(
+        "implementer",
+        &effective_policy,
+        None,
+        Some(&PolicyCeiling {
+            allowed_providers: vec!["claude".into()],
+            ..Default::default()
+        }),
+    );
+    assert!(after_reintersect.allowlist_enforced);
+    assert!(after_reintersect.allowed_providers.is_empty());
+    assert!(
+        !check_policy(
+            &after_reintersect.to_policy(),
+            &PolicyCheckRequest {
+                provider: "claude".into(),
+                ..Default::default()
+            },
+        )
+        .allowed
+    );
+
+    // Default unrestricted policy (`allowed_providers: []`, `allowlist_enforced: false`) stays unrestricted.
+    let unrestricted = intersect_ceiling_and_role("general", &Policy::default(), None, None);
+    assert!(!unrestricted.allowlist_enforced);
+    assert!(unrestricted.allowed_providers.is_empty());
+    assert!(
+        check_policy(
+            &unrestricted.to_policy(),
+            &PolicyCheckRequest {
+                provider: "claude".into(),
+                ..Default::default()
+            },
+        )
+        .allowed
+    );
+
+    // JSON policy with explicit `allowlist_enforced: true` and empty `allowed_providers` fails closed.
+    let dir = tempfile::tempdir().unwrap();
+    let deny_all_path = dir.path().join("deny-all.json");
+    std::fs::write(
+        &deny_all_path,
+        r#"{"allowed_providers": [], "allowlist_enforced": true}"#,
+    )
+    .unwrap();
+    let loaded = load_policy_from_path(&deny_all_path);
+    assert!(loaded.load_error.is_none());
+    assert!(loaded.allowlist_enforced);
+    assert!(loaded.allowed_providers.is_empty());
+    assert!(
+        !check_policy(
+            &loaded,
+            &PolicyCheckRequest {
+                provider: "claude".into(),
+                ..Default::default()
+            },
+        )
+        .allowed
+    );
+}

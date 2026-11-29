@@ -147,6 +147,7 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Fixed
 
+- `vyane-config::policy` now tracks `allowlist_enforced` on `Policy` and `EffectiveAgentPolicy` (with `EffectiveAgentPolicy::to_policy`) so intersecting disjoint non-empty `allowed_providers` lists—or further intersecting an already-restricted empty allowlist—fails closed and denies all providers instead of degrading to unrestricted `[]`, while default unrestricted policies (`allowlist_enforced: false`, empty `allowed_providers`) remain unchanged. `vyane-config::init_template::render_starter_config_toml` now binds `default_profile` to the matching provider when `default_profile` equals a non-first provider id and still emits profiles for all other configured providers without dropping or misbinding any provider.
 - A failed `git worktree add -b` no longer leaves its branch behind, so a
   resumed run can retry the same attempt instead of failing forever on
   "branch already exists". A generated branch that already existed before the
