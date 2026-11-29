@@ -26,12 +26,25 @@ use vyane_core::{
 
 use crate::digest::task_digest;
 use crate::executor::{Executor, ExecutorFactory};
+use crate::retry_policy::{
+    RULE_FATAL, RULE_IDLE, RULE_MAX_RUNTIME, RULE_WALL, RetryDisposition, SupervisionTermination,
+    classify_retry_disposition,
+};
+use crate::supervision::{
+    IdleEnforcement, RunLiveness, RunTermination, SupervisionPolicy, supervision_verdict,
+};
 use crate::{
     AttemptScope, CapabilityAdmissionDecision, CapabilityAdmissionError,
     CapabilityAdmissionEvidence, CapabilityManifest, CapabilityPlanSnapshot,
     CapabilityRejectionReason, CapabilityTargetSnapshot, ExecutionScope, FilesystemCapability,
     IsolationStrength,
 };
+
+/// Default poll interval for the opt-in supervision monitor task.
+const DEFAULT_SUPERVISION_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Lower bound on supervision polling to prevent busy spinning.
+const MIN_SUPERVISION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Owner scope used when the caller does not name one.
 const DEFAULT_OWNER: &str = "local";
@@ -74,6 +87,95 @@ pub struct Dispatcher {
 /// Non-zero-sized so each `Arc` allocation has a distinct stable address.
 struct DispatcherIdentity {
     _marker: u8,
+}
+
+/// Optional execution-loop controls for [`Dispatcher::dispatch_with_options`]
+/// and [`Dispatcher::dispatch_prepared_with_options`].
+///
+/// [`DispatchExecutionOptions::default`] matches ordinary
+/// [`Dispatcher::dispatch`] behavior: zero same-target retries and no
+/// supervision monitor.
+#[derive(Debug, Clone)]
+pub struct DispatchExecutionOptions {
+    /// Maximum additional attempts on the same target before failover (`0` = no retries).
+    pub max_same_target_retries: usize,
+    /// Cancellable delay between same-target retries (default `Duration::ZERO`).
+    pub retry_backoff: Duration,
+    /// Optional supervision policy (`idle_timeout`, `max_runtime`, `wall_timeout`).
+    pub supervision: Option<SupervisionPolicy>,
+    /// Poll interval for the supervision monitor task (floored to `>= 1ms`; default `250ms`).
+    pub supervision_poll_interval: Duration,
+}
+
+impl Default for DispatchExecutionOptions {
+    fn default() -> Self {
+        Self {
+            max_same_target_retries: 0,
+            retry_backoff: Duration::ZERO,
+            supervision: None,
+            supervision_poll_interval: DEFAULT_SUPERVISION_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Classify a [`VyaneError`] for same-target retry using only trusted signals
+/// (`err.kind`, structured `supervision`, and `cleanup_pending`).
+///
+/// Free text in `err.message` alone can never cancel a same-target retry: only
+/// trusted [`ErrorKind`] variants (`Auth`, `Config`, `Unsupported`, `NotFound`,
+/// `SpawnFailed`), trusted [`SupervisionTermination`] stop rules, or
+/// `cleanup_pending == true` can disable retries.
+#[must_use]
+pub fn classify_vyane_error_for_retry(
+    err: &VyaneError,
+    supervision: Option<&SupervisionTermination>,
+    cleanup_pending: bool,
+) -> RetryDisposition {
+    let status = match err.kind {
+        ErrorKind::Timeout => "timeout",
+        ErrorKind::Cancelled => "cancelled",
+        _ => "error",
+    };
+    let trusted_signal: Option<&str> = match err.kind {
+        ErrorKind::Auth => Some("authentication_failed"),
+        ErrorKind::Config | ErrorKind::Unsupported | ErrorKind::NotFound => {
+            Some("blocked by policy")
+        }
+        ErrorKind::SpawnFailed => Some("binary not found"),
+        _ => None,
+    };
+
+    let mut effective_term = match supervision {
+        Some(existing) => Some(existing.clone()),
+        None if cleanup_pending => Some(SupervisionTermination::default()),
+        None => None,
+    };
+    if let Some(term) = effective_term.as_mut() {
+        if term
+            .error_class
+            .as_deref()
+            .is_none_or(|class| class.trim().is_empty())
+            && let Some(rule) = term.rule.as_deref()
+            && matches!(rule, RULE_MAX_RUNTIME | RULE_IDLE | RULE_WALL)
+        {
+            term.error_class = Some(rule.to_owned());
+        }
+        if cleanup_pending {
+            term.cleanup_confirmed = Some(false);
+        }
+    }
+
+    let mut disposition = classify_retry_disposition(
+        status,
+        Some(err.message.as_str()),
+        effective_term.as_ref(),
+        trusted_signal,
+    );
+    if cleanup_pending {
+        disposition.code = "resource_cleanup".to_owned();
+        disposition.retryable = false;
+    }
+    disposition
 }
 
 /// Result of a completed dispatch: the run record, successful answer text
@@ -644,7 +746,46 @@ impl Dispatcher {
         prepared: PreparedDispatch,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
-        self.dispatch_prepared_inner(task, prepared, None, cancel)
+        self.dispatch_prepared_inner(
+            task,
+            prepared,
+            None,
+            DispatchExecutionOptions::default(),
+            cancel,
+        )
+        .await
+    }
+
+    /// Run `task` against `chain` with opt-in same-target retry and supervision
+    /// controls.
+    ///
+    /// Passing [`DispatchExecutionOptions::default`] behaves identically to
+    /// [`Self::dispatch`].
+    pub async fn dispatch_with_options(
+        &self,
+        task: &TaskSpec,
+        chain: Vec<BoundTarget>,
+        options: DispatchExecutionOptions,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome> {
+        let prepared = self.prepare(task, chain)?;
+        self.dispatch_prepared_with_options(task, prepared, options, cancel)
+            .await
+    }
+
+    /// Execute a previously admitted plan with opt-in same-target retry and
+    /// supervision controls.
+    ///
+    /// Passing [`DispatchExecutionOptions::default`] behaves identically to
+    /// [`Self::dispatch_prepared`].
+    pub async fn dispatch_prepared_with_options(
+        &self,
+        task: &TaskSpec,
+        prepared: PreparedDispatch,
+        options: DispatchExecutionOptions,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome> {
+        self.dispatch_prepared_inner(task, prepared, None, options, cancel)
             .await
     }
 
@@ -671,6 +812,7 @@ impl Dispatcher {
                 spawn_authority,
                 lifecycle_reporter,
             }),
+            DispatchExecutionOptions::default(),
             cancel,
         )
         .await
@@ -681,6 +823,7 @@ impl Dispatcher {
         task: &TaskSpec,
         prepared: PreparedDispatch,
         authorized_harness: Option<AuthorizedHarnessDispatch>,
+        options: DispatchExecutionOptions,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
         self.validate_prepared_provenance(&prepared)?;
@@ -743,97 +886,266 @@ impl Dispatcher {
         let mut last_target: Option<Target> = None;
         let mut last_transport: AdapterTransport = AdapterTransport::DirectHttp;
 
-        for (index, admitted) in chain.iter().enumerate() {
+        let run_origin = tokio::time::Instant::now();
+        let mut liveness = options
+            .supervision
+            .as_ref()
+            .map(|_| RunLiveness::new(0.0, Utc::now().timestamp_millis() as f64 / 1000.0));
+        let supervision_poll_interval = options
+            .supervision_poll_interval
+            .max(MIN_SUPERVISION_POLL_INTERVAL);
+
+        'chain: for (index, admitted) in chain.iter().enumerate() {
             let bound = &admitted.bound;
             let has_next = index + 1 < total;
             last_target = Some(bound.target.clone());
             last_transport = bound.transport;
 
-            // Cancellation is checked *before* the factory builds anything, so a
-            // pre-cancelled (or between-attempts cancelled) dispatch produces a
-            // Cancelled run with no factory side effects. Cancelled is not
-            // failover-eligible, so this always aborts the chain.
-            if cancel.is_cancelled() {
-                attempts.push(Attempt {
-                    target: bound.target.clone(),
-                    transport: bound.transport,
-                    started_at: Utc::now(),
-                    duration_ms: 0,
-                    outcome: AttemptOutcome::Err {
-                        kind: ErrorKind::Cancelled,
-                        message: "cancelled by caller".to_string(),
-                        failed_over: false,
-                    },
-                });
-                final_outcome = Err(VyaneError::cancelled());
-                break;
-            }
-
-            let attempt_start_wall = Utc::now();
-            let attempt_start = Instant::now();
-
-            // Attempt = build the executor, then drive one call. A factory
-            // failure is a real attempt failure (e.g. a missing harness
-            // binary) and is gated for failover like any execution error.
-            let outcome = match self.factory.make_scoped(bound, &admitted.scope) {
-                Ok(executor) => {
-                    let harness_context = harness_execution_context(
-                        pinned_workdir.as_ref(),
-                        authorized_harness
-                            .as_ref()
-                            .map(|authorized| &authorized.spawn_authority),
-                    );
-                    self.run_attempt(
-                        executor,
-                        task,
-                        bound,
-                        &session_ctx,
-                        harness_context,
-                        &cancel,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            };
-
-            let duration_ms = attempt_start.elapsed().as_millis() as u64;
-
-            match outcome {
-                Ok(ok) => {
-                    if let Some(u) = ok.usage.as_ref() {
-                        usage_total.get_or_insert_with(Usage::default).add(u);
-                    }
+            for same_target_attempt in 0..=options.max_same_target_retries {
+                // Cancellation is checked *before* the factory builds anything, so a
+                // pre-cancelled (or between-attempts cancelled) dispatch produces a
+                // Cancelled run with no factory side effects. Cancelled is not
+                // retryable or failover-eligible, so this always aborts the chain.
+                if cancel.is_cancelled() {
                     attempts.push(Attempt {
                         target: bound.target.clone(),
                         transport: bound.transport,
-                        started_at: attempt_start_wall,
-                        duration_ms,
-                        outcome: AttemptOutcome::Ok,
-                    });
-                    final_outcome = Ok(ok);
-                    break;
-                }
-                Err(err) => {
-                    // Failover gate: advance only when this error kind is
-                    // eligible AND a target remains. Never re-derive the
-                    // eligibility rule — defer to core.
-                    let failed_over = err.kind.failover_eligible() && has_next;
-                    attempts.push(Attempt {
-                        target: bound.target.clone(),
-                        transport: bound.transport,
-                        started_at: attempt_start_wall,
-                        duration_ms,
+                        started_at: Utc::now(),
+                        duration_ms: 0,
                         outcome: AttemptOutcome::Err {
-                            kind: err.kind,
-                            message: err.message.clone(),
-                            failed_over,
+                            kind: ErrorKind::Cancelled,
+                            message: "cancelled by caller".to_string(),
+                            failed_over: false,
                         },
                     });
-                    final_outcome = Err(err);
-                    if !failed_over {
-                        break;
+                    final_outcome = Err(VyaneError::cancelled());
+                    break 'chain;
+                }
+
+                // If supervision is active, advance liveness for this attempt and
+                // stop before starting if a run-wide cap (`max_runtime`) has
+                // already been exceeded.
+                if let (Some(policy), Some(liveness_state)) =
+                    (options.supervision.as_ref(), liveness.as_mut())
+                {
+                    let now_mono = run_origin.elapsed().as_secs_f64();
+                    let now_wall = Utc::now().timestamp_millis() as f64 / 1000.0;
+                    liveness_state.reset_for_attempt(IdleEnforcement::Stream, now_mono, now_wall);
+                    if let Some(term) = supervision_verdict(policy, liveness_state, 0.0, now_mono) {
+                        let err = error_from_supervision_termination(&term);
+                        let failed_over = err.kind.failover_eligible() && has_next;
+                        attempts.push(Attempt {
+                            target: bound.target.clone(),
+                            transport: bound.transport,
+                            started_at: Utc::now(),
+                            duration_ms: 0,
+                            outcome: AttemptOutcome::Err {
+                                kind: err.kind,
+                                message: err.message.clone(),
+                                failed_over,
+                            },
+                        });
+                        final_outcome = Err(err);
+                        if failed_over {
+                            continue 'chain;
+                        }
+                        break 'chain;
                     }
-                    // else: loop to the next target.
+                }
+
+                let attempt_start_wall = Utc::now();
+                let attempt_start = Instant::now();
+
+                // Attempt = build the executor, then drive one call. A factory
+                // failure is a real attempt failure (e.g. a missing harness
+                // binary) and is gated for retry/failover like any execution error.
+                let (outcome, fired_termination) = match self
+                    .factory
+                    .make_scoped(bound, &admitted.scope)
+                {
+                    Ok(executor) => {
+                        let harness_context = harness_execution_context(
+                            pinned_workdir.as_ref(),
+                            authorized_harness
+                                .as_ref()
+                                .map(|authorized| &authorized.spawn_authority),
+                        );
+                        if let (Some(policy), Some(liveness_state)) =
+                            (options.supervision.as_ref(), liveness.as_ref())
+                        {
+                            let attempt_cancel = cancel.child_token();
+                            let monitor_policy = policy.clone();
+                            let monitor_liveness = liveness_state.clone();
+                            let monitor_cancel = attempt_cancel.clone();
+                            let monitor_outer_cancel = cancel.clone();
+                            let termination_slot: Arc<std::sync::Mutex<Option<RunTermination>>> =
+                                Arc::new(std::sync::Mutex::new(None));
+                            let monitor_slot = Arc::clone(&termination_slot);
+                            let attempt_origin = tokio::time::Instant::now();
+                            let monitor_handle = tokio::spawn(async move {
+                                let mut ticker = tokio::time::interval(supervision_poll_interval);
+                                ticker.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Delay,
+                                );
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = monitor_outer_cancel.cancelled() => break,
+                                        _ = monitor_cancel.cancelled() => break,
+                                        _ = ticker.tick() => {
+                                            let now_mono = run_origin.elapsed().as_secs_f64();
+                                            let elapsed = attempt_origin.elapsed().as_secs_f64();
+                                            if let Some(term) = supervision_verdict(
+                                                &monitor_policy,
+                                                &monitor_liveness,
+                                                elapsed,
+                                                now_mono,
+                                            ) {
+                                                if let Ok(mut guard) = monitor_slot.lock() {
+                                                    *guard = Some(term);
+                                                }
+                                                monitor_cancel.cancel();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            let attempt_result = self
+                                .run_attempt(
+                                    executor,
+                                    task,
+                                    bound,
+                                    &session_ctx,
+                                    harness_context,
+                                    &attempt_cancel,
+                                )
+                                .await;
+
+                            attempt_cancel.cancel();
+                            monitor_handle.abort();
+                            let _ = monitor_handle.await;
+
+                            let fired = termination_slot
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| guard.take());
+                            (attempt_result, fired)
+                        } else {
+                            let attempt_result = self
+                                .run_attempt(
+                                    executor,
+                                    task,
+                                    bound,
+                                    &session_ctx,
+                                    harness_context,
+                                    &cancel,
+                                )
+                                .await;
+                            (attempt_result, None)
+                        }
+                    }
+                    Err(e) => (Err(e), None),
+                };
+
+                let duration_ms = attempt_start.elapsed().as_millis() as u64;
+
+                match outcome {
+                    Ok(ok) => {
+                        if let Some(u) = ok.usage.as_ref() {
+                            usage_total.get_or_insert_with(Usage::default).add(u);
+                        }
+                        attempts.push(Attempt {
+                            target: bound.target.clone(),
+                            transport: bound.transport,
+                            started_at: attempt_start_wall,
+                            duration_ms,
+                            outcome: AttemptOutcome::Ok,
+                        });
+                        final_outcome = Ok(ok);
+                        break 'chain;
+                    }
+                    Err(raw_err) => {
+                        let (err, supervision_term) = if !cancel.is_cancelled()
+                            && let Some(term) = fired_termination.as_ref()
+                        {
+                            (
+                                error_from_supervision_termination(term),
+                                Some(SupervisionTermination::from(term)),
+                            )
+                        } else {
+                            (raw_err, None)
+                        };
+
+                        let can_retry_same_target = !cancel.is_cancelled()
+                            && err.kind != ErrorKind::Cancelled
+                            && same_target_attempt < options.max_same_target_retries
+                            && classify_vyane_error_for_retry(
+                                &err,
+                                supervision_term.as_ref(),
+                                false,
+                            )
+                            .retryable;
+
+                        if can_retry_same_target {
+                            attempts.push(Attempt {
+                                target: bound.target.clone(),
+                                transport: bound.transport,
+                                started_at: attempt_start_wall,
+                                duration_ms,
+                                outcome: AttemptOutcome::Err {
+                                    kind: err.kind,
+                                    message: err.message.clone(),
+                                    failed_over: false,
+                                },
+                            });
+                            final_outcome = Err(err);
+                            if !options.retry_backoff.is_zero() {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        attempts.push(Attempt {
+                                            target: bound.target.clone(),
+                                            transport: bound.transport,
+                                            started_at: Utc::now(),
+                                            duration_ms: 0,
+                                            outcome: AttemptOutcome::Err {
+                                                kind: ErrorKind::Cancelled,
+                                                message: "cancelled by caller".to_string(),
+                                                failed_over: false,
+                                            },
+                                        });
+                                        final_outcome = Err(VyaneError::cancelled());
+                                        break 'chain;
+                                    }
+                                    _ = tokio::time::sleep(options.retry_backoff) => {}
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Failover gate: advance only when this error kind is
+                        // eligible AND a target remains. Never re-derive the
+                        // eligibility rule — defer to core.
+                        let failed_over = err.kind.failover_eligible() && has_next;
+                        attempts.push(Attempt {
+                            target: bound.target.clone(),
+                            transport: bound.transport,
+                            started_at: attempt_start_wall,
+                            duration_ms,
+                            outcome: AttemptOutcome::Err {
+                                kind: err.kind,
+                                message: err.message.clone(),
+                                failed_over,
+                            },
+                        });
+                        final_outcome = Err(err);
+                        if failed_over {
+                            continue 'chain;
+                        }
+                        break 'chain;
+                    }
                 }
             }
         }
@@ -1810,6 +2122,21 @@ where
         _ = cancel.cancelled() => Err(VyaneError::cancelled()),
         r = &mut timed => r,
     }
+}
+
+fn error_from_supervision_termination(term: &RunTermination) -> VyaneError {
+    let kind = if term.rule == RULE_FATAL {
+        match term.error_class.as_str() {
+            "auth_failed" => ErrorKind::Auth,
+            "policy_blocked" => ErrorKind::Config,
+            "runtime_unavailable" => ErrorKind::SpawnFailed,
+            "quota_exhausted" => ErrorKind::RateLimited,
+            _ => ErrorKind::HarnessFailed,
+        }
+    } else {
+        ErrorKind::Timeout
+    };
+    VyaneError::new(kind, term.message())
 }
 
 /// Map a terminal error kind onto a run status. `Timeout`/`Cancelled` keep
