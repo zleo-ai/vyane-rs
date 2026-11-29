@@ -1620,7 +1620,11 @@ fn verify_persists_only_satisfied_criteria_and_reports_platform_limits() {
             "--title",
             "Verify acceptance",
             "--acceptance",
-            "custom:cmd:sh -c exit 0",
+            if cfg!(windows) {
+                "custom:cmd:cmd.exe /c exit 0"
+            } else {
+                "custom:cmd:sh -c exit 0"
+            },
             "--acceptance",
             "manual-confirm:operator approval",
         ],

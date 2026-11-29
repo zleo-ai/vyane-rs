@@ -87,8 +87,9 @@ impl ServiceDirectoryLockConfig {
 /// Opt-in controls for [`VyaneService::dispatch_with_options`].
 ///
 /// The default matches [`VyaneService::dispatch`]: no checkout lock, no audit
-/// file, no same-target retry, no supervision monitor, and explicit-only
-/// harnesses stay on the default assembler.
+/// file, no same-target retry, no supervision monitor, no pre-dispatch
+/// security scan or usage policy, and explicit-only harnesses stay on the
+/// default assembler.
 #[derive(Debug, Clone, Default)]
 pub struct ServiceDispatchOptions {
     pub execution: vyane_kernel::DispatchExecutionOptions,
@@ -101,6 +102,15 @@ pub struct ServiceDispatchOptions {
     /// are rejected before a lock or a spawn. Automatic routing, failover, and
     /// broadcast never consult this flag.
     pub allow_explicit_harnesses: bool,
+    /// Opt-in prompt and system-prompt scan. `None` leaves scanning off unless
+    /// [`vyane_config::Policy::security`] is set on `policy`.
+    ///
+    /// A `block` finding fails closed before a checkout lock or a spawn. The
+    /// error names categories and patterns only.
+    pub security: Option<vyane_config::SecurityPolicyConfig>,
+    /// Opt-in usage policy checked against every failover leg before a checkout
+    /// lock or a spawn. `None` skips the check.
+    pub policy: Option<vyane_config::Policy>,
 }
 
 /// One side-effect-free, fresh CLI-harness dispatch frozen for an immediate
@@ -612,6 +622,8 @@ impl VyaneService {
     /// Dispatch one local task with opt-in execution controls.
     ///
     /// [`ServiceDispatchOptions::default`] matches [`Self::dispatch`].
+    /// `security` and `policy` run only when set, and they reject the task
+    /// before a checkout lock or a spawn.
     pub async fn dispatch_with_options(
         &self,
         params: DispatchParams,
@@ -1087,6 +1099,8 @@ impl VyaneService {
             directory_lock,
             audit_path,
             allow_explicit_harnesses,
+            security,
+            policy,
         } = options;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
@@ -1104,6 +1118,16 @@ impl VyaneService {
                 "explicit-only harnesses cannot be used inside a multi-leg failover chain",
             )
             .into());
+        }
+        enforce_pre_dispatch_security(
+            owner,
+            &task,
+            security.as_ref(),
+            policy.as_ref(),
+            audit_path.as_deref(),
+        )?;
+        if let Some(policy) = policy.as_ref() {
+            enforce_pre_dispatch_policy(owner, &task, &plan.chain, policy, audit_path.as_deref())?;
         }
 
         let explicit_dispatcher;
@@ -1174,6 +1198,119 @@ impl VyaneService {
         .with_model_rates(rates)
         .with_owner(owner.to_owned()))
     }
+}
+
+fn enforce_pre_dispatch_security(
+    owner: &str,
+    task: &TaskSpec,
+    security: Option<&vyane_config::SecurityPolicyConfig>,
+    policy: Option<&vyane_config::Policy>,
+    audit_path: Option<&Path>,
+) -> Result<()> {
+    let Some(security_cfg) = security.or_else(|| policy.and_then(|item| item.security.as_ref()))
+    else {
+        return Ok(());
+    };
+
+    let mut findings = vyane_config::security::scan_text(&task.prompt, security_cfg).findings;
+    if let Some(sys) = task.system.as_deref() {
+        findings.extend(vyane_config::security::scan_text(sys, security_cfg).findings);
+    }
+    let worst = findings
+        .iter()
+        .map(|finding| finding.severity)
+        .max()
+        .unwrap_or(vyane_config::ThreatLevel::LogOnly);
+    let passed = worst != vyane_config::ThreatLevel::Block;
+    if !findings.is_empty()
+        && let Some(path) = audit_path
+    {
+        let event = vyane_ledger::SecurityAuditEvent {
+            timestamp: Utc::now().to_rfc3339(),
+            event: vyane_ledger::SECURITY_SCAN_EVENT.to_owned(),
+            passed,
+            action: worst.as_str().to_owned(),
+            task_summary: String::new(),
+            findings: findings
+                .iter()
+                .map(|finding| vyane_ledger::SecurityFindingRecord {
+                    category: finding.category.as_str().to_owned(),
+                    pattern_name: finding.pattern_name.clone(),
+                    severity: finding.severity.as_str().to_owned(),
+                    matched_text: finding.matched_text.clone(),
+                })
+                .collect(),
+            owner_user_id: owner.to_owned(),
+        };
+        if vyane_ledger::audit::log_security_event(path, &event).is_err() {
+            tracing::warn!("dispatch security audit log write failed");
+        }
+    }
+    if !passed {
+        let categories_joined = security_finding_labels(&findings);
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            format!("dispatch blocked by security scan ({categories_joined})"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn security_finding_labels(findings: &[vyane_config::SecurityFinding]) -> String {
+    let mut labels = Vec::new();
+    for finding in findings {
+        let label = format!("{}/{}", finding.category.as_str(), finding.pattern_name);
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels.join(", ")
+}
+
+fn enforce_pre_dispatch_policy(
+    owner: &str,
+    task: &TaskSpec,
+    chain: &[BoundTarget],
+    policy: &vyane_config::Policy,
+    audit_path: Option<&Path>,
+) -> Result<()> {
+    let (recent_hour_calls, recent_day_calls) = if let Some(path) = audit_path {
+        let now = Utc::now();
+        let recent_hour_calls = if policy.max_calls_per_hour > 0 {
+            vyane_ledger::audit::count_recent(path, now, 1.0, Some(owner)) as u64
+        } else {
+            0
+        };
+        let recent_day_calls = if policy.max_calls_per_day > 0 {
+            vyane_ledger::audit::count_recent(path, now, 24.0, Some(owner)) as u64
+        } else {
+            0
+        };
+        (recent_hour_calls, recent_day_calls)
+    } else {
+        (0, 0)
+    };
+    let timeout_secs = task.timeout.map(|duration| duration.as_secs()).unwrap_or(0);
+    for bound in chain {
+        let req = vyane_config::PolicyCheckRequest {
+            provider: bound.target.provider.as_str().to_owned(),
+            sandbox: task.sandbox.as_str().to_owned(),
+            timeout_secs,
+            recent_hour_calls,
+            recent_day_calls,
+        };
+        let decision = vyane_config::policy::check_policy(policy, &req);
+        if !decision.allowed {
+            let reason = decision.reason;
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                format!("dispatch denied by policy: {reason}"),
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// `acquire_directory_lock_async` is not `Send` because `OnWaiting` has no
