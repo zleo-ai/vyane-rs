@@ -150,8 +150,13 @@ fn sandbox_privilege_rank(sandbox: &str) -> i8 {
 #[serde(default)]
 pub struct Policy {
     pub tool_permission_mode: ToolPermissionMode,
-    /// Empty = all providers allowed.
+    /// Empty = all providers allowed unless [`Self::allowlist_enforced`] is `true`.
     pub allowed_providers: Vec<String>,
+    /// When `true`, [`Self::allowed_providers`] is enforced even if empty
+    /// (for example after intersecting disjoint allowlists), denying all
+    /// providers fail-closed rather than degrading to unrestricted.
+    #[serde(default)]
+    pub allowlist_enforced: bool,
     pub blocked_providers: Vec<String>,
     pub blocked_sandboxes: Vec<String>,
     /// Maximum timeout in seconds (`0` = unlimited).
@@ -234,10 +239,31 @@ pub struct EffectiveAgentPolicy {
     pub tool_permission_mode: ToolPermissionMode,
     pub sandbox: String,
     pub allowed_providers: Vec<String>,
+    /// When `true`, [`Self::allowed_providers`] is enforced even if empty
+    /// (fail-closed deny-all after a disjoint allowlist intersection).
+    #[serde(default)]
+    pub allowlist_enforced: bool,
     pub blocked_providers: Vec<String>,
     pub budget_tokens: Option<u64>,
     pub role: String,
     pub ceiling_applied: Vec<String>,
+}
+
+impl EffectiveAgentPolicy {
+    /// Convert this effective ceiling/role intersection back into a [`Policy`]
+    /// suitable for [`check_policy`] or further [`intersect_ceiling_and_role`]
+    /// tightening without losing [`Self::allowlist_enforced`].
+    #[must_use]
+    pub fn to_policy(&self) -> Policy {
+        Policy {
+            tool_permission_mode: self.tool_permission_mode,
+            allowed_providers: self.allowed_providers.clone(),
+            allowlist_enforced: self.allowlist_enforced,
+            blocked_providers: self.blocked_providers.clone(),
+            budget_tokens: self.budget_tokens,
+            ..Policy::default()
+        }
+    }
 }
 
 /// Intersect an optional manifest [`PolicyCeiling`] with `role_policy`.
@@ -282,10 +308,13 @@ pub fn intersect_ceiling_and_role(
     };
 
     let role_allowed = &role_policy.allowed_providers;
+    let role_restricted = role_policy.allowlist_enforced || !role_allowed.is_empty();
     let ceil_allowed = ceiling
         .map(|c| c.allowed_providers.as_slice())
         .unwrap_or(&[]);
-    let effective_allowed = if !role_allowed.is_empty() && !ceil_allowed.is_empty() {
+    let ceil_restricted = !ceil_allowed.is_empty();
+    let effective_allowlist_enforced = role_restricted || ceil_restricted;
+    let effective_allowed = if role_restricted && ceil_restricted {
         let intersected: Vec<String> = role_allowed
             .iter()
             .filter(|provider| {
@@ -304,11 +333,13 @@ pub fn intersect_ceiling_and_role(
             applied.push("allowed_providers".to_owned());
         }
         intersected
-    } else if !ceil_allowed.is_empty() {
+    } else if ceil_restricted {
         applied.push("allowed_providers".to_owned());
         ceil_allowed.to_vec()
-    } else {
+    } else if role_restricted {
         role_allowed.clone()
+    } else {
+        Vec::new()
     };
 
     let mut effective_blocked: Vec<String> = Vec::new();
@@ -353,6 +384,7 @@ pub fn intersect_ceiling_and_role(
         tool_permission_mode: effective_mode,
         sandbox: effective_sandbox,
         allowed_providers: effective_allowed,
+        allowlist_enforced: effective_allowlist_enforced,
         blocked_providers: effective_blocked,
         budget_tokens: effective_budget,
         role: role.to_owned(),
@@ -416,6 +448,12 @@ pub fn check_policy(policy: &Policy, req: &PolicyCheckRequest) -> PolicyResult {
         .any(|blocked| blocked.eq_ignore_ascii_case(&req.provider))
     {
         return PolicyResult::deny(format!("Provider '{}' is blocked by policy.", req.provider));
+    }
+
+    if policy.allowlist_enforced && policy.allowed_providers.is_empty() {
+        return PolicyResult::deny(
+            "Provider allowlist intersection is empty; all providers are denied.",
+        );
     }
 
     if !policy.allowed_providers.is_empty()
@@ -519,6 +557,12 @@ fn parse_policy_value(value: &serde_json::Value) -> Result<Policy, String> {
     };
 
     let allowed_providers = parse_string_list(obj, "allowed_providers")?;
+    let explicit_allowlist_enforced = match obj.get("allowlist_enforced") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => return Err("allowlist_enforced must be a boolean".to_owned()),
+    };
+    let allowlist_enforced = explicit_allowlist_enforced || !allowed_providers.is_empty();
     let blocked_providers = parse_string_list(obj, "blocked_providers")?;
     let blocked_sandboxes = parse_string_list(obj, "blocked_sandboxes")?;
     let max_timeout = parse_non_neg_u64(obj, "max_timeout")?;
@@ -540,6 +584,7 @@ fn parse_policy_value(value: &serde_json::Value) -> Result<Policy, String> {
     Ok(Policy {
         tool_permission_mode,
         allowed_providers,
+        allowlist_enforced,
         blocked_providers,
         blocked_sandboxes,
         max_timeout,

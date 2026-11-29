@@ -109,14 +109,20 @@ pub fn render_starter_config_toml(spec: &InitConfigSpec) -> String {
         out.push('\n');
     }
 
-    if let Some(default_name) = spec
+    let default_name = spec
         .default_profile
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
-        && let Some(first) = spec.providers.iter().find(|p| !p.id.trim().is_empty())
+        .filter(|v| !v.is_empty());
+
+    if let Some(name) = default_name
+        && let Some(target) = spec
+            .providers
+            .iter()
+            .find(|p| p.id.trim() == name)
+            .or_else(|| spec.providers.iter().find(|p| !p.id.trim().is_empty()))
     {
-        write_profile_section(&mut out, default_name, first);
+        write_profile_section(&mut out, name, target);
     }
 
     for provider in &spec.providers {
@@ -124,11 +130,7 @@ pub fn render_starter_config_toml(spec: &InitConfigSpec) -> String {
         if id.is_empty() {
             continue;
         }
-        if spec
-            .default_profile
-            .as_deref()
-            .is_some_and(|d| d.trim() == id)
-        {
+        if default_name == Some(id) {
             continue;
         }
         write_profile_section(&mut out, id, provider);
