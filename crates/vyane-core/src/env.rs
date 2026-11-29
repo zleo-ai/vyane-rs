@@ -9,8 +9,11 @@
 //!
 //! Vyane therefore spawns harnesses **scrubbed by default**: a minimal
 //! baseline of the parent environment, plus an explicit per-target injection
-//! set derived from configuration. A run's environment is self-contained and
-//! reproducible; inheriting the full parent environment is an opt-in.
+//! set derived from configuration. On Windows that baseline also keeps the
+//! process and profile variables in [`WINDOWS_BASELINE_ENV`], and names are
+//! matched ASCII-case-insensitively. POSIX matching stays case-sensitive.
+//! A run's environment is self-contained and reproducible; inheriting the
+//! full parent environment is an opt-in.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,8 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::target::Secret;
 
-/// Parent variables that survive scrubbing. Everything a well-behaved CLI
-/// needs to start, nothing that redirects model traffic.
+/// Parent variables that survive scrubbing on every platform. Everything a
+/// well-behaved CLI needs to start, nothing that redirects model traffic.
+///
+/// POSIX matching is case-sensitive. Windows matching is ASCII-case-insensitive
+/// and emits these spellings, so a parent `Path` becomes `PATH`.
 pub const BASELINE_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -37,13 +43,48 @@ pub const BASELINE_ENV: &[&str] = &[
     "XDG_CACHE_HOME",
 ];
 
+/// Extra parent variables that survive scrubbing when the child platform is
+/// Windows. These are the system, shell, temp, and profile paths a Windows
+/// process expects. They are not part of the POSIX baseline.
+///
+/// Windows matching is ASCII-case-insensitive and emits these spellings, so
+/// a parent `systemroot` becomes `SystemRoot`. POSIX scrubbing ignores this
+/// list.
+pub const WINDOWS_BASELINE_ENV: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemDrive",
+    "ProgramData",
+    "HOMEDRIVE",
+    "HOMEPATH",
+];
+
+/// Drop every entry whose name matches `key` ASCII-case-insensitively.
+///
+/// Unrelated names, including non-ASCII names that are not an ASCII case
+/// variant of `key`, stay in the map. An empty map is left empty.
+pub fn remove_env_key_case_insensitive(env: &mut BTreeMap<String, String>, key: &str) {
+    env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InheritMode {
-    /// Start from [`BASELINE_ENV`] only (default).
+    /// Start from [`BASELINE_ENV`] only (default). On Windows, also start from
+    /// [`WINDOWS_BASELINE_ENV`]. Windows matches names ASCII-case-insensitively
+    /// and emits the baseline spelling; POSIX matches names case-sensitively.
     #[default]
     Scrub,
     /// Inherit the full parent environment. Opt-in; injected values still win.
+    /// On Windows, a later parent entry replaces any earlier entry whose name
+    /// differs only by ASCII case. POSIX keeps distinct cases as distinct names.
     Full,
 }
 
@@ -69,7 +110,12 @@ impl fmt::Display for InheritMode {
 /// Injected values can carry credentials (an endpoint API key), so they are
 /// held as [`Secret`]s: `Debug` lists only the injected variable names, and
 /// serialization skips the injection set entirely. Only [`EnvPolicy::build`]
-/// exposes the values, when the concrete child environment is assembled.
+/// and [`EnvPolicy::build_for_platform`] expose the values, when the concrete
+/// child environment is assembled.
+///
+/// The stored policy is platform-neutral. [`EnvPolicy::build`] applies the
+/// host (`cfg!(windows)`). [`EnvPolicy::build_for_platform`] applies POSIX
+/// rules when `windows` is false and Windows rules when `windows` is true.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EnvPolicy {
     #[serde(default)]
@@ -108,13 +154,58 @@ impl EnvPolicy {
 
     /// Build the concrete child environment from a snapshot of the parent's.
     ///
-    /// Pure function of `(policy, parent)` — the same inputs always produce
-    /// the same child environment.
+    /// Same as [`Self::build_for_platform`] with `windows` set to
+    /// `cfg!(windows)`. Pure function of `(policy, parent)` on a given host:
+    /// the same inputs always produce the same child environment.
     pub fn build(
         &self,
         parent: impl IntoIterator<Item = (String, String)>,
     ) -> BTreeMap<String, String> {
+        self.build_for_platform(parent, cfg!(windows))
+    }
+
+    /// Build the concrete child environment for an explicit platform.
+    ///
+    /// `windows == false` is the POSIX policy: case-sensitive [`BASELINE_ENV`]
+    /// and `allow` lookups, case-sensitive full inheritance, and case-sensitive
+    /// injection. [`WINDOWS_BASELINE_ENV`] is not inherited.
+    ///
+    /// `windows == true` folds names ASCII-case-insensitively and keeps the
+    /// last parent value for each folded name. Scrubbing emits [`BASELINE_ENV`]
+    /// and [`WINDOWS_BASELINE_ENV`] in the spellings from those lists. An
+    /// `allow` entry that is a case variant of a baseline name does not add
+    /// another key; any other allowed name is inserted with the allow-list
+    /// spelling, and a later allow entry replaces an earlier case variant.
+    /// Injection removes every ASCII case variant of its name before inserting,
+    /// so the injected spelling wins.
+    ///
+    /// Pure function of `(policy, parent, windows)`.
+    pub fn build_for_platform(
+        &self,
+        parent: impl IntoIterator<Item = (String, String)>,
+        windows: bool,
+    ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
+        if windows {
+            self.inherit_windows(&mut out, parent);
+        } else {
+            self.inherit_posix(&mut out, parent);
+        }
+        for (key, value) in &self.inject {
+            if windows {
+                remove_env_key_case_insensitive(&mut out, key);
+            }
+            out.insert(key.clone(), value.expose().to_string());
+        }
+        out
+    }
+
+    /// POSIX rules. Case-sensitive, and identical to the historical `build`.
+    fn inherit_posix(
+        &self,
+        out: &mut BTreeMap<String, String>,
+        parent: impl IntoIterator<Item = (String, String)>,
+    ) {
         match self.mode {
             InheritMode::Full => {
                 out.extend(parent);
@@ -133,11 +224,61 @@ impl EnvPolicy {
                 }
             }
         }
-        for (k, v) in &self.inject {
-            out.insert(k.clone(), v.expose().to_string());
-        }
-        out
     }
+
+    /// Windows rules. The last parent entry for an ASCII-case-insensitive name wins.
+    fn inherit_windows(
+        &self,
+        out: &mut BTreeMap<String, String>,
+        parent: impl IntoIterator<Item = (String, String)>,
+    ) {
+        match self.mode {
+            InheritMode::Full => {
+                for (key, value) in parent {
+                    remove_env_key_case_insensitive(out, &key);
+                    out.insert(key, value);
+                }
+            }
+            InheritMode::Scrub => {
+                let parent = values_by_ascii_lower(parent);
+                for key in BASELINE_ENV.iter().chain(WINDOWS_BASELINE_ENV.iter()) {
+                    let folded = key.to_ascii_lowercase();
+                    if let Some(value) = parent.get(&folded) {
+                        out.insert((*key).to_string(), value.clone());
+                    }
+                }
+                for allow_key in &self.allow {
+                    let folded = allow_key.to_ascii_lowercase();
+                    let Some(value) = parent.get(&folded) else {
+                        continue;
+                    };
+                    if is_baseline_name(allow_key) {
+                        continue;
+                    }
+                    remove_env_key_case_insensitive(out, allow_key);
+                    out.insert(allow_key.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Last parent value for each ASCII-lowercased name, in input order.
+fn values_by_ascii_lower(
+    parent: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    for (key, value) in parent {
+        values.insert(key.to_ascii_lowercase(), value);
+    }
+    values
+}
+
+fn is_baseline_name(key: &str) -> bool {
+    BASELINE_ENV
+        .iter()
+        .chain(WINDOWS_BASELINE_ENV.iter())
+        .any(|candidate| candidate.eq_ignore_ascii_case(key))
 }
 
 #[cfg(test)]
@@ -223,6 +364,27 @@ mod tests {
                 .get("ANTHROPIC_API_KEY")
                 .map(String::as_str),
             Some(CANARY)
+        );
+        for windows in [false, true] {
+            let built = policy.build_for_platform(parent(), windows);
+            assert_eq!(
+                built.get("ANTHROPIC_API_KEY").map(String::as_str),
+                Some(CANARY)
+            );
+            let again = format!("{policy:?}");
+            let again_json = serde_json::to_string(&policy).unwrap_or_default();
+            assert!(!again.contains(CANARY));
+            assert!(!again_json.contains(CANARY));
+            assert!(!again_json.contains("inject"));
+        }
+    }
+
+    #[test]
+    fn build_delegates_to_the_host_platform() {
+        let policy = EnvPolicy::scrubbed().inject("A", "1");
+        assert_eq!(
+            policy.build(parent()),
+            policy.build_for_platform(parent(), cfg!(windows))
         );
     }
 }

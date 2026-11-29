@@ -95,8 +95,7 @@ use vyane_core::task::Effort;
 use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome};
 
 use crate::spawn::{
-    RunControl, RunResult, Termination, env_key_list, materialize_env, parent_env_snapshot,
-    run_capture_with_stdin,
+    RunControl, RunResult, Termination, env_key_list, parent_env_snapshot, run_capture_with_stdin,
 };
 
 /// Metered API key. This adapter removes it and never injects it.
@@ -242,7 +241,9 @@ impl GrokBuildHarness {
     fn prepare_child(&self, job: &HarnessJob, host: PromptHost) -> Result<PreparedChild> {
         let parent = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
         let declared_values = collect_git_work_tree_values(&parent, job);
-        let mut env = materialize_env(&job.env, parent);
+        let mut env = job
+            .env
+            .build_for_platform(parent, host == PromptHost::Windows);
         remove_env_ignore_ascii_case(&mut env, &[ENV_API_KEY]);
         let workdir = nonempty_workdir(job).map(Path::to_path_buf);
         if host != PromptHost::Windows {

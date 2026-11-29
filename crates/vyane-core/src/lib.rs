@@ -64,7 +64,9 @@ pub use binaries::{
 };
 pub use chat::{ChatMessage, ChatOutcome, ChatRequest, Role, StreamEvent};
 pub use cost::{ModelTokenRate, estimate_configured_cost};
-pub use env::{BASELINE_ENV, EnvPolicy, InheritMode};
+pub use env::{
+    BASELINE_ENV, EnvPolicy, InheritMode, WINDOWS_BASELINE_ENV, remove_env_key_case_insensitive,
+};
 pub use error::{ErrorKind, Result, VyaneError};
 pub use identifier::{
     IdentifierProblem, InvalidIdentifier, identifier_problem, validate_identifier,
