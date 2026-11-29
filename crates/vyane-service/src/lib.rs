@@ -193,12 +193,14 @@ pub use selector::{resolve_target_chain, split_targets};
 pub use service::{
     BroadcastParams, DispatchParams, HistoryFilter, OwnerScopedService, PreparedHarnessDispatch,
     RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView, SESSION_VIEW_SCHEMA,
-    SessionNativeState, SessionView, VyaneService,
+    ServiceDirectoryLockConfig, ServiceDispatchOptions, SessionNativeState, SessionView,
+    VyaneService,
 };
 pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
+pub use vyane_kernel::DispatchExecutionOptions;
 pub use vyane_kernel::retry_policy::{RetryDisposition, SupervisionTermination};
 pub use waiting::{
     WAITING_LIST_SCHEMA, WAITING_SOURCE_LIMIT, WaitingItem, WaitingList, WaitingPage, WaitingQuery,

@@ -291,6 +291,31 @@ impl ExecutorFactory for AssemblerFactory {
     }
 }
 
+/// Assembler used only by opt-in single-target explicit dispatch.
+///
+/// [`AssemblerFactory`]'s [`ExecutorFactory`] impl stays on the built-in pool.
+pub(crate) struct ExplicitAssemblerFactory {
+    inner: AssemblerFactory,
+}
+
+impl ExplicitAssemblerFactory {
+    pub(crate) fn new(config: ResolvedConfig) -> Self {
+        Self {
+            inner: AssemblerFactory::new(config),
+        }
+    }
+}
+
+impl ExecutorFactory for ExplicitAssemblerFactory {
+    fn capability_manifest(&self, bound: &BoundTarget) -> CapabilityManifest {
+        self.inner.explicit_capability_manifest(bound)
+    }
+
+    fn make(&self, bound: &BoundTarget) -> Result<Executor> {
+        self.inner.make_explicit(bound)
+    }
+}
+
 /// Build the direct-HTTP `ChatClient` for a `DirectHttp` `BoundTarget`.
 ///
 /// Shared with the CLI's `--stream` path, which needs the same
@@ -1126,5 +1151,33 @@ mod tests {
         ] {
             assert!(!diagnostic.contains(canary));
         }
+    }
+
+    #[test]
+    fn explicit_factory_wrapper_delegates_without_changing_default_make() {
+        let factory = AssemblerFactory::new(ResolvedConfig::default());
+        let wrapper = ExplicitAssemblerFactory::new(ResolvedConfig::default());
+        let agy = bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::Other("agy".into())),
+            Protocol::OpenaiResponses,
+        );
+
+        assert_eq!(
+            factory.make(&agy).err().unwrap().message,
+            "CLI harness is not supported by this assembler"
+        );
+        assert_eq!(
+            factory.capability_manifest(&agy),
+            CapabilityManifest::chat_only()
+        );
+        assert_eq!(
+            wrapper.capability_manifest(&agy),
+            CapabilityManifest::chat_only()
+        );
+        let Executor::Agent(agent) = wrapper.make(&agy).unwrap() else {
+            panic!("explicit wrapper should build agy");
+        };
+        assert_eq!(agent.kind().as_str(), "agy");
     }
 }
