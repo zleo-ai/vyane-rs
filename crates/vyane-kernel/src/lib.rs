@@ -21,6 +21,11 @@
 //! does not call it. Free text in an error string cannot by itself cancel a
 //! retry.
 //!
+//! [`supervision`] resolves liveness vs wall-clock supervision policies, tracks
+//! pure clock-injected run liveness, and evaluates stop verdicts (`fatal_error`,
+//! `max_runtime`, `idle_timeout`, `wall_timeout`). It is unwired:
+//! [`Dispatcher::dispatch`] does not call it.
+//!
 //! See `docs/plan/WP-04.md` for the work-package plan.
 
 mod broadcast;
@@ -30,6 +35,7 @@ mod digest;
 mod dispatch;
 mod executor;
 pub mod retry_policy;
+pub mod supervision;
 
 pub use broadcast::DEFAULT_BROADCAST_CONCURRENCY;
 pub use capability::{
@@ -50,6 +56,16 @@ pub use retry_policy::{
     RULE_IDLE, RULE_MAX_RUNTIME, RULE_WALL, RetryDisposition, SupervisionTermination,
     build_failover_path, classify_error_class, classify_failover_reason,
     classify_retry_disposition, is_fatal_error_class, reason_detail, reason_to_label,
+};
+pub use supervision::{
+    CPU_ACTIVE_RATIO, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_RUNTIME_SECONDS,
+    DEFAULT_PROGRESS_INTERVAL_SECONDS, IDLE_TIMEOUT_ENV, IO_ACTIVE_BYTES_PER_SECOND,
+    IdleEnforcement, MAX_PROGRESS_INTERVAL_SECONDS, MAX_RUNTIME_ENV, PROGRESS_INTERVAL_ENV,
+    ProcessActivityThreshold, RunLiveness, RunLivenessSnapshot, RunTermination,
+    RunTerminationReport, SignalKind, StreamSignal, SupervisionMode, SupervisionPolicy,
+    SupervisionPolicyError, SupervisionPolicyReport, format_duration, is_activity_above_floor,
+    legacy_policy, parse_non_negative_seconds, progress_message, resolve_dispatch_supervision,
+    resolve_progress_interval, supervision_verdict,
 };
 
 // Re-export the cancellation primitive so callers driving the kernel use the
