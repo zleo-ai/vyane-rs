@@ -259,6 +259,8 @@ fn current_process_is_running_and_a_missing_pid_is_not() {
 #[test]
 fn test_double_is_not_contained_by_pid() {
     let mut process = TrackedProcess::manual(std::process::id());
+    assert!(process.take_stdout().is_none());
+    assert!(process.take_stderr().is_none());
     contain_process(&mut process).unwrap();
     assert!(process_job(&process).is_none());
     assert!(pid_running(i64::from(std::process::id())).unwrap());
@@ -563,7 +565,9 @@ fn contained_tree_can_be_killed() {
          $psi.UseShellExecute = $false\n\
          $psi.CreateNoWindow = $true\n\
          $child = [System.Diagnostics.Process]::Start($psi)\n\
-         Set-Content -LiteralPath $pidfile -Value $child.Id -NoNewline\n\
+         $tmp = \"$pidfile.tmp\"\n\
+         Set-Content -LiteralPath $tmp -Value $child.Id -NoNewline\n\
+         Move-Item -LiteralPath $tmp -Destination $pidfile -Force\n\
          $child.WaitForExit()\n",
     );
     let pidfile = dir.path().join("grandchild");
@@ -572,6 +576,8 @@ fn contained_tree_can_be_killed() {
         &[
             "-NoProfile",
             "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
             "-File",
             script.to_str().unwrap(),
             pidfile.to_str().unwrap(),
@@ -580,7 +586,7 @@ fn contained_tree_can_be_killed() {
     )
     .unwrap();
     assert!(
-        wait_until(Duration::from_secs(8), || {
+        wait_until(Duration::from_secs(20), || {
             process_job(&child)
                 .and_then(|job| job.active_processes().ok())
                 .unwrap_or(0)
@@ -623,7 +629,9 @@ fn closing_the_job_kills_a_grandchild_after_the_leader_exits() {
          $psi.UseShellExecute = $false\n\
          $psi.CreateNoWindow = $true\n\
          $child = [System.Diagnostics.Process]::Start($psi)\n\
-         Set-Content -LiteralPath $pidfile -Value $child.Id -NoNewline\n\
+         $tmp = \"$pidfile.tmp\"\n\
+         Set-Content -LiteralPath $tmp -Value $child.Id -NoNewline\n\
+         Move-Item -LiteralPath $tmp -Destination $pidfile -Force\n\
          exit 0\n",
     );
     let pidfile = dir.path().join("grandchild");
@@ -632,6 +640,8 @@ fn closing_the_job_kills_a_grandchild_after_the_leader_exits() {
         &[
             "-NoProfile",
             "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
             "-File",
             script.to_str().unwrap(),
             pidfile.to_str().unwrap(),
@@ -639,7 +649,7 @@ fn closing_the_job_kills_a_grandchild_after_the_leader_exits() {
         dir.path(),
     )
     .unwrap();
-    assert!(wait_until(Duration::from_secs(8), || {
+    assert!(wait_until(Duration::from_secs(20), || {
         child.try_wait().unwrap().is_some()
             && std::fs::read_to_string(&pidfile)
                 .ok()

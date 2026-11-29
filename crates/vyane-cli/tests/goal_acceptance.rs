@@ -1676,7 +1676,7 @@ fn verify_persists_only_satisfied_criteria_and_reports_platform_limits() {
     );
     assert_eq!(
         verified["verification"]["results"][0]["status"],
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             "satisfied"
         } else {
             "inconclusive"
@@ -1688,7 +1688,7 @@ fn verify_persists_only_satisfied_criteria_and_reports_platform_limits() {
     );
     assert_eq!(
         verified["goal"]["acceptance_criteria"][0]["satisfied_at"].is_string(),
-        cfg!(unix)
+        cfg!(any(unix, windows))
     );
     assert!(verified["goal"]["acceptance_criteria"][1]["satisfied_at"].is_null());
 
