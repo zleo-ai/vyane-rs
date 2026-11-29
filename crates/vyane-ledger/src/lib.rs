@@ -24,11 +24,20 @@
 //! - [`audit`] appends and queries owner-scoped JSONL dispatch, security-scan,
 //!   and fixed-metadata device audit rows using `vyane_core::securefile`
 //!   no-follow opens. It is not wired into the CLI or daemon service.
+//! - [`directory_lock`] serializes write dispatches that share one local
+//!   checkout. Subdirectories coalesce onto the nearest `.git` entry, and a
+//!   linked worktree keeps its own lock. The exclusive lock is `fs4` on a
+//!   caller-supplied directory. Metadata is replaced atomically, and
+//!   `proc::probe_pid` only labels a stale holder. `Sandbox::ReadOnly` and
+//!   `VYANE_DISPATCH_DIRECTORY_LOCK` skip the lock and create no files. The
+//!   sync and async acquire functions are not called by the CLI, the service,
+//!   or [`JsonlLedger`].
 //!
 //! See `docs/plan/WP-05.md` for the work-package specification.
 
 pub mod audit;
 pub mod cost;
+pub mod directory_lock;
 pub mod event;
 pub mod feedback;
 pub mod history_archive;
@@ -43,6 +52,12 @@ pub use audit::{
     log_dispatch, log_security_event, normalize_owner_user_id, read_recent,
 };
 pub use cost::{ModelPricing, PriceTable};
+pub use directory_lock::{
+    DEFAULT_MAX_WAIT, DEFAULT_POLL_INTERVAL, DirectoryLockError, DirectoryLockGuard,
+    DirectoryLockOptions, DirectoryLockOutcome, DirectoryLockOutcomeKind, ENV_DISABLE_LOCK,
+    LockHolder, OnWaiting, acquire_directory_lock, acquire_directory_lock_async, checkout_root,
+    describe_holder, lock_paths,
+};
 pub use event::{
     EventCategory, EventCursor, EventDurability, EventLog, EventLogError, EventPage, EventRecord,
     EventResult, EventSource, NewEvent,
