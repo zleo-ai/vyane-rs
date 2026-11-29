@@ -7,7 +7,7 @@
 //! embedding methods can still read the richer durable records explicitly.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,7 @@ use serde::Serialize;
 use vyane_broker::ResidentBrokerSupervisor;
 use vyane_config::ResolvedConfig;
 use vyane_core::{
-    AdapterTransport, AttemptOutcome, BoundTarget, CancellationToken, ErrorKind,
+    AdapterTransport, AttemptOutcome, BoundTarget, CancellationToken, ErrorKind, HarnessKind,
     HarnessLifecycleReporter, HarnessSpawnAuthority, NativeSessionState, NativeSessionTransition,
     ProviderId, RunQuery, RunRecord, RunStatus, Sandbox, SessionRef, SessionSnapshot, Target,
     TaskSpec, Usage, VyaneError,
@@ -60,6 +60,47 @@ pub struct DispatchParams {
     pub system: Option<String>,
     pub timeout_secs: Option<u64>,
     pub labels: Vec<String>,
+}
+
+/// Checkout lock taken for one opt-in dispatch.
+///
+/// [`ServiceDispatchOptions::default`] leaves the lock unset. Read-only runs
+/// and a disabled lock still follow `vyane-ledger`'s own contract and do not
+/// create lock files.
+#[derive(Debug, Clone)]
+pub struct ServiceDirectoryLockConfig {
+    pub locks_dir: PathBuf,
+    pub options: vyane_ledger::DirectoryLockOptions,
+}
+
+impl ServiceDirectoryLockConfig {
+    /// Build a lock config from a caller-supplied locks directory.
+    #[must_use]
+    pub fn new(locks_dir: impl Into<PathBuf>, options: vyane_ledger::DirectoryLockOptions) -> Self {
+        Self {
+            locks_dir: locks_dir.into(),
+            options,
+        }
+    }
+}
+
+/// Opt-in controls for [`VyaneService::dispatch_with_options`].
+///
+/// The default matches [`VyaneService::dispatch`]: no checkout lock, no audit
+/// file, no same-target retry, no supervision monitor, and explicit-only
+/// harnesses stay on the default assembler.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceDispatchOptions {
+    pub execution: vyane_kernel::DispatchExecutionOptions,
+    pub directory_lock: Option<ServiceDirectoryLockConfig>,
+    pub audit_path: Option<PathBuf>,
+    /// Admit one explicit non-`auto` target through
+    /// [`crate::AssemblerFactory::make_explicit`].
+    ///
+    /// `auto` and any multi-leg chain that contains an explicit-only harness
+    /// are rejected before a lock or a spawn. Automatic routing, failover, and
+    /// broadcast never consult this flag.
+    pub allow_explicit_harnesses: bool,
 }
 
 /// One side-effect-free, fresh CLI-harness dispatch frozen for an immediate
@@ -412,6 +453,20 @@ impl VyaneService {
         &self.runtime
     }
 
+    /// Clone this service onto an already-built runtime.
+    ///
+    /// Loaded config and storage paths stay put. Tests inject a mock
+    /// [`vyane_kernel::ExecutorFactory`] by replacing the dispatcher here.
+    /// Later [`Self::scope`] calls snapshot that dispatcher.
+    #[must_use]
+    pub fn with_runtime(&self, runtime: Runtime) -> Self {
+        Self {
+            loaded: Arc::clone(&self.loaded),
+            runtime: Arc::new(runtime),
+            storage_paths: Arc::clone(&self.storage_paths),
+        }
+    }
+
     /// Paths backing this service instance.
     #[must_use]
     pub fn storage_paths(&self) -> &StoragePaths {
@@ -551,6 +606,20 @@ impl VyaneService {
     ) -> Result<DispatchOutcome> {
         self.scope(OwnerContext::single_user_local())
             .dispatch(params, cancel)
+            .await
+    }
+
+    /// Dispatch one local task with opt-in execution controls.
+    ///
+    /// [`ServiceDispatchOptions::default`] matches [`Self::dispatch`].
+    pub async fn dispatch_with_options(
+        &self,
+        params: DispatchParams,
+        options: ServiceDispatchOptions,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome> {
+        self.scope(OwnerContext::single_user_local())
+            .dispatch_with_options(params, options, cancel)
             .await
     }
 
@@ -995,6 +1064,180 @@ impl VyaneService {
         }
         Ok(task)
     }
+
+    async fn dispatch_with_options_with(
+        &self,
+        dispatcher: &vyane_kernel::Dispatcher,
+        owner: &str,
+        params: DispatchParams,
+        options: ServiceDispatchOptions,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome> {
+        if options.allow_explicit_harnesses && params.target.trim().eq_ignore_ascii_case("auto") {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                "explicit-only harnesses cannot be enabled with target \"auto\"",
+            )
+            .into());
+        }
+
+        let selector = params.target.clone();
+        let ServiceDispatchOptions {
+            execution,
+            directory_lock,
+            audit_path,
+            allow_explicit_harnesses,
+        } = options;
+        let mut task = self.task_from_dispatch(params)?;
+        validate_user_routing_labels(&task.labels)?;
+        let plan = self.plan_dispatch(&selector, &mut task)?;
+        let has_explicit_only = plan.chain.iter().any(|bound| {
+            bound
+                .target
+                .harness
+                .as_ref()
+                .is_some_and(HarnessKind::is_explicit_only)
+        });
+        if allow_explicit_harnesses && has_explicit_only && plan.chain.len() != 1 {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
+            )
+            .into());
+        }
+
+        let explicit_dispatcher;
+        let dispatcher = if allow_explicit_harnesses && has_explicit_only {
+            explicit_dispatcher = self.explicit_dispatcher(owner)?;
+            &explicit_dispatcher
+        } else {
+            dispatcher
+        };
+
+        let primary_provider = directory_lock.as_ref().and_then(|_| {
+            plan.chain
+                .first()
+                .map(|bound| bound.target.provider.as_str().to_owned())
+        });
+        let prepared = dispatcher
+            .prepare(&task, plan.chain)
+            .map_err(anyhow::Error::from)?;
+
+        let directory_lock = if let Some(lock_cfg) = directory_lock {
+            let workdir = match &task.workdir {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .context("could not resolve current working directory for directory lock")?,
+            };
+            let mut lock_options = lock_cfg.options;
+            if lock_options.provider.trim().is_empty()
+                && let Some(provider) = primary_provider
+            {
+                lock_options.provider = provider;
+            }
+            Some(
+                acquire_checkout_lock(lock_cfg.locks_dir, workdir, task.sandbox, lock_options)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let dispatch_result = dispatcher
+            .dispatch_prepared_with_options(&task, prepared, execution, cancel)
+            .await
+            .map_err(anyhow::Error::from);
+        drop(directory_lock);
+        let outcome = dispatch_result?;
+        if let Some(path) = audit_path.as_deref() {
+            write_dispatch_audit(owner, path, &selector, &outcome);
+        }
+        Ok(outcome)
+    }
+
+    fn explicit_dispatcher(&self, owner: &str) -> Result<vyane_kernel::Dispatcher> {
+        let config = self.loaded.config.clone();
+        let ceiling = config
+            .harness_permission_ceilings
+            .iter()
+            .fold(Sandbox::Full, |current, ceiling| {
+                current.restrict_with(ceiling.max_sandbox)
+            });
+        let rates = config.model_rates.clone();
+        let factory = Arc::new(crate::factory::ExplicitAssemblerFactory::new(config));
+        Ok(vyane_kernel::Dispatcher::new(
+            factory,
+            Arc::clone(&self.runtime.ledger),
+            Arc::clone(&self.runtime.sessions),
+        )
+        .with_harness_sandbox_ceiling(ceiling)
+        .with_model_rates(rates)
+        .with_owner(owner.to_owned()))
+    }
+}
+
+/// `acquire_directory_lock_async` is not `Send` because `OnWaiting` has no
+/// `Send` bound. A private thread keeps the dispatch future `Send`.
+async fn acquire_checkout_lock(
+    locks_dir: PathBuf,
+    workdir: PathBuf,
+    sandbox: Sandbox,
+    options: vyane_ledger::DirectoryLockOptions,
+) -> Result<vyane_ledger::DirectoryLockGuard> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("vyane-directory-lock".to_owned())
+        .spawn(move || {
+            let result = lock_checkout_on_worker(&locks_dir, &workdir, sandbox, options);
+            let _ = sender.send(result);
+        })
+        .context("could not start directory lock worker")?;
+    receiver
+        .await
+        .context("directory lock worker stopped before reporting a result")?
+}
+
+fn lock_checkout_on_worker(
+    locks_dir: &Path,
+    workdir: &Path,
+    sandbox: Sandbox,
+    options: vyane_ledger::DirectoryLockOptions,
+) -> Result<vyane_ledger::DirectoryLockGuard> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(vyane_ledger::DirectoryLockError::Io)?;
+    let waiting: vyane_ledger::OnWaiting<'_> = None;
+    runtime
+        .block_on(vyane_ledger::acquire_directory_lock_async(
+            locks_dir, workdir, sandbox, options, waiting,
+        ))
+        .map_err(anyhow::Error::from)
+}
+
+fn write_dispatch_audit(owner: &str, audit_path: &Path, selector: &str, outcome: &DispatchOutcome) {
+    let record = &outcome.record;
+    let duration_seconds = record
+        .finished_at
+        .signed_duration_since(record.started_at)
+        .num_milliseconds() as f64
+        / 1000.0;
+    let entry = vyane_ledger::AuditEntry {
+        timestamp: record.finished_at.to_rfc3339(),
+        provider: record.target.provider.as_str().to_owned(),
+        task_summary: String::new(),
+        status: record.status.as_str().to_owned(),
+        duration_seconds,
+        profile: selector.to_owned(),
+        sandbox: record.sandbox.as_str().to_owned(),
+        model: record.target.model.as_str().to_owned(),
+        session_id: record.session_id.clone().unwrap_or_default(),
+        owner_user_id: owner.to_owned(),
+        ..vyane_ledger::AuditEntry::default()
+    };
+    if vyane_ledger::audit::log_dispatch(audit_path, &entry).is_err() {
+        tracing::warn!("dispatch audit log write failed");
+    }
 }
 
 impl OwnerScopedService {
@@ -1056,6 +1299,20 @@ impl OwnerScopedService {
     ) -> Result<DispatchOutcome> {
         self.service
             .dispatch_with(&self.dispatcher, params, cancel)
+            .await
+    }
+
+    /// Dispatch under the frozen owner with opt-in execution controls.
+    ///
+    /// See [`VyaneService::dispatch_with_options`].
+    pub async fn dispatch_with_options(
+        &self,
+        params: DispatchParams,
+        options: ServiceDispatchOptions,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome> {
+        self.service
+            .dispatch_with_options_with(&self.dispatcher, &self.owner, params, options, cancel)
             .await
     }
 
