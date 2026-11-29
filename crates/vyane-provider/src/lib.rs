@@ -7,6 +7,17 @@
 //! A [`Provider`] never stores a key value — only `api_key_env`, the name of
 //! the environment variable Vyane reads the secret from at resolve time. See
 //! `docs/plan/WP-01.md` for the work-package plan.
+//!
+//! [`endpoint_identity`] is an unwired library module providing credential-free
+//! endpoint identity coordinates and scope-isolation helpers. [`Provider`],
+//! service assembly, and the CLI do not call it.
+
+pub mod endpoint_identity;
+
+pub use endpoint_identity::{
+    ENDPOINT_IDENTITY_FIELDS, EndpointIdentity, endpoint_identity_changed,
+    endpoint_identity_matches, endpoint_scoped_value,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
