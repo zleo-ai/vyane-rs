@@ -45,6 +45,7 @@ pub mod receipt;
 pub mod run;
 pub mod securefile;
 pub mod session;
+pub mod session_handle;
 pub mod target;
 pub mod task;
 pub mod tool_chat;
@@ -111,6 +112,7 @@ pub use session::{
     NativeSessionBinding, NativeSessionDomain, NativeSessionState, NativeSessionTransition,
     SessionRecord, SessionRef, SessionSnapshot, SessionUpdate,
 };
+pub use session_handle::{ResumeHandleError, assert_resume_handle};
 pub use target::{
     AdapterTransport, AuthMaterial, AuthStyle, BoundTarget, EXPLICIT_ONLY_HARNESSES, Endpoint,
     HarnessKind, ModelId, Protocol, ProviderId, Sandbox, Secret, Target,
