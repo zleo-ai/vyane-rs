@@ -420,11 +420,16 @@ fn write_resuming_fake_claude(dir: &TempDir) {
         &bin,
         r#"#!/bin/sh
 session=fresh-session
+stream=no
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--resume" ]; then session="resumed-$2"; fi
+  if [ "$1" = "stream-json" ]; then stream=yes; fi
   shift
 done
-printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+# --json runs use one JSON document; streaming runs use stream-json lines.
+if [ "$stream" = yes ]; then
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+fi
 printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1}}\n' "$session"
 "#,
     )
