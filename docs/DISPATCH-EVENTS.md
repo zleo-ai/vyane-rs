@@ -38,8 +38,9 @@ types and new optional fields can appear within `v1`.
 
 1. One `start`, as soon as the run has an id. There is no `start` when the
    invocation is rejected before a run exists.
-2. Zero or more `text_delta`, `reasoning_delta` and `tool_use` events while
-   the target runs. These appear only on the streaming path (see below).
+2. Zero or more `text_delta`, `reasoning_delta`, `tool_use` and
+   `tool_result` events while the target runs. These appear only on the
+   streaming path (see below).
 3. At most one `usage`, when the run reported token usage.
 4. Exactly one terminal event: `result` when a run record exists, whatever its
    status, or `error` when no run record exists. Nothing follows it.
@@ -68,6 +69,13 @@ reasoning; never use `reasoning_delta` to decide whether a run is alive.
 A coding harness started a tool. `name` is the tool name the harness reports
 and `summary` is a short, bounded description of its input. It is for display
 only.
+
+### `tool_result`
+
+A tool the harness started has finished. `name` matches the `tool_use`
+event, `is_error` is `true` when the harness reported a failure, and `summary`
+is `ok` on success or a bounded error message. The tool's output (for example
+the contents of a file it read) is never copied into the event.
 
 ### `usage`
 
@@ -130,12 +138,42 @@ Vyane does not store the native id. The caller keeps it between turns.
 
 ## When deltas appear
 
-Incremental events need a streaming path. Today that is a single direct-HTTP
-target, or a single Claude Code or Codex CLI target, with no `--session`.
-Failover chains, `--session`, and explicit-only harnesses
-(`--allow-explicit-harness`) run through the non-streaming path: `start`, an
-optional `usage`, and the terminal event are still printed, but no deltas.
+Incremental events need a streaming path: a single target with no
+`--session`. Failover chains and `--session` run through the non-streaming
+path: `start`, an optional `usage`, and the terminal event are still printed,
+but no deltas. A target whose adapter cannot stream does the same.
 
-There is no permission-request event. Harness runs are non-interactive: the
-permission level is fixed up front by `--sandbox`, and no harness asks a
-question during a run.
+What each target reports while streaming:
+
+| target | `text_delta` | `reasoning_delta` | `tool_use` | `tool_result` | `usage` |
+| --- | --- | --- | --- | --- | --- |
+| direct HTTP | token deltas | when the endpoint sends them | no | no | yes |
+| Claude Code | one per assistant message | no | yes | no | yes |
+| Codex CLI | one per agent message | no | yes | no | yes |
+| Cursor CLI (`cursor-cli`) | one per assistant segment | yes | yes | yes | yes |
+| Grok Build (`grok-build`) | one per assistant segment | yes | yes | yes | yes |
+| other explicit-only harnesses | no streaming | | | | |
+
+Cursor and Grok Build are explicit-only: they need `--allow-explicit-harness`.
+Their adapters read the CLI's `stream-json` output. What these two CLIs do
+not provide here:
+
+- No token-by-token answer text. Cursor's `--stream-partial-output` repeats
+  text segments, so it is not used; text arrives one segment at a time.
+- No permission or question events. Print mode never asks; permissions are
+  fixed up front (`--sandbox`).
+- Cursor runs only `read-only` (`--mode ask`) or `full`. `write` is refused by
+  the adapter. On a fresh directory Cursor first asks the user to trust the
+  workspace; the adapter never passes `--trust`, so trust the directory once
+  in Cursor itself.
+- On Windows, Cursor is installed as `cursor-agent.cmd`. Vyane refuses to pass
+  a prompt containing characters that `cmd.exe` would interpret through that
+  wrapper; point the configuration at the real executable instead.
+- Grok Build refuses `read-only`, and `write` / `full` need a pinned working
+  directory that the Grok adapter does not accept yet, so `vyane dispatch`
+  cannot run Grok Build today. Its streaming works when the adapter is called
+  directly without a pinned directory.
+
+There is no permission-request event for any target. Harness runs are
+non-interactive: the permission level is fixed up front by `--sandbox`, and no
+harness asks a question during a run.

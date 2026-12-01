@@ -512,3 +512,84 @@ async fn native_session_id_round_trips_through_resume() {
     let parsed: Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(parsed["native_session_id"], "resumed-abc");
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn explicit_cursor_harness_streams_reasoning_tools_and_text() {
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let bin_dir = common::private_tempdir();
+    let config = write_config(
+        &config_dir,
+        r#"
+        [providers.cursor]
+        base_url = ""
+        auth_style = "bearer"
+        protocol = "openai_chat"
+        default_model = ""
+
+        [profiles.cursor]
+        provider = "cursor"
+        protocol = "openai_chat"
+        harness = "cursor-cli"
+        model = ""
+        "#,
+    );
+    let bin = bin_dir.path().join("cursor-agent");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}'
+printf '%s\n' '{"type":"thinking","subtype":"delta","text":"plan"}'
+printf '%s\n' '{"type":"tool_call","subtype":"started","tool_call":{"readToolCall":{"args":{"path":"a.txt"}}}}'
+printf '%s\n' '{"type":"tool_call","subtype":"completed","tool_call":{"readToolCall":{"args":{"path":"a.txt"},"result":{"success":{}}}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde","usage":{"inputTokens":4,"outputTokens":1}}'
+"#,
+    )
+    .expect("write fake cursor");
+    let mut permissions = fs::metadata(&bin).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&bin, permissions).expect("chmod");
+
+    let output = vyane()
+        .env_clear()
+        .env("PATH", bin_dir.path())
+        .env("HOME", std::env::temp_dir())
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "hello",
+            "--target",
+            "cursor",
+            "--allow-explicit-harness",
+            "--events",
+            "ndjson",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let events = events(&output.stdout);
+    assert_eq!(
+        types(&events),
+        [
+            "start",
+            "reasoning_delta",
+            "tool_use",
+            "tool_result",
+            "text_delta",
+            "usage",
+            "result"
+        ]
+    );
+    assert_eq!(events[0]["target"]["harness"], "cursor-cli");
+    assert_eq!(events[3]["is_error"], false);
+    assert_eq!(events[6]["output"], "ok");
+    assert_eq!(
+        events[6]["native_session_id"],
+        "6d3e16b9-8745-4b30-8f33-a676c1ae1dde"
+    );
+}

@@ -245,6 +245,12 @@ pub enum StreamDispatchEvent {
     /// A coding harness invoked a tool. Tool events are observational only;
     /// the final answer still comes from the harness outcome.
     ToolUse { name: String, summary: String },
+    /// A tool the harness invoked has finished. Observational only.
+    ToolResult {
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
 }
 
 /// The successful product of a single attempt, before it becomes an `Attempt`.
@@ -1646,8 +1652,22 @@ impl Dispatcher {
                 vyane_core::HarnessStreamEvent::Delta(text) => {
                     let _ = event_tx.send(StreamDispatchEvent::Delta(text));
                 }
+                vyane_core::HarnessStreamEvent::ReasoningDelta(text) => {
+                    let _ = event_tx.send(StreamDispatchEvent::ReasoningDelta(text));
+                }
                 vyane_core::HarnessStreamEvent::ToolUse { name, summary } => {
                     let _ = event_tx.send(StreamDispatchEvent::ToolUse { name, summary });
+                }
+                vyane_core::HarnessStreamEvent::ToolResult {
+                    name,
+                    summary,
+                    is_error,
+                } => {
+                    let _ = event_tx.send(StreamDispatchEvent::ToolResult {
+                        name,
+                        summary,
+                        is_error,
+                    });
                 }
             }),
         );

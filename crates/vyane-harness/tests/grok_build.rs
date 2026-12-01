@@ -21,11 +21,69 @@ mod posix {
         AuthMaterial, AuthStyle, Endpoint, ModelId, Protocol, Sandbox, Secret,
     };
     use vyane_core::task::{Effort, GenParams, HarnessLifecycleReporter};
-    use vyane_core::traits::{Harness, HarnessExecutionContext, HarnessJob};
+    use vyane_core::traits::{Harness, HarnessExecutionContext, HarnessJob, HarnessStreamEvent};
     use vyane_harness::GrokBuildHarness;
 
     #[cfg(target_os = "linux")]
     use vyane_core::PinnedWorkdir;
+
+    #[tokio::test]
+    async fn stream_reads_the_prompt_from_stdin_and_maps_events() {
+        let dir = TempDir::new().unwrap();
+        let argv_file = dir.path().join("argv.txt");
+        let stdin_file = dir.path().join("stdin.txt");
+        let body = format!(
+            r#"#!/bin/sh
+set -eu
+: > {argv}
+for arg in "$@"; do
+  printf '%s
+' "$arg" >> {argv}
+done
+cat > {stdin}
+printf '%s
+' '{{"type":"system","subtype":"init","session_id":"grok-stream"}}'
+printf '%s
+' '{{"type":"thinking","subtype":"delta","text":"plan"}}'
+printf '%s
+' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"hi"}}]}}}}'
+printf '%s
+' '{{"type":"tool_call","subtype":"started","tool_call":{{"function":{{"name":"run_terminal_cmd","arguments":"{{}}"}}}}}}'
+printf '%s
+' '{{"type":"tool_call","subtype":"completed","tool_call":{{"function":{{"name":"run_terminal_cmd","arguments":"{{}}","result":{{"error":{{"message":"denied"}}}}}}}}}}'
+printf '%s
+' '{{"type":"result","subtype":"success","is_error":false,"result":"hi","session_id":"grok-stream","usage":{{"inputTokens":3,"outputTokens":1}}}}'
+"#,
+            argv = shell_quote(&argv_file),
+            stdin = shell_quote(&stdin_file),
+        );
+        let bin = write_script(&dir, "fake-grok", &body);
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&events);
+        let outcome = harness(&bin)
+            .run_stream(
+                spawning_job("say hi"),
+                CancellationToken::new(),
+                Box::new(move |event| sink.lock().unwrap().push(event)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.text, "hi");
+        assert_eq!(outcome.native_session_id.as_deref(), Some("grok-stream"));
+        assert_eq!(fs::read_to_string(&stdin_file).unwrap(), "say hi");
+        let argv = read_lines(&argv_file);
+        assert!(contains_window(&argv, &["--output-format", "stream-json"]));
+        assert!(!argv.iter().any(|arg| arg == "say hi"));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(matches!(
+            &events[3],
+            HarnessStreamEvent::ToolResult { name, summary, is_error: true }
+                if name == "run_terminal_cmd" && summary == "denied"
+        ));
+    }
 
     static KILL_TREE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -381,12 +439,12 @@ exit 0
         let body = format!("#!/bin/sh\nprintf ran > {}\n", shell_quote(&marker));
         let bin = write_script(&dir, "fake-grok-closed", &body);
 
+        // Plain streaming is supported now; streaming with a lifecycle gate
+        // is not, because the prompt uses stdin, and must refuse before spawn.
+        let mut gated_stream = spawning_job("stream");
+        gated_stream.harness_lifecycle_reporter = Some(HarnessLifecycleReporter::new(|_| Ok(())));
         let stream = harness(&bin)
-            .run_stream(
-                spawning_job("stream"),
-                CancellationToken::new(),
-                Box::new(|_| {}),
-            )
+            .run_stream(gated_stream, CancellationToken::new(), Box::new(|_| {}))
             .await
             .unwrap_err();
         assert_eq!(stream.kind, ErrorKind::Unsupported);
@@ -598,7 +656,7 @@ mod windows {
     use vyane_core::error::ErrorKind;
     use vyane_core::target::{ModelId, Protocol, Sandbox, Secret};
     use vyane_core::task::GenParams;
-    use vyane_core::traits::{Harness, HarnessJob};
+    use vyane_core::traits::{Harness, HarnessJob, HarnessStreamEvent};
     use vyane_core::{SecureTarget, private_problem};
     use vyane_harness::GrokBuildHarness;
 
@@ -741,6 +799,15 @@ fn main() {
     if env::var("GROK_EXIT").ok().as_deref() == Some("1") {
         eprintln!("error: harness failed");
         std::process::exit(1);
+    }
+    if args.iter().any(|arg| arg == "stream-json") {
+        println!("{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-win\"}}");
+        println!("{{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"plan\"}}");
+        println!("{{\"type\":\"tool_call\",\"subtype\":\"started\",\"tool_call\":{{\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{}}\"}}}}}}");
+        println!("{{\"type\":\"tool_call\",\"subtype\":\"completed\",\"tool_call\":{{\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{}}\",\"result\":{{\"success\":{{}}}}}}}}}}");
+        println!("{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}");
+        println!("{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sess-win\",\"usage\":{{\"inputTokens\":5,\"outputTokens\":2}}}}");
+        return;
     }
     let stop = env::var("GROK_STOP").unwrap_or_else(|_| "end_turn".to_string());
     let text = if stop == "cancelled" {
@@ -1062,6 +1129,65 @@ fn main() {
             assert!(!prompt_dir.exists());
             assert!(fs::read_dir(&run_tmp).unwrap().next().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn stream_run_maps_events_and_still_removes_the_prompt_file() {
+        let _guard = WINDOWS_LOCK.lock().await;
+        let root = TempDir::new().unwrap();
+        let workdir = root.path().join("Work");
+        fs::create_dir(&workdir).unwrap();
+        let receipt_dir = root.path().join("receipt");
+        fs::create_dir(&receipt_dir).unwrap();
+        let mut job = spawning_job(PROMPT, workdir);
+        job.params
+            .extra
+            .insert("always_approve".into(), Value::Bool(true));
+        job.env.inject.insert(
+            "GROK_RECEIPT_DIR".into(),
+            Secret::new(receipt_dir.display().to_string()),
+        );
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&events);
+        let outcome = harness(baseline_parent())
+            .run_stream(
+                job,
+                CancellationToken::new(),
+                Box::new(move |event| sink.lock().unwrap().push(event)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.text, "ok");
+        assert_eq!(outcome.native_session_id.as_deref(), Some("sess-win"));
+        let usage = outcome.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (5, 2));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(matches!(&events[0], HarnessStreamEvent::ReasoningDelta(t) if t == "plan"));
+        assert!(
+            matches!(&events[1], HarnessStreamEvent::ToolUse { name, .. } if name == "read_file")
+        );
+        assert!(matches!(
+            &events[2],
+            HarnessStreamEvent::ToolResult {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(matches!(&events[3], HarnessStreamEvent::Delta(t) if t == "ok"));
+
+        let receipt = read_receipt(&receipt_dir);
+        assert!(
+            receipt
+                .argv
+                .windows(2)
+                .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json"),
+            "{:?}",
+            receipt.argv
+        );
+        assert!(!PathBuf::from(&receipt.prompt_file).exists());
     }
 
     fn same_prefix(root: &str, child: &str) -> bool {
