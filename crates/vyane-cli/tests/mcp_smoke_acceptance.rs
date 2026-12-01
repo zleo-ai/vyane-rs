@@ -48,6 +48,9 @@ struct Failure {
 
 struct Isolated {
     root: tempfile::TempDir,
+    /// Process temp directory for the child, kept outside `root` so the
+    /// untouched-root assertion still holds.
+    temp: tempfile::TempDir,
 }
 
 impl Isolated {
@@ -55,7 +58,10 @@ impl Isolated {
         let root = common::private_tempdir();
         fs::write(root.path().join("sentinel"), "untouched").expect("sentinel");
         fs::write(root.path().join("bad.toml"), "this is not toml {\n").expect("bad config");
-        Self { root }
+        Self {
+            root,
+            temp: common::private_tempdir(),
+        }
     }
 
     fn command(&self) -> Command {
@@ -74,6 +80,17 @@ impl Isolated {
             .timeout(Duration::from_secs(30));
         if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile_file);
+        }
+        // With a cleared environment, Windows resolves the temp directory to
+        // the Windows directory, which a normal user cannot write. Give the
+        // child its own temp directory and keep the system root it needs.
+        if cfg!(windows) {
+            command
+                .env("TEMP", self.temp.path())
+                .env("TMP", self.temp.path());
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
+            }
         }
         command
     }
