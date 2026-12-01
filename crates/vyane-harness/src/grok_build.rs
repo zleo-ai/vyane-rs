@@ -72,8 +72,16 @@
 //!   gate for whether a usage object exists; when the vendor reports only that
 //!   total, the split counts stay zero.
 //!
-//! Streaming, a pinned workdir, and live spawn authority fail closed before a
-//! process starts. A lifecycle reporter is also refused before spawn.
+//! [`Harness::run_stream`] uses the same launch with `--output-format
+//! stream-json` forced, on both hosts, and maps each stdout line through
+//! `agent_stream`: thinking deltas, assistant text, tool starts and tool
+//! results. The answer, `session_id` and `usage` come from the last `result`
+//! line; `is_error`, a `subtype` other than `success`, or an empty `result` is
+//! a failure. Grok Build prints no permission-request event in this mode.
+//!
+//! A pinned workdir and live spawn authority fail closed before a process
+//! starts, for both run and stream. A lifecycle reporter is also refused
+//! before spawn.
 //!
 //! This type is not selected by the service assembler. Profiles and routing
 //! keep the Claude Code and Codex CLI support matrix. Callers construct it.
@@ -92,11 +100,15 @@ use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::run::Usage;
 use vyane_core::target::{Endpoint, HarnessKind, Sandbox};
 use vyane_core::task::Effort;
-use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome};
+use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
 
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, parent_env_snapshot, run_capture_with_stdin,
+    run_stream_capture_with_pinned, run_stream_capture_with_stdin,
 };
+
+/// Receives each stdout line while a streaming run is in progress.
+type LineSink = Box<dyn FnMut(&str) + Send + Sync>;
 
 /// Metered API key. This adapter removes it and never injects it.
 const ENV_API_KEY: &str = "XAI_API_KEY";
@@ -288,13 +300,16 @@ impl GrokBuildHarness {
         })
     }
 
-    fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
+    fn classify_result(&self, result: RunResult, stream: bool) -> Result<HarnessOutcome> {
         match result.termination {
             Termination::Cancelled => Err(VyaneError::cancelled()),
             Termination::TimedOut => Err(VyaneError::new(
                 ErrorKind::Timeout,
                 "grok-build harness timed out",
             )),
+            Termination::Exited(code) if stream => {
+                classify_stream_exit(code, &result.stdout, &result.stderr, result.duration)
+            }
             Termination::Exited(code) => {
                 classify_exit(code, &result.stdout, &result.stderr, result.duration)
             }
@@ -577,6 +592,74 @@ fn classify_exit(
         ErrorKind::HarnessFailed,
         failure_message(&parsed.error_text, &parsed.raw),
     ))
+}
+
+/// Classify a `stream-json` run from its last `result` line.
+fn classify_stream_exit(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    duration: std::time::Duration,
+) -> Result<HarnessOutcome> {
+    if code != 0 {
+        return classify_exit(code, stdout, stderr, duration);
+    }
+    let Some(line) = crate::agent_stream::last_result_line(stdout) else {
+        return Err(VyaneError::new(
+            ErrorKind::HarnessFailed,
+            "grok-build stream ended without a result line",
+        ));
+    };
+    let value: Value = serde_json::from_str(line).map_err(|_| {
+        VyaneError::new(
+            ErrorKind::HarnessFailed,
+            "grok-build stream result line was not JSON",
+        )
+    })?;
+    let text = value
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let is_error = value
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subtype = value.get("subtype").and_then(Value::as_str);
+    if is_error || subtype.is_some_and(|subtype| subtype != "success") || text.is_empty() {
+        let detail = match subtype {
+            Some(subtype) => format!(" ({subtype})"),
+            None => String::new(),
+        };
+        return Err(VyaneError::new(
+            ErrorKind::HarnessFailed,
+            format!(
+                "grok-build stream returned an error result{detail}: {}",
+                bound_text(text)
+            ),
+        ));
+    }
+    Ok(HarnessOutcome {
+        text: text.to_string(),
+        native_session_id: value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        usage: crate::agent_stream::result_usage(line),
+        exit_code: code,
+        duration,
+    })
+}
+
+/// Force `--output-format stream-json` in a launch built for one JSON round.
+fn force_stream_format(args: &mut Vec<String>) {
+    match args.iter().position(|arg| arg == "--output-format") {
+        Some(index) if index + 1 < args.len() => args[index + 1] = "stream-json".into(),
+        _ => {
+            args.push("--output-format".into());
+            args.push("stream-json".into());
+        }
+    }
 }
 
 fn failure_message(error_text: &str, raw: &str) -> String {
@@ -1322,43 +1405,92 @@ impl Harness for GrokBuildHarness {
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
+        self.run_mode(job, cancel, None).await
+    }
+
+    async fn run_stream(
+        &self,
+        job: HarnessJob,
+        cancel: CancellationToken,
+        on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
+    ) -> Result<HarnessOutcome> {
+        let mut on_event = on_event;
+        let sink: LineSink = Box::new(move |line: &str| {
+            for event in crate::agent_stream::parse_line(line) {
+                on_event(event);
+            }
+        });
+        self.run_mode(job, cancel, Some(sink)).await
+    }
+}
+
+impl GrokBuildHarness {
+    /// One run. `sink` is `Some` for a streaming run, which forces
+    /// `--output-format stream-json` and classifies from the last result line.
+    async fn run_mode(
+        &self,
+        job: HarnessJob,
+        cancel: CancellationToken,
+        sink: Option<LineSink>,
+    ) -> Result<HarnessOutcome> {
         let host = current_prompt_host();
         let mut launch = build_launch(&job, host)?;
+        let stream = sink.is_some();
+        if stream {
+            force_stream_format(&mut launch.args);
+        }
         let prepared = self.prepare_child(&job, host)?;
         if host == PromptHost::Windows {
             launch.cwd = prepared.cwd.clone();
-            return self.run_windows(&job, launch, prepared, cancel).await;
+            return self.run_windows(&job, launch, prepared, cancel, sink).await;
         }
 
         let stdin = job.prompt.clone();
         tracing::debug!(
             harness = KIND,
+            stream,
             argc = launch.args.len(),
             env_keys = %env_key_list(&prepared.env),
             "spawning grok-build harness"
         );
 
-        let result = run_capture_with_stdin(
-            &self.bin,
-            &launch.args,
-            launch.cwd.as_deref(),
-            &prepared.env,
-            RunControl::new(cancel, job.timeout, None),
-            stdin.as_bytes(),
-        )
-        .await?;
+        let control = RunControl::new(cancel, job.timeout, None);
+        let result = match sink {
+            None => {
+                run_capture_with_stdin(
+                    &self.bin,
+                    &launch.args,
+                    launch.cwd.as_deref(),
+                    &prepared.env,
+                    control,
+                    stdin.as_bytes(),
+                )
+                .await?
+            }
+            Some(sink) => {
+                run_stream_capture_with_stdin(
+                    &self.bin,
+                    &launch.args,
+                    launch.cwd.as_deref(),
+                    &prepared.env,
+                    control,
+                    sink,
+                    stdin.as_bytes(),
+                )
+                .await?
+            }
+        };
 
-        self.classify_result(result)
+        self.classify_result(result, stream)
     }
-}
 
-impl GrokBuildHarness {
     async fn run_windows(
         &self,
         job: &HarnessJob,
         launch: Launch,
         prepared: PreparedChild,
         cancel: CancellationToken,
+        sink: Option<LineSink>,
     ) -> Result<HarnessOutcome> {
         let base = self
             .prompt_temp_base
@@ -1399,20 +1531,38 @@ impl GrokBuildHarness {
 
         // `spawn::run_capture` is compiled only for Unix tests. The production
         // null-stdin path is the same capture with no pinned workdir.
-        let captured = crate::spawn::run_capture_with_pinned(
-            &self.bin,
-            &args,
-            launch.cwd.as_deref(),
-            None,
-            &prepared.env,
-            RunControl::new(cancel, job.timeout, None),
-        )
-        .await;
+        let stream = sink.is_some();
+        let control = RunControl::new(cancel, job.timeout, None);
+        let captured = match sink {
+            None => {
+                crate::spawn::run_capture_with_pinned(
+                    &self.bin,
+                    &args,
+                    launch.cwd.as_deref(),
+                    None,
+                    &prepared.env,
+                    control,
+                )
+                .await
+            }
+            Some(sink) => {
+                run_stream_capture_with_pinned(
+                    &self.bin,
+                    &args,
+                    launch.cwd.as_deref(),
+                    None,
+                    &prepared.env,
+                    control,
+                    sink,
+                )
+                .await
+            }
+        };
         let captured = match captured {
             Ok(result) => result,
             Err(err) => return Err(release_guard(guard, err)),
         };
-        let classified = self.classify_result(captured);
+        let classified = self.classify_result(captured, stream);
         match guard.cleanup() {
             Ok(()) => classified,
             Err(err) => Err(io_error(format!("grok prompt cleanup failed: {err}"))),
@@ -2274,5 +2424,51 @@ error: config unreadable";
         assert_eq!(posix.cwd.as_deref(), Some(work.as_path()));
         assert!(!posix.env.contains_key("XAI_API_KEY"));
         assert!(!posix.env.contains_key("xai_api_key"));
+    }
+
+    #[test]
+    fn stream_exit_reads_the_last_result_line() {
+        let stdout = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"session_id\":\"s-1\",\"usage\":{\"inputTokens\":7,\"outputTokens\":2}}\n",
+        );
+        let outcome =
+            classify_stream_exit(0, stdout, "", std::time::Duration::from_millis(1)).unwrap();
+        assert_eq!(outcome.text, "done");
+        assert_eq!(outcome.native_session_id.as_deref(), Some("s-1"));
+        assert_eq!(outcome.usage.unwrap().input_tokens, 7);
+    }
+
+    #[test]
+    fn stream_exit_without_success_result_is_harness_failed() {
+        let duration = std::time::Duration::from_millis(1);
+        for stdout in [
+            "",
+            "{\"type\":\"assistant\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"result\":\"boom\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"cancelled\",\"result\":\"stopped\"}\n",
+        ] {
+            let err = classify_stream_exit(0, stdout, "", duration).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::HarnessFailed, "{stdout:?}");
+        }
+        let err = classify_stream_exit(2, "", "bad flag", duration).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HarnessFailed);
+    }
+
+    #[test]
+    fn stream_format_replaces_the_one_round_format() {
+        let mut args = vec![
+            "--prompt-file".to_string(),
+            "/dev/stdin".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+        ];
+        force_stream_format(&mut args);
+        assert_eq!(args[3], "stream-json");
+        assert_eq!(args.len(), 4);
+        let mut bare = vec!["--prompt-file".to_string(), "/dev/stdin".to_string()];
+        force_stream_format(&mut bare);
+        assert_eq!(&bare[2..], ["--output-format", "stream-json"]);
     }
 }

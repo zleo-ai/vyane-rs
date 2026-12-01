@@ -18,7 +18,7 @@ use vyane_core::env::{EnvPolicy, InheritMode};
 use vyane_core::error::ErrorKind;
 use vyane_core::target::{AuthMaterial, AuthStyle, Endpoint, ModelId, Protocol, Sandbox, Secret};
 use vyane_core::task::GenParams;
-use vyane_core::traits::{Harness, HarnessExecutionContext, HarnessJob};
+use vyane_core::traits::{Harness, HarnessExecutionContext, HarnessJob, HarnessStreamEvent};
 use vyane_harness::CursorCliHarness;
 
 #[cfg(target_os = "linux")]
@@ -815,4 +815,83 @@ fn pid_is_zombie(pid: &str) -> bool {
         return false;
     }
     String::from_utf8_lossy(&output.stdout).contains('Z')
+}
+
+/// `stream-json` lines in the shape a real Cursor Agent run prints.
+const STREAM_LINES: &[&str] = &[
+    r#"{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/w","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde","model":"m","permissionMode":"default"}"#,
+    r#"{"type":"thinking","subtype":"delta","text":"Plan","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#,
+    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Reading. "}]},"session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#,
+    r#"{"type":"tool_call","subtype":"started","call_id":"c","tool_call":{"readToolCall":{"args":{"path":"a.txt"}}},"session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#,
+    r#"{"type":"tool_call","subtype":"completed","call_id":"c","tool_call":{"readToolCall":{"args":{"path":"a.txt"},"result":{"success":{"content":"file body"}}}},"session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#,
+    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#,
+    r#"{"type":"result","subtype":"success","is_error":false,"result":"Reading. done","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde","usage":{"inputTokens":12,"outputTokens":3,"cacheReadTokens":4,"reasoningTokens":1}}"#,
+];
+
+#[tokio::test]
+async fn stream_maps_events_and_reads_the_final_result_line() {
+    let dir = TempDir::new().unwrap();
+    let argv_file = dir.path().join("argv.txt");
+    let mut body = format!(
+        "#!/bin/sh\nset -eu\n: > {argv}\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> {argv}\ndone\n",
+        argv = shell_quote(&argv_file),
+    );
+    for line in STREAM_LINES {
+        body.push_str(&format!("printf '%s\\n' '{line}'\n"));
+    }
+    let bin = write_script(&dir, "fake-cursor", &body);
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&events);
+    let mut job = base_job("stream this");
+    job.resume = Some("6d3e16b9-8745-4b30-8f33-a676c1ae1dde".into());
+    let outcome = CursorCliHarness::with_binary(bin.to_string_lossy())
+        .run_stream(
+            job,
+            CancellationToken::new(),
+            Box::new(move |event| sink.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.text, "Reading. done");
+    assert_eq!(
+        outcome.native_session_id.as_deref(),
+        Some("6d3e16b9-8745-4b30-8f33-a676c1ae1dde")
+    );
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+
+    let argv = read_lines(&argv_file);
+    assert!(contains_window(&argv, &["--output-format", "stream-json"]));
+    assert!(contains_window(&argv, &["--mode", "ask"]));
+    assert!(contains_window(
+        &argv,
+        &["--resume", "6d3e16b9-8745-4b30-8f33-a676c1ae1dde"]
+    ));
+    assert!(!argv.iter().any(|arg| arg == "--stream-partial-output"));
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert!(matches!(&events[0], HarnessStreamEvent::ReasoningDelta(t) if t == "Plan"));
+    assert!(matches!(&events[1], HarnessStreamEvent::Delta(t) if t == "Reading. "));
+    assert!(matches!(&events[2], HarnessStreamEvent::ToolUse { name, .. } if name == "read"));
+    assert!(matches!(
+        &events[3],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false } if name == "read" && summary == "ok"
+    ));
+    assert!(matches!(&events[4], HarnessStreamEvent::Delta(t) if t == "done"));
+}
+
+#[tokio::test]
+async fn stream_without_a_result_line_is_harness_failed() {
+    let dir = TempDir::new().unwrap();
+    let body = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", STREAM_LINES[2]);
+    let bin = write_script(&dir, "fake-cursor", &body);
+    let err = CursorCliHarness::with_binary(bin.to_string_lossy())
+        .run_stream(base_job("x"), CancellationToken::new(), Box::new(|_| {}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::HarnessFailed);
+    assert!(err.message.contains("missing_result"), "{}", err.message);
 }

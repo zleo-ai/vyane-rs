@@ -1683,6 +1683,54 @@ pub(crate) async fn run_stream_capture_with_pinned(
     control: RunControl,
     on_line: Box<dyn FnMut(&str) + Send + Sync>,
 ) -> Result<RunResult> {
+    run_stream_capture_inner(
+        program,
+        args,
+        cwd,
+        pinned_workdir,
+        env,
+        control,
+        on_line,
+        None,
+    )
+    .await
+}
+
+/// Streaming counterpart to [`run_capture_with_stdin`]: writes
+/// `stdin_payload` to the child, closes the pipe, and streams stdout lines.
+pub(crate) async fn run_stream_capture_with_stdin(
+    program: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    env: &BTreeMap<String, String>,
+    control: RunControl,
+    on_line: Box<dyn FnMut(&str) + Send + Sync>,
+    stdin_payload: &[u8],
+) -> Result<RunResult> {
+    run_stream_capture_inner(
+        program,
+        args,
+        cwd,
+        None,
+        env,
+        control,
+        on_line,
+        Some(stdin_payload),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_capture_inner(
+    program: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    pinned_workdir: Option<&PinnedWorkdir>,
+    env: &BTreeMap<String, String>,
+    control: RunControl,
+    on_line: Box<dyn FnMut(&str) + Send + Sync>,
+    stdin_payload: Option<&[u8]>,
+) -> Result<RunResult> {
     let RunControl {
         cancel,
         timeout,
@@ -1719,6 +1767,12 @@ pub(crate) async fn run_stream_capture_with_pinned(
     #[cfg(not(unix))]
     let inherited_workdir_fd = None;
     let start_gated = lifecycle_reporter.is_some();
+    if stdin_payload.is_some() && start_gated {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "harness prompt stdin cannot share the lifecycle start gate",
+        ));
+    }
     #[cfg(unix)]
     let inherited_target_env = start_gated
         .then(|| InheritedTargetEnv::materialize(env))
@@ -1728,7 +1782,7 @@ pub(crate) async fn run_stream_capture_with_pinned(
     #[cfg(not(unix))]
     let inherited_target_env_fd = None;
     let mut cmd = harness_command(program, args, start_gated)?;
-    cmd.stdin(if start_gated {
+    cmd.stdin(if start_gated || stdin_payload.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -1784,6 +1838,13 @@ pub(crate) async fn run_stream_capture_with_pinned(
         .await?;
     }
     let pgid = process_group_guard.pgid();
+
+    // Write the prompt concurrently with the drains below; see
+    // `run_capture_with_pinned_limit_confined` for why it is not awaited.
+    let _prompt_stdin = match stdin_payload {
+        Some(payload) => write_prompt_stdin(payload, child.stdin.take()),
+        None => PromptStdin::empty(),
+    };
 
     // stdout is read line-by-line with callback; stderr is captured normally.
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));

@@ -148,27 +148,9 @@ fn dispatch_allow_explicit_harness_rejects_auto_exit_2() {
 }
 
 #[test]
-fn dispatch_allow_explicit_harness_rejects_stream_and_detach_exit_2() {
+fn dispatch_allow_explicit_harness_rejects_detach_exit_2() {
     let dir = common::private_tempdir();
     let (bin, marker) = install_agy_marker(dir.path());
-
-    let mut stream = vyane(dir.path());
-    prepend_path(&mut stream, &bin);
-    let stream_output = stream
-        .args([
-            "dispatch",
-            "--target",
-            "agy-test",
-            "--allow-explicit-harness",
-            "--stream",
-            "hello",
-        ])
-        .output()
-        .unwrap();
-    assert_exit_2(
-        &stream_output,
-        "--allow-explicit-harness cannot be combined with --stream",
-    );
 
     let mut detach = vyane(dir.path());
     prepend_path(&mut detach, &bin);

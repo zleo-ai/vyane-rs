@@ -1210,8 +1210,9 @@ pub struct DispatchArgs {
     pub quota_snapshot: Option<PathBuf>,
     /// Opt in to dispatching a single explicitly named target whose harness is
     /// explicit-only (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`,
-    /// `codebuddy`, `agy`). Rejected for `--target auto`, failover chains,
-    /// `--stream`, and `--detach`.
+    /// `codebuddy`, `agy`). Rejected for `--target auto`, failover chains, and
+    /// `--detach`. With `--stream` or `--events`, harnesses that cannot stream
+    /// run without deltas.
     #[arg(long)]
     pub allow_explicit_harness: bool,
     /// Run in the background: spawn a detached worker, print its id, and exit

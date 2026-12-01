@@ -214,9 +214,20 @@ pub struct HarnessOutcome {
 pub enum HarnessStreamEvent {
     /// A fragment of the answer text (from the CLI's stdout).
     Delta(String),
+    /// A fragment of reasoning/thinking text, when the CLI exposes it.
+    /// Optional and never a liveness signal.
+    ReasoningDelta(String),
     /// A tool-use notification — the agent invoked a tool (file edit, command,
     /// etc.). Optional: implementations may emit these for observability.
     ToolUse { name: String, summary: String },
+    /// A tool the agent invoked has finished. `summary` is a short, bounded
+    /// description of the outcome, and `is_error` is true when the CLI
+    /// reported a failure. Optional and observational only.
+    ToolResult {
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
 }
 
 /// An execution shell that runs jobs as a subprocess.

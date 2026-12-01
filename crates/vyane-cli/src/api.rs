@@ -2105,6 +2105,11 @@ enum SsePayload {
         name: String,
         summary: String,
     },
+    ToolResult {
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
     Finished {
         record: Box<RunView>,
         output: Option<String>,
@@ -2122,8 +2127,8 @@ async fn send_sse_terminal(tx: &mpsc::Sender<SsePayload>, payload: SsePayload) {
 
 /// `POST /v1/dispatch/stream` — dispatch a task and stream deltas as
 /// Server-Sent Events. Each event's `data` field is a JSON object with a
-/// `type` discriminator: `delta`, `reasoning_delta`, `tool_use`, `finished`,
-/// or `unsupported`.
+/// `type` discriminator: `delta`, `reasoning_delta`, `tool_use`,
+/// `tool_result`, `finished`, or `unsupported`.
 ///
 /// Works for one direct-HTTP or CLI-harness target, with no failover or session.
 /// When the selected adapter declines streaming, an `unsupported` event is sent
@@ -2206,6 +2211,15 @@ async fn dispatch_stream(
                     StreamDispatchEvent::ToolUse { name, summary } => {
                         SsePayload::ToolUse { name, summary }
                     }
+                    StreamDispatchEvent::ToolResult {
+                        name,
+                        summary,
+                        is_error,
+                    } => SsePayload::ToolResult {
+                        name,
+                        summary,
+                        is_error,
+                    },
                 };
                 // Best-effort send: if the client disconnected (receiver dropped),
                 // the error is silently ignored — the dispatch continues and the

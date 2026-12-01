@@ -353,8 +353,6 @@ fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
     }
     let message = if args.target.trim().eq_ignore_ascii_case("auto") {
         "--allow-explicit-harness cannot be combined with --target auto"
-    } else if args.stream {
-        "--allow-explicit-harness cannot be combined with --stream"
     } else if args.detach {
         "--allow-explicit-harness cannot be combined with --detach"
     } else {
@@ -385,38 +383,28 @@ fn explicit_harness_failover_rejected(args: &DispatchArgs, chain: &[BoundTarget]
         })
 }
 
-async fn run_explicit_harness_dispatch(
-    loaded: LoadedConfig,
-    task: TaskSpec,
-    chain: Vec<BoundTarget>,
-    mode: DispatchOutputMode,
-) -> Result<ExitCode> {
-    let harness_sandbox_ceiling = loaded
-        .config
+/// A dispatcher that can also assemble explicit-only harnesses, sharing the
+/// runtime's ledger and session store.
+fn explicit_harness_dispatcher(
+    config: ResolvedConfig,
+    runtime: &Runtime,
+) -> vyane_kernel::Dispatcher {
+    let harness_sandbox_ceiling = config
         .harness_permission_ceilings
         .iter()
         .fold(Sandbox::Full, |current, ceiling| {
             current.restrict_with(ceiling.max_sandbox)
         });
-    let model_rates = loaded.config.model_rates.clone();
-    let runtime = Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?;
-    let explicit_dispatcher = vyane_kernel::Dispatcher::new(
+    let model_rates = config.model_rates.clone();
+    vyane_kernel::Dispatcher::new(
         Arc::new(ExplicitAssemblerFactory(
-            vyane_service::AssemblerFactory::new(loaded.config),
+            vyane_service::AssemblerFactory::new(config),
         )),
         Arc::clone(&runtime.ledger),
         Arc::clone(&runtime.sessions),
     )
     .with_harness_sandbox_ceiling(harness_sandbox_ceiling)
-    .with_model_rates(model_rates);
-    let prepared = explicit_dispatcher.prepare(&task, chain.clone())?;
-    if mode == DispatchOutputMode::Events {
-        emit_dispatch_start(&task, &prepared, &chain);
-    }
-    let outcome = explicit_dispatcher
-        .dispatch_prepared(&task, prepared, cancellation_token())
-        .await?;
-    finish_foreground_dispatch(mode, outcome)
+    .with_model_rates(model_rates)
 }
 
 /// How a foreground dispatch reports its progress and result on stdout.
@@ -608,10 +596,11 @@ async fn run_foreground_dispatch(
 ) -> Result<ExitCode> {
     // Events mode streams whenever the target can, without needing --stream.
     let want_stream = args.stream || mode == DispatchOutputMode::Events;
-    if args.allow_explicit_harness {
-        return run_explicit_harness_dispatch(loaded, task, chain, mode).await;
-    }
-    let runtime = Runtime::new(loaded.config, StoragePaths::resolve()?)?;
+    let runtime = Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?;
+    let explicit = args
+        .allow_explicit_harness
+        .then(|| explicit_harness_dispatcher(loaded.config, &runtime));
+    let dispatcher = explicit.as_ref().unwrap_or(&runtime.dispatcher);
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
     // still honored if control falls through to `Dispatcher::dispatch`.
@@ -622,11 +611,11 @@ async fn run_foreground_dispatch(
         match streamable_target(&chain, &task) {
             Some(bound) => {
                 let bound = bound.clone();
-                let prepared = runtime.dispatcher.prepare(&task, chain.clone())?;
+                let prepared = dispatcher.prepare(&task, chain.clone())?;
                 if mode == DispatchOutputMode::Events {
                     emit_dispatch_start(&task, &prepared, &chain);
                 }
-                match run_dispatch_streaming(&runtime, &task, &prepared, mode, cancel.clone())
+                match run_dispatch_streaming(dispatcher, &task, &prepared, mode, cancel.clone())
                     .await?
                 {
                     Some(code) => return Ok(code),
@@ -655,15 +644,14 @@ async fn run_foreground_dispatch(
     let prepared = match stream_fallback {
         Some(prepared) => prepared,
         None => {
-            let prepared = runtime.dispatcher.prepare(&task, chain.clone())?;
+            let prepared = dispatcher.prepare(&task, chain.clone())?;
             if mode == DispatchOutputMode::Events {
                 emit_dispatch_start(&task, &prepared, &chain);
             }
             prepared
         }
     };
-    let outcome = runtime
-        .dispatcher
+    let outcome = dispatcher
         .dispatch_prepared(&task, prepared, cancel)
         .await?;
     finish_foreground_dispatch(mode, outcome)
@@ -700,15 +688,14 @@ fn streamable_target<'a>(chain: &'a [BoundTarget], task: &TaskSpec) -> Option<&'
 /// declined streaming (`ErrorKind::Unsupported`) so the caller can fall back
 /// to non-streaming `Dispatcher::dispatch`.
 async fn run_dispatch_streaming(
-    runtime: &Runtime,
+    dispatcher: &vyane_kernel::Dispatcher,
     task: &TaskSpec,
     prepared: &vyane_kernel::PreparedDispatch,
     mode: DispatchOutputMode,
     cancel: CancellationToken,
 ) -> Result<Option<ExitCode>> {
     let json = mode != DispatchOutputMode::Text;
-    let outcome = runtime
-        .dispatcher
+    let outcome = dispatcher
         .dispatch_stream_prepared(task, prepared, cancel, move |event| {
             if mode == DispatchOutputMode::Events {
                 crate::dispatch_events::emit_stream_event(&event);
@@ -721,8 +708,9 @@ async fn run_dispatch_streaming(
                         let _ = std::io::stdout().flush();
                     }
                 }
-                vyane_kernel::StreamDispatchEvent::ReasoningDelta(_) => {
-                    // Reasoning deltas are not printed to stdout.
+                vyane_kernel::StreamDispatchEvent::ReasoningDelta(_)
+                | vyane_kernel::StreamDispatchEvent::ToolResult { .. } => {
+                    // Reasoning and tool results are not printed in text mode.
                 }
                 vyane_kernel::StreamDispatchEvent::ToolUse { name, summary } => {
                     if !json {
