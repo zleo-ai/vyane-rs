@@ -189,6 +189,13 @@ pub struct DispatchOutcome {
     pub record: RunRecord,
     pub output: Option<String>,
     pub persistence: DispatchPersistence,
+    /// Native session id the winning harness reported, which a caller may
+    /// pass back as [`TaskSpec::native_resume`] to continue that session.
+    /// It is not written to the ledger, and it is left out of this value's
+    /// serialized form so existing wire shapes do not change; each front end
+    /// decides whether to show it.
+    #[serde(skip)]
+    pub native_session_id: Option<String>,
 }
 
 /// Ledger and session writes that happen after the model call has finished.
@@ -408,6 +415,7 @@ fn prepare_dispatch_inner(
             "dispatch received an empty target chain; resolution must supply at least one target",
         ));
     }
+    validate_explicit_native_resume(task, &chain)?;
 
     // Inspect every manifest up front. A factory implementation must keep
     // this method side-effect-free; actual construction belongs to
@@ -1260,6 +1268,7 @@ impl Dispatcher {
             record,
             output,
             persistence: DispatchPersistence { ledger, session },
+            native_session_id: session_id_from_run,
         })
     }
 
@@ -1592,7 +1601,9 @@ impl Dispatcher {
             params: bound.params.clone(),
             workdir: task.workdir.clone(),
             sandbox: task.sandbox,
-            resume: None, // streaming path does not support session resume
+            // Logical sessions never stream; an explicit native handle was
+            // admitted in `prepare`.
+            resume: task.native_resume.clone(),
             env: EnvPolicy::scrubbed(),
             timeout: task.timeout,
             harness_lifecycle_reporter: task.harness_lifecycle_reporter.clone(),
@@ -1653,6 +1664,7 @@ impl Dispatcher {
             Ok(outcome) => {
                 let text = outcome.text.clone();
                 let usage = outcome.usage;
+                let native_session_id = outcome.native_session_id.clone();
                 let result: (String, Option<Usage>) = (text.clone(), usage);
                 let result_ref: std::result::Result<&(String, Option<Usage>), &VyaneError> =
                     Ok(&result);
@@ -1668,6 +1680,7 @@ impl Dispatcher {
                     .await;
                 if outcome.record.status == RunStatus::Success {
                     outcome.output = Some(text);
+                    outcome.native_session_id = native_session_id;
                 }
                 Ok(Some(outcome))
             }
@@ -1785,6 +1798,7 @@ impl Dispatcher {
                 ledger,
                 session: PersistenceStep::NotRequested,
             },
+            native_session_id: None,
         }
     }
 
@@ -1929,9 +1943,10 @@ impl Dispatcher {
                     workdir: task.workdir.clone(),
                     sandbox: task.sandbox,
                     // Any stored native state is rejected before executor
-                    // construction. Fresh harness runs therefore never receive
-                    // an inferred or stale resume id through this path.
-                    resume: None,
+                    // construction, so this is never an inferred or stale id.
+                    // It is only the caller's explicit handle, which `prepare`
+                    // admitted for one read-only target with no session.
+                    resume: task.native_resume.clone(),
                     env: EnvPolicy::scrubbed(),
                     timeout: task.timeout,
                     harness_lifecycle_reporter: task.harness_lifecycle_reporter.clone(),
@@ -2023,6 +2038,61 @@ fn validate_session_snapshot_identity(
         ));
     }
     Ok(())
+}
+
+/// Admit a caller-supplied native resume handle, or refuse the plan.
+///
+/// [`Dispatcher::prepare`] always runs this check. Front ends may call it
+/// earlier to report a bad request as an input error.
+///
+/// The handle is accepted only when the run cannot reach any other native
+/// session domain by accident: exactly one target, a CLI harness whose
+/// adapter supports resume, no logical session (which carries its own native
+/// state), and a read-only sandbox. Mutating resume stays refused because a
+/// resumed CLI session may carry its own working directory, which this
+/// kernel cannot yet prove equals the pinned workdir.
+pub fn validate_explicit_native_resume(task: &TaskSpec, chain: &[BoundTarget]) -> Result<()> {
+    let Some(handle) = task.native_resume.as_deref() else {
+        return Ok(());
+    };
+    if handle.trim().is_empty() {
+        return Err(VyaneError::config("native resume handle is empty"));
+    }
+    if task.session.is_some() {
+        return Err(VyaneError::config(
+            "native resume cannot be combined with a logical session",
+        ));
+    }
+    let [bound] = chain else {
+        return Err(VyaneError::config(
+            "native resume requires exactly one target; failover chains are refused",
+        ));
+    };
+    let harness = match (&bound.transport, &bound.target.harness) {
+        (AdapterTransport::CliWrap, Some(harness)) if harness.supports_native_resume() => harness,
+        _ => {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "native resume needs a CLI harness that supports it (claude-code, codex-cli, cursor-cli, grok-build); target {} does not",
+                    bound.target
+                ),
+            ));
+        }
+    };
+    if task.sandbox != vyane_core::Sandbox::ReadOnly {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "native resume is read-only for now; write and full resume need a verified session workdir",
+        ));
+    }
+    match vyane_core::assert_resume_handle(handle, harness.as_str()) {
+        Ok(trimmed) if trimmed == handle => Ok(()),
+        Ok(_) => Err(VyaneError::config(
+            "native resume handle must not have surrounding whitespace",
+        )),
+        Err(error) => Err(VyaneError::config(error.to_string())),
+    }
 }
 
 fn validate_native_resume(prepared: &PreparedDispatch, session_ctx: &SessionContext) -> Result<()> {

@@ -49,6 +49,7 @@ pub use digest::task_digest;
 pub use dispatch::{
     DispatchExecutionOptions, DispatchOutcome, DispatchPersistence, Dispatcher, PersistenceStep,
     PreparedDispatch, StreamDispatchEvent, classify_vyane_error_for_retry,
+    validate_explicit_native_resume,
 };
 pub use executor::{Executor, ExecutorFactory};
 pub use retry_policy::{

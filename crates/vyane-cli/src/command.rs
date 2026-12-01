@@ -340,6 +340,14 @@ impl vyane_kernel::ExecutorFactory for ExplicitAssemblerFactory {
 }
 
 fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
+    if args.resume.is_some() && args.target.trim().eq_ignore_ascii_case("auto") {
+        // A native handle belongs to one harness; routing could pick another.
+        report_input_error(
+            args.events.is_some(),
+            "--resume cannot be combined with --target auto",
+        );
+        return Some(ExitCode::from(2));
+    }
     if !args.allow_explicit_harness {
         return None;
     }
@@ -447,6 +455,7 @@ fn emit_dispatch_start(
             first,
             sandbox: task.sandbox,
             chain_length: chain.len(),
+            resume: task.native_resume.as_deref(),
         });
     }
 }
@@ -465,9 +474,10 @@ fn finish_foreground_dispatch(
     let status = outcome.record.status;
     let persistence = outcome.persistence;
     let output = outcome.output;
+    let native_session_id = outcome.native_session_id;
 
     if mode == DispatchOutputMode::Json {
-        print_run_json(outcome.record, output, persistence)?;
+        print_run_json(outcome.record, output, persistence, native_session_id)?;
     } else if let Some(text) = output.as_deref() {
         println!("{text}");
     } else if let Some(error) = &outcome.record.error {
@@ -511,12 +521,14 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         if let Some(session) = args.session.as_ref() {
             task.session = Some(SessionRef::try_new(session.clone())?);
         }
+        task.native_resume = args.resume.clone();
         let plan = vyane_service::plan_dispatch_with(
             &loaded,
             &args.target,
             &mut task,
             args.quota_snapshot.as_deref(),
         )?;
+        vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
         if explicit_harness_failover_rejected(&args, &plan.chain) {
             bail!(
                 "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
@@ -756,9 +768,10 @@ async fn run_dispatch_streaming(
             let status = outcome.record.status;
             let persistence = outcome.persistence;
             let output = outcome.output;
+            let native_session_id = outcome.native_session_id;
 
             if json {
-                print_run_json(outcome.record, output, persistence)?;
+                print_run_json(outcome.record, output, persistence, native_session_id)?;
             } else if status != RunStatus::Success
                 && let Some(error) = &outcome.record.error
             {
@@ -3804,13 +3817,15 @@ fn print_run_json(
     record: vyane_core::RunRecord,
     output: Option<String>,
     persistence: vyane_kernel::DispatchPersistence,
+    native_session_id: Option<String>,
 ) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&RunJson {
             record,
             output,
-            persistence
+            persistence,
+            native_session_id,
         })?
     );
     Ok(())

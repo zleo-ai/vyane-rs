@@ -370,3 +370,140 @@ async fn harness_stream_emits_tool_use_between_text_deltas() {
     assert_eq!(events[5]["status"], "success");
     assert_eq!(events[5]["output"], "done");
 }
+
+#[test]
+fn resume_conflicts_with_session_and_detach() {
+    for extra in [["--session", "logical"], ["--detach", "--json"]] {
+        vyane()
+            .args([
+                "dispatch", "hello", "--target", "review", "--resume", "sess-1",
+            ])
+            .args(extra)
+            .assert()
+            .code(2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_on_a_direct_http_target_is_an_input_error() {
+    let server = MockServer::start().await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let config = write_config(&config_dir, &responses_config(&server));
+
+    for target in ["review", "auto"] {
+        let output = vyane()
+            .env("VYANE_CLI_TEST_KEY", "sk-test")
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch", "hello", "--target", target, "--resume", "sess-1", "--events", "ndjson",
+            ])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let events = events(&output.stdout);
+        assert_eq!(types(&events), ["error"], "target {target}");
+        assert_eq!(events[0]["exit_code"], 2);
+    }
+    assert!(!data_dir.path().join("ledger.jsonl").exists());
+}
+
+/// A fake Claude Code that reports `resumed-<id>` as its session id when it
+/// is started with `--resume <id>`, and `fresh-session` otherwise.
+#[cfg(unix)]
+fn write_resuming_fake_claude(dir: &TempDir) {
+    let bin = dir.path().join("claude");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+session=fresh-session
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--resume" ]; then session="resumed-$2"; fi
+  shift
+done
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1}}\n' "$session"
+"#,
+    )
+    .expect("write fake claude");
+    let mut permissions = fs::metadata(&bin).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&bin, permissions).expect("chmod");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_session_id_round_trips_through_resume() {
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let bin_dir = common::private_tempdir();
+    let config = write_config(
+        &config_dir,
+        r#"
+        [providers.native]
+        base_url = "https://unused.invalid"
+        auth_style = "x_api_key"
+        protocol = "anthropic_messages"
+        default_model = "test-model"
+
+        [profiles.builder]
+        provider = "native"
+        protocol = "anthropic_messages"
+        harness = "claude-code"
+        model = "test-model"
+        "#,
+    );
+    write_resuming_fake_claude(&bin_dir);
+    let run = |extra: &[&str]| {
+        let output = vyane()
+            .env_clear()
+            .env("PATH", bin_dir.path())
+            .env("HOME", std::env::temp_dir())
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch", "hello", "--target", "builder", "--events", "ndjson",
+            ])
+            .args(extra)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        events(&output.stdout)
+    };
+
+    let first = run(&[]);
+    assert!(first[0].get("resume").is_none());
+    let result = first.last().expect("result");
+    assert_eq!(result["type"], "result");
+    let native = result["native_session_id"].as_str().expect("native id");
+    assert_eq!(native, "fresh-session");
+
+    let second = run(&["--resume", native]);
+    assert_eq!(second[0]["type"], "start");
+    assert_eq!(second[0]["resume"], native);
+    let result = second.last().expect("result");
+    assert_eq!(result["native_session_id"], "resumed-fresh-session");
+
+    // --json carries the same id for callers that do not stream.
+    let output = vyane()
+        .env_clear()
+        .env("PATH", bin_dir.path())
+        .env("HOME", std::env::temp_dir())
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch", "hello", "--target", "builder", "--json", "--resume", "abc",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(parsed["native_session_id"], "resumed-abc");
+}
