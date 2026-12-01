@@ -174,6 +174,12 @@ pub struct TaskSpec {
     pub sandbox: Sandbox,
     /// Continue an existing session instead of starting fresh.
     pub session: Option<SessionRef>,
+    /// Caller-supplied native session handle to resume in the harness itself
+    /// (for example a Claude Code session id or a Codex thread id), returned
+    /// by an earlier run. This is not a logical Vyane session and is never
+    /// stored. The kernel admits it only for a single read-only target whose
+    /// harness supports resume, and never together with `session`.
+    pub native_resume: Option<String>,
     /// `None` = no timeout. Long agentic runs legitimately take hours;
     /// timeouts are opt-in, not a hidden default.
     pub timeout: Option<Duration>,
@@ -194,6 +200,7 @@ impl TaskSpec {
             workdir: None,
             sandbox: Sandbox::default(),
             session: None,
+            native_resume: None,
             timeout: None,
             labels: BTreeMap::new(),
             harness_lifecycle_reporter: None,

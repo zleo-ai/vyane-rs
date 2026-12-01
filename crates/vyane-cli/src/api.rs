@@ -3182,6 +3182,7 @@ mod tests {
             RunStatus::Cancelled => Some("dispatch cancelled".into()),
         };
         DispatchOutcome {
+            native_session_id: None,
             record: vyane_core::RunRecord {
                 run_id: "run-1".into(),
                 owner: "local".into(),

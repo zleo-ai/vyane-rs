@@ -55,6 +55,7 @@ types and new optional fields can appear within `v1`.
 | `transport` | `direct_http` or `cli_wrap` |
 | `sandbox` | `read-only`, `write` or `full` |
 | `chain_length` | number of targets in the failover chain; `1` means no failover |
+| `resume` | the native session id passed with `--resume`; absent otherwise |
 
 ### `text_delta`, `reasoning_delta`
 
@@ -87,6 +88,7 @@ reported `reasoning_tokens` and `cached_input_tokens`.
 | `attempts` | number of attempts, including failover |
 | `duration_ms` | wall time of the run |
 | `persistence` | whether the ledger and session writes landed, as in `--json` output |
+| `native_session_id` | the harness's own session id, when it reported one; pass it to `--resume` to continue |
 
 The process exits 0 on success, 1 when the run failed, and 3 when the run
 finished but a ledger or session write failed (see `persistence`).
@@ -101,6 +103,30 @@ finished but a ledger or session write failed (see `persistence`).
 Argument errors found by the command-line parser itself (for example
 `--events` together with `--json`) are printed by the parser on stderr with exit
 status 2 and produce no event.
+
+## Continuing a harness session
+
+A coding harness keeps its own conversation. When it reports a session id,
+`result` carries it as `native_session_id` (and `--json` output carries the
+same field). Pass it back on the next turn:
+
+```sh
+vyane dispatch "now add tests" --target builder --resume <native_session_id> --events ndjson
+```
+
+`--resume` is accepted only when all of these hold; otherwise the command
+prints an input error and exits 2 before anything runs:
+
+- one target, no failover chain, and not `--target auto`;
+- a harness whose adapter passes the id through: `claude-code`, `codex-cli`,
+  `cursor-cli` or `grok-build`;
+- no `--session` (a logical session keeps its own state) and no `--detach`;
+- `--sandbox read-only`. Resuming with `write` or `full` is refused for now: a
+  resumed CLI session can carry its own working directory, and Vyane does not
+  yet check that it matches the pinned `--workdir`. Grok Build refuses
+  read-only runs, so in practice it cannot resume yet.
+
+Vyane does not store the native id. The caller keeps it between turns.
 
 ## When deltas appear
 

@@ -4196,3 +4196,196 @@ async fn dispatch_stream_mid_stream_error_produces_error_record() {
     assert_eq!(outcome.record.status, RunStatus::Error);
     assert!(outcome.record.error.is_some());
 }
+
+// ===========================================================================
+// Explicit caller-supplied native resume (`TaskSpec::native_resume`)
+// ===========================================================================
+
+#[tokio::test]
+async fn explicit_native_resume_reaches_the_harness_and_returns_the_new_id() {
+    let factory = MockFactory::new().on(
+        "agent-model",
+        Behaviour::succeed_harness("continued", "native-next"),
+    );
+    let probe = factory.probe();
+    let ledger = MockLedger::new();
+    let d = dispatcher(factory.into_arc(), ledger.clone(), MockSessions::new());
+
+    let mut task = TaskSpec::new("keep going");
+    task.native_resume = Some("sess-42".to_string());
+    let outcome = d
+        .dispatch(
+            &task,
+            vec![cli_target("anthropic", "agent-model")],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("explicit resume dispatch");
+
+    assert_eq!(outcome.record.status, RunStatus::Success);
+    assert_eq!(outcome.native_session_id.as_deref(), Some("native-next"));
+    assert_eq!(outcome.record.session_id, None);
+    let jobs = probe.harness_jobs();
+    assert_eq!(jobs[0].resume.as_deref(), Some("sess-42"));
+    assert_eq!(ledger.records().len(), 1);
+}
+
+#[tokio::test]
+async fn fresh_harness_dispatch_reports_its_native_id_without_resuming() {
+    let factory = MockFactory::new().on(
+        "agent-model",
+        Behaviour::succeed_harness("fresh", "native-first"),
+    );
+    let probe = factory.probe();
+    let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+
+    let outcome = d
+        .dispatch(
+            &TaskSpec::new("start"),
+            vec![cli_target("anthropic", "agent-model")],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("fresh dispatch");
+
+    assert_eq!(outcome.native_session_id.as_deref(), Some("native-first"));
+    assert_eq!(probe.harness_jobs()[0].resume, None);
+}
+
+#[tokio::test]
+async fn explicit_native_resume_is_refused_before_make_when_unsafe() {
+    struct Case {
+        name: &'static str,
+        handle: &'static str,
+        session: bool,
+        sandbox: Sandbox,
+        chain: Vec<BoundTarget>,
+        kind: ErrorKind,
+    }
+    let cases = vec![
+        Case {
+            name: "with a logical session",
+            handle: "sess-42",
+            session: true,
+            sandbox: Sandbox::ReadOnly,
+            chain: vec![cli_target("anthropic", "agent-model")],
+            kind: ErrorKind::Config,
+        },
+        Case {
+            name: "across a failover chain",
+            handle: "sess-42",
+            session: false,
+            sandbox: Sandbox::ReadOnly,
+            chain: vec![
+                cli_target("anthropic", "agent-model"),
+                cli_target("anthropic", "backup-model"),
+            ],
+            kind: ErrorKind::Config,
+        },
+        Case {
+            name: "on a direct HTTP target",
+            handle: "sess-42",
+            session: false,
+            sandbox: Sandbox::ReadOnly,
+            chain: vec![http_target("openai", "chat-model")],
+            kind: ErrorKind::Unsupported,
+        },
+        Case {
+            name: "with a mutating sandbox",
+            handle: "sess-42",
+            session: false,
+            sandbox: Sandbox::Write,
+            chain: vec![cli_target("anthropic", "agent-model")],
+            kind: ErrorKind::Unsupported,
+        },
+        Case {
+            name: "with a flag-like handle",
+            handle: "-rf",
+            session: false,
+            sandbox: Sandbox::ReadOnly,
+            chain: vec![cli_target("anthropic", "agent-model")],
+            kind: ErrorKind::Config,
+        },
+        Case {
+            name: "with an empty handle",
+            handle: "  ",
+            session: false,
+            sandbox: Sandbox::ReadOnly,
+            chain: vec![cli_target("anthropic", "agent-model")],
+            kind: ErrorKind::Config,
+        },
+    ];
+    for case in cases {
+        let factory = MockFactory::new()
+            .on("agent-model", Behaviour::succeed_harness("no", "no"))
+            .on("backup-model", Behaviour::succeed_harness("no", "no"))
+            .on("chat-model", Behaviour::succeed("no"));
+        let make_calls = factory.make_calls();
+        let ledger = MockLedger::new();
+        let d = dispatcher(factory.into_arc(), ledger.clone(), MockSessions::new());
+        let mut task = TaskSpec::new("resume").with_sandbox(case.sandbox);
+        task.native_resume = Some(case.handle.to_string());
+        if case.session {
+            task.session = Some(SessionRef::new("logical"));
+        }
+        let error = d
+            .dispatch(&task, case.chain, CancellationToken::new())
+            .await
+            .expect_err(case.name);
+        assert_eq!(error.kind, case.kind, "{}: {}", case.name, error.message);
+        assert_eq!(make_calls.load(Ordering::SeqCst), 0, "{}", case.name);
+        assert!(ledger.records().is_empty(), "{}", case.name);
+    }
+}
+
+#[tokio::test]
+async fn stream_dispatch_passes_explicit_resume_and_returns_native_id() {
+    let factory = Arc::new(StreamingHarnessFactory::new(
+        vec![HarnessStreamEvent::Delta("again".to_string())],
+        StreamingHarnessTerminal::succeed("again", None),
+    ));
+    let jobs = Arc::clone(&factory.jobs);
+    let d = Dispatcher::new(
+        factory,
+        Arc::new(MockLedger::new()),
+        Arc::new(MockSessions::new()),
+    );
+    let mut task = TaskSpec::new("continue");
+    task.native_resume = Some("thread-7".to_string());
+    let outcome = d
+        .dispatch_stream(
+            &task,
+            &cli_target("anthropic", "streaming-agent"),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("stream succeeds")
+        .expect("harness streams");
+
+    assert_eq!(
+        outcome.native_session_id.as_deref(),
+        Some("native-stream-session")
+    );
+    assert_eq!(jobs.lock().unwrap()[0].resume.as_deref(), Some("thread-7"));
+}
+
+#[tokio::test]
+async fn native_resume_changed_after_prepare_is_refused_before_make() {
+    let factory = MockFactory::new().on("agent-model", Behaviour::succeed_harness("no", "no"));
+    let make_calls = factory.make_calls();
+    let ledger = MockLedger::new();
+    let d = dispatcher(factory.into_arc(), ledger.clone(), MockSessions::new());
+    let mut task = TaskSpec::new("resume");
+    let prepared = d
+        .prepare(&task, vec![cli_target("anthropic", "agent-model")])
+        .expect("prepare without resume");
+    task.native_resume = Some("-rf".to_string());
+    let error = d
+        .dispatch_prepared(&task, prepared, CancellationToken::new())
+        .await
+        .expect_err("a handle added after prepare must be checked again");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert_eq!(make_calls.load(Ordering::SeqCst), 0);
+    assert!(ledger.records().is_empty());
+}
