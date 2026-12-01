@@ -602,7 +602,10 @@ fn classify_stream_exit(
     duration: std::time::Duration,
 ) -> Result<HarnessOutcome> {
     if code != 0 {
-        return classify_exit(code, stdout, stderr, duration);
+        // Stream stdout holds tool_call lines whose results can include file
+        // contents. Only the final result line may reach the error message.
+        let result_only = crate::agent_stream::last_result_line(stdout).unwrap_or_default();
+        return classify_exit(code, result_only, stderr, duration);
     }
     let Some(line) = crate::agent_stream::last_result_line(stdout) else {
         return Err(VyaneError::new(
@@ -2454,6 +2457,14 @@ error: config unreadable";
         }
         let err = classify_stream_exit(2, "", "bad flag", duration).unwrap_err();
         assert_eq!(err.kind, ErrorKind::HarnessFailed);
+        // A failed stream must not echo tool output from earlier lines.
+        let leaky = "{\"type\":\"tool_call\",\"subtype\":\"completed\",\"tool_call\":{\"function\":{\"name\":\"read_file\",\"result\":{\"success\":{\"content\":\"PRIVATE-FILE-BODY\"}}}}}\n";
+        let err = classify_stream_exit(1, leaky, "", duration).unwrap_err();
+        assert!(
+            !err.message.contains("PRIVATE-FILE-BODY"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
