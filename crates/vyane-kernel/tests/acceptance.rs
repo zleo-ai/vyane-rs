@@ -4369,3 +4369,23 @@ async fn stream_dispatch_passes_explicit_resume_and_returns_native_id() {
     );
     assert_eq!(jobs.lock().unwrap()[0].resume.as_deref(), Some("thread-7"));
 }
+
+#[tokio::test]
+async fn native_resume_changed_after_prepare_is_refused_before_make() {
+    let factory = MockFactory::new().on("agent-model", Behaviour::succeed_harness("no", "no"));
+    let make_calls = factory.make_calls();
+    let ledger = MockLedger::new();
+    let d = dispatcher(factory.into_arc(), ledger.clone(), MockSessions::new());
+    let mut task = TaskSpec::new("resume");
+    let prepared = d
+        .prepare(&task, vec![cli_target("anthropic", "agent-model")])
+        .expect("prepare without resume");
+    task.native_resume = Some("-rf".to_string());
+    let error = d
+        .dispatch_prepared(&task, prepared, CancellationToken::new())
+        .await
+        .expect_err("a handle added after prepare must be checked again");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert_eq!(make_calls.load(Ordering::SeqCst), 0);
+    assert!(ledger.records().is_empty());
+}

@@ -331,6 +331,14 @@ const PREPARED_FALLBACK_READY: u8 = 2;
 const PREPARED_CONSUMED: u8 = 3;
 
 impl PreparedDispatch {
+    /// Targets that survived admission, in chain order.
+    fn admitted_bounds(&self) -> Vec<BoundTarget> {
+        self.admitted
+            .iter()
+            .map(|admitted| admitted.bound.clone())
+            .collect()
+    }
+
     pub fn execution_id(&self) -> &str {
         &self.execution_scope.execution_id
     }
@@ -840,6 +848,9 @@ impl Dispatcher {
                 "prepared dispatch sandbox does not match the execution task",
             ));
         }
+        // The task may have changed since `prepare`; admit the resume handle
+        // again against what will actually run.
+        validate_explicit_native_resume(task, &prepared.admitted_bounds())?;
         if authorized_harness.is_some() {
             if task.session.is_some() {
                 return Err(VyaneError::unsupported(
@@ -1336,6 +1347,9 @@ impl Dispatcher {
                 "prepared stream sandbox does not match the execution task",
             ));
         }
+        // The task may have changed since `prepare`; admit the resume handle
+        // again against what will actually run.
+        validate_explicit_native_resume(task, &prepared.admitted_bounds())?;
         if task.session.is_some() {
             return Err(VyaneError::new(
                 ErrorKind::Unsupported,
