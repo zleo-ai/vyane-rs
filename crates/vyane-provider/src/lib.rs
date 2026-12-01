@@ -19,6 +19,13 @@ pub use endpoint_identity::{
     endpoint_identity_matches, endpoint_scoped_value,
 };
 
+pub mod transport_capability;
+
+pub use transport_capability::{
+    OPENAI_CHAT_DIRECT_ADAPTERS, OPENAI_RESPONSES_DIRECT_ADAPTERS,
+    adapter_can_handle_chat_transport, normalize_chat_transport,
+};
+
 use std::collections::BTreeMap;
 use std::fmt;
 
