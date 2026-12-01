@@ -41,6 +41,13 @@ workdirs and sandboxes above read-only are rejected before daemon contact. This 
 workflow control, not general task, board, collaboration, or multi-principal
 MCP parity.
 
+## Machine-readable dispatch events
+
+`vyane dispatch ... --events ndjson` prints one JSON event per stdout line
+(start, text and reasoning deltas, tool use, usage, then one result or error),
+so another program can run `vyane` as a child process and show progress live.
+The schema and ordering rules are in [DISPATCH-EVENTS.md](DISPATCH-EVENTS.md).
+
 ## Local MCP stdio smoke
 
 `vyane mcp-smoke` starts this binary's `mcp` subcommand on stdio and checks it
