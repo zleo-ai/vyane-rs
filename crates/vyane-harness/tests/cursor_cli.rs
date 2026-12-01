@@ -627,9 +627,12 @@ async fn stream_and_spawn_authority_fail_closed_without_starting_the_process() {
     let bin = write_script(&dir, "fake-cursor-closed", &body);
     let harness = CursorCliHarness::with_binary(bin.to_string_lossy());
 
+    // Plain streaming is supported now; streaming under live spawn authority
+    // is not, and must refuse before spawning.
     let stream = harness
-        .run_stream(
+        .run_stream_scoped(
             base_job("stream"),
+            HarnessExecutionContext::with_spawn_authority(HarnessSpawnAuthority::new(|| true)),
             CancellationToken::new(),
             Box::new(|_| {}),
         )

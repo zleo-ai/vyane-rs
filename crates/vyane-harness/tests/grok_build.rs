@@ -439,12 +439,12 @@ exit 0
         let body = format!("#!/bin/sh\nprintf ran > {}\n", shell_quote(&marker));
         let bin = write_script(&dir, "fake-grok-closed", &body);
 
+        // Plain streaming is supported now; streaming with a lifecycle gate
+        // is not, because the prompt uses stdin, and must refuse before spawn.
+        let mut gated_stream = spawning_job("stream");
+        gated_stream.harness_lifecycle_reporter = Some(HarnessLifecycleReporter::new(|_| Ok(())));
         let stream = harness(&bin)
-            .run_stream(
-                spawning_job("stream"),
-                CancellationToken::new(),
-                Box::new(|_| {}),
-            )
+            .run_stream(gated_stream, CancellationToken::new(), Box::new(|_| {}))
             .await
             .unwrap_err();
         assert_eq!(stream.kind, ErrorKind::Unsupported);
