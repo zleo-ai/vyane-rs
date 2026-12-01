@@ -29,6 +29,12 @@ pub enum Command {
     Check(CheckArgs),
     /// Generate a starter Vyane configuration file (non-interactive).
     Init(InitArgs),
+    /// List, show, plan, and edit configured profiles.
+    #[command(
+        subcommand,
+        long_about = "List and show non-secret profile metadata, print a four-layer activation plan, or edit an existing profile. list and show read configuration and do not read secrets files or environment values. plan prints the activation plan for one profile and does not start a harness, write a file, or change routing. write updates model, models, or description on an existing profile in one file. write accepts --dry-run and --json. JSON output uses the vyane-profile.v1 schema. A symlink or junction is refused. Configuration errors exit 2. Secret values are not printed."
+    )]
+    Profile(ProfileCommand),
     /// Run one task against a profile, provider/model, or auto-routed target.
     Dispatch(DispatchArgs),
     /// Run one task against several targets concurrently.
@@ -238,6 +244,73 @@ pub struct InitArgs {
     #[arg(long)]
     pub force: bool,
     /// Emit machine-readable JSON (`vyane-init.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// List configured profiles and non-secret metadata.
+    List(ProfileListArgs),
+    /// Show one profile's non-secret metadata.
+    Show(ProfileShowArgs),
+    /// Print a four-layer activation plan without starting a runtime.
+    Plan(ProfilePlanArgs),
+    /// Edit model, models, or description on an existing profile.
+    #[command(
+        long_about = "Update model, models, or description on an existing profile in one config file. With neither --config nor --project, the file is the user config. --project selects .vyane/config.toml. --config selects that file and cannot be combined with --project. The command does not create a profile. --dry-run applies the edit to a private temporary copy and leaves the selected file unchanged. The editor republishes a regular file atomically, keeps a private .bak-* backup, and may drop comments. description and the models roster are stored in the file; show reports the loaded profile fields, including model. --json prints one vyane-profile.v1 document."
+    )]
+    Write(ProfileWriteArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileListArgs {
+    /// Emit machine-readable JSON (`vyane-profile.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileShowArgs {
+    /// Profile name.
+    pub name: String,
+    /// Emit machine-readable JSON (`vyane-profile.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfilePlanArgs {
+    /// Profile name.
+    pub name: String,
+    /// Emit machine-readable JSON (`vyane-profile.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileWriteArgs {
+    /// Existing profile name.
+    pub name: String,
+    /// Model id to store. With --models, this value stays first.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Models roster entry. Repeat the flag.
+    #[arg(long = "models", value_name = "MODEL")]
+    pub models: Vec<String>,
+    /// Description to store on the profile.
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Refuse the edit unless the file SHA-256 matches this 64-hex digest.
+    #[arg(long, value_name = "HEX")]
+    pub expected_version: Option<String>,
+    /// Edit a private temporary copy and do not modify the selected file.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Edit `.vyane/config.toml` instead of the user config file.
+    #[arg(long)]
+    pub project: bool,
+    /// Emit machine-readable JSON (`vyane-profile.v1`).
     #[arg(long)]
     pub json: bool,
 }

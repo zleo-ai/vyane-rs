@@ -5,7 +5,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Vyane assembles configured providers, protocols, CLI harnesses, the dispatch kernel, and local storage into one command-line tool.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (for use as an MCP tool server)\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n\n  -V, --version\n          Print version\n",
+    "stdout": "Vyane assembles configured providers, protocols, CLI harnesses, the dispatch kernel, and local storage into one command-line tool.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (for use as an MCP tool server)\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n\n  -V, --version\n          Print version\n",
     "stderr": ""
   },
   {
@@ -14,7 +14,7 @@
       "-h"
     ],
     "exit_code": 0,
-    "stdout": "Run configured AI targets with failover and a local run ledger.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (for use as an MCP tool server)\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help (see more with '--help')\n  -V, --version        Print version\n",
+    "stdout": "Run configured AI targets with failover and a local run ledger.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (for use as an MCP tool server)\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help (see more with '--help')\n  -V, --version        Print version\n",
     "stderr": ""
   },
   {
@@ -35,6 +35,60 @@
     ],
     "exit_code": 0,
     "stdout": "Generate a starter Vyane configuration file (non-interactive)\n\nUsage: vyane init [OPTIONS]\n\nOptions:\n      --config <PATH>           Config file to load instead of the default user + project files\n      --provider <SPEC>         Starter provider preset (`openai`, `anthropic`) or `<name>=<protocol>` (`openai_chat`, `openai_responses`, `anthropic_messages`); repeatable. Defaults to `openai` and `anthropic`\n      --default-profile <NAME>  Default profile name to emit in the starter config\n      --output <PATH>           Destination config file path; defaults to the user config path unless `--project` is set\n      --project                 Write project configuration (`.vyane/config.toml`) instead of user configuration\n      --dry-run                 Render the starter configuration without creating or modifying any files\n      --force                   Back up an existing regular config file privately (`.bak-*`) and overwrite it atomically\n      --json                    Emit machine-readable JSON (`vyane-init.v1`)\n  -h, --help                    Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "profile-help",
+    "args": [
+      "profile",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "List and show non-secret profile metadata, print a four-layer activation plan, or edit an existing profile. list and show read configuration and do not read secrets files or environment values. plan prints the activation plan for one profile and does not start a harness, write a file, or change routing. write updates model, models, or description on an existing profile in one file. write accepts --dry-run and --json. JSON output uses the vyane-profile.v1 schema. A symlink or junction is refused. Configuration errors exit 2. Secret values are not printed.\n\nUsage: vyane profile [OPTIONS] <COMMAND>\n\nCommands:\n  list   List configured profiles and non-secret metadata\n  show   Show one profile's non-secret metadata\n  plan   Print a four-layer activation plan without starting a runtime\n  write  Edit model, models, or description on an existing profile\n  help   Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "name": "profile-list-help",
+    "args": [
+      "profile",
+      "list",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "List configured profiles and non-secret metadata\n\nUsage: vyane profile list [OPTIONS]\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --json           Emit machine-readable JSON (`vyane-profile.v1`)\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "profile-show-help",
+    "args": [
+      "profile",
+      "show",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Show one profile's non-secret metadata\n\nUsage: vyane profile show [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Profile name\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --json           Emit machine-readable JSON (`vyane-profile.v1`)\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "profile-plan-help",
+    "args": [
+      "profile",
+      "plan",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Print a four-layer activation plan without starting a runtime\n\nUsage: vyane profile plan [OPTIONS] <NAME>\n\nArguments:\n  <NAME>  Profile name\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --json           Emit machine-readable JSON (`vyane-profile.v1`)\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "profile-write-help",
+    "args": [
+      "profile",
+      "write",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Update model, models, or description on an existing profile in one config file. With neither --config nor --project, the file is the user config. --project selects .vyane/config.toml. --config selects that file and cannot be combined with --project. The command does not create a profile. --dry-run applies the edit to a private temporary copy and leaves the selected file unchanged. The editor republishes a regular file atomically, keeps a private .bak-* backup, and may drop comments. description and the models roster are stored in the file; show reports the loaded profile fields, including model. --json prints one vyane-profile.v1 document.\n\nUsage: vyane profile write [OPTIONS] <NAME>\n\nArguments:\n  <NAME>\n          Existing profile name\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n      --model <MODEL>\n          Model id to store. With --models, this value stays first\n\n      --models <MODEL>\n          Models roster entry. Repeat the flag\n\n      --description <TEXT>\n          Description to store on the profile\n\n      --expected-version <HEX>\n          Refuse the edit unless the file SHA-256 matches this 64-hex digest\n\n      --dry-run\n          Edit a private temporary copy and do not modify the selected file\n\n      --project\n          Edit `.vyane/config.toml` instead of the user config file\n\n      --json\n          Emit machine-readable JSON (`vyane-profile.v1`)\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
     "stderr": ""
   },
   {
@@ -875,7 +929,7 @@
     "args": [],
     "exit_code": 2,
     "stdout": "",
-    "stderr": "error: 'vyane' requires a subcommand but one was not provided\n  [subcommands: check, init, dispatch, broadcast, history, export, feedback, clean, archive, sessions, session, workflow, review, route, quota-snapshot, quota, task, serve, daemon, a2a, presence, goal, acp, waiting, liveness, mcp, mcp-smoke, __worker, help]\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    "stderr": "error: 'vyane' requires a subcommand but one was not provided\n  [subcommands: check, init, profile, dispatch, broadcast, history, export, feedback, clean, archive, sessions, session, workflow, review, route, quota-snapshot, quota, task, serve, daemon, a2a, presence, goal, acp, waiting, liveness, mcp, mcp-smoke, __worker, help]\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
   },
   {
     "name": "unknown-command",
