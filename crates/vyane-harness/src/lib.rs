@@ -136,6 +136,7 @@
 //! [`native::NativePresence`] updates that table in this process. It does not
 //! spawn a helper, and it does not change the Claude Code or Codex adapters.
 
+pub mod agents_md;
 pub mod agy;
 mod claude_code;
 mod codebuddy;
@@ -152,6 +153,7 @@ mod probe;
 pub mod readonly_view;
 mod spawn;
 
+pub use agents_md::{build_agents_md_context, collect_agents_md};
 pub use agy::AgyHarness;
 pub use claude_code::ClaudeCodeHarness;
 pub use codebuddy::CodebuddyHarness;
