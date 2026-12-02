@@ -334,10 +334,13 @@ pub struct EventPage {
 /// Owner-private directory containing isolated append-only event streams.
 ///
 /// Clones share open stream handles. Each append still takes and releases the
-/// advisory lock. After that lock is held, the open files are checked against
-/// the path (Unix device and inode, Windows volume serial and file index). A
-/// replaced lock file is closed, reopened, and locked again. A replaced jsonl
-/// file is reopened before the record is written.
+/// advisory lock. A guard unlocks that lock on every return, including a failed
+/// reopen and a panic. After the lock is held, the open files are checked
+/// against the path (Unix device and inode, Windows volume serial and file
+/// index). A replaced lock file is closed, reopened, and locked again. A
+/// replaced jsonl file is reopened before the record is written. A missing
+/// stream directory drops the cached handles so the next attempt creates it
+/// again.
 #[derive(Debug, Clone)]
 pub struct EventLog {
     root: PathBuf,
@@ -525,47 +528,16 @@ fn append_blocking(
             index.borrow_or_open(root, owner, stream_id)?
         };
         let mut guard = lock_cache(&slot);
-        match prepare_locked_handles(&mut guard, root, owner, stream_id) {
-            Ok(()) => {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let OpenStream {
-                        lock,
-                        event: record_file,
-                        fresh,
-                        ..
-                    } = &mut *guard;
-                    write_locked_record(
-                        AppendTarget {
-                            root,
-                            owner,
-                            stream_id,
-                        },
-                        &event,
-                        durability,
-                        lock,
-                        record_file,
-                        fresh,
-                    )
-                }));
-                let unlock = fs4::fs_std::FileExt::unlock(&guard.lock).map_err(EventLogError::Io);
-                let result = match result {
-                    Ok(result) => result,
-                    Err(panic) => {
-                        let _ = unlock;
-                        std::panic::resume_unwind(panic);
-                    }
-                };
-                return match (result, unlock) {
-                    (Err(error), _) => Err(error),
-                    (Ok(_), Err(error)) => Err(error),
-                    (Ok(record), Ok(())) => Ok(record),
-                };
-            }
-            Err(PrepareError::Retry) => {
+        match prepare_and_write(&mut guard, root, owner, stream_id, &event, durability) {
+            WriteOutcome::Done(result) => return *result,
+            WriteOutcome::Retry => {
                 drop(guard);
                 stale = Some(slot);
             }
-            Err(PrepareError::Fatal(error)) => return Err(error),
+            WriteOutcome::Panic(payload) => {
+                drop(guard);
+                std::panic::resume_unwind(payload);
+            }
         }
     }
     Err(EventLogError::Io(std::io::Error::other(
@@ -785,8 +757,9 @@ fn lock_cache<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 enum PrepareError {
-    /// In-place reopen could not settle on the current paths. The caller drops
-    /// this slot and opens another pair.
+    /// In-place reopen could not settle, or the stream directory is gone. The
+    /// caller drops this slot and opens another pair, which recreates missing
+    /// directories.
     Retry,
     Fatal(EventLogError),
 }
@@ -797,92 +770,308 @@ impl From<EventLogError> for PrepareError {
     }
 }
 
-#[cfg(any(unix, windows))]
-enum CachedHandle {
-    Lock,
-    Event,
+enum WriteOutcome {
+    Done(Box<EventResult<EventRecord>>),
+    Retry,
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+impl WriteOutcome {
+    fn done(result: EventResult<EventRecord>) -> Self {
+        Self::Done(Box::new(result))
+    }
+
+    fn failed(error: EventLogError) -> Self {
+        Self::done(Err(error))
+    }
+}
+
+/// Holds the exclusive advisory lock until [`LockGuard::release`] or drop.
+/// Every early return, `?`, and panic in prepare and write goes through drop.
+struct LockGuard<'a> {
+    file: &'a mut File,
+    armed: bool,
+}
+
+impl<'a> LockGuard<'a> {
+    fn arm(file: &'a mut File) -> Self {
+        Self { file, armed: true }
+    }
+
+    fn file(&mut self) -> &mut File {
+        self.file
+    }
+
+    fn release(mut self) -> EventResult<()> {
+        self.unlock_if_armed()
+    }
+
+    fn unlock_if_armed(&mut self) -> EventResult<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        let result = fs4::fs_std::FileExt::unlock(&*self.file).map_err(EventLogError::Io);
+        if result.is_ok() {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.unlock_if_armed();
+    }
+}
+
+fn is_not_found(error: &EventLogError) -> bool {
+    matches!(error, EventLogError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A missing parent drops the cached slot so the next attempt recreates the
+/// directory. Any other reopen error is returned while the lock guard unlocks;
+/// the lock-file handle stays cached so a later append can lock it again.
+fn classify_reopen(error: EventLogError) -> PrepareError {
+    if is_not_found(&error) {
+        PrepareError::Retry
+    } else {
+        PrepareError::Fatal(error)
+    }
+}
+
+fn prepare_and_write(
+    stream: &mut OpenStream,
+    root: &Path,
+    owner: &str,
+    stream_id: &str,
+    event: &NewEvent,
+    durability: EventDurability,
+) -> WriteOutcome {
+    let request = AppendRequest {
+        root,
+        owner,
+        stream_id,
+        event,
+        durability,
+    };
+    #[cfg(windows)]
+    let OpenStream {
+        lock,
+        event: record_file,
+        fresh,
+        owner_dir,
+    } = stream;
+    #[cfg(not(windows))]
+    let OpenStream {
+        lock,
+        event: record_file,
+        fresh,
+    } = stream;
+    lock_and_write(
+        lock,
+        record_file,
+        fresh,
+        #[cfg(windows)]
+        owner_dir,
+        request,
+    )
+}
+
+struct AppendRequest<'a> {
+    root: &'a Path,
+    owner: &'a str,
+    stream_id: &'a str,
+    event: &'a NewEvent,
+    durability: EventDurability,
 }
 
 /// Take the advisory lock first, then decide whether the open handles still
 /// name the lock and jsonl paths. Size is not an identity: another writer
 /// truncates the lock file and appends to the jsonl while this process waits.
-fn prepare_locked_handles(
-    stream: &mut OpenStream,
-    root: &Path,
-    owner: &str,
-    stream_id: &str,
-) -> Result<(), PrepareError> {
-    let owner_root = owner_directory(root, owner);
-    let lock_path = lock_path(root, owner, stream_id);
-    let event_path = event_path(root, owner, stream_id);
+/// The write runs before the guard drops, so a failed reopen cannot leave the
+/// lock held.
+fn lock_and_write(
+    lock: &mut File,
+    event: &mut File,
+    fresh: &mut FreshPaths,
+    #[cfg(windows)] owner_dir: &mut File,
+    request: AppendRequest<'_>,
+) -> WriteOutcome {
+    let owner_root = owner_directory(request.root, request.owner);
+    let lock_path = lock_path(request.root, request.owner, request.stream_id);
+    let event_path = event_path(request.root, request.owner, request.stream_id);
     #[cfg(not(any(unix, windows)))]
     {
         // No portable file identity. Reopen every append, matching the
         // uncached writer, instead of failing closed after three mismatches.
-        let _ = (owner, stream_id, owner_root);
-        stream.lock = open_private(&lock_path, false)?;
-        stream.event = open_private(&event_path, true)?;
-        acquire_exclusive_lock(&stream.lock)?;
-        Ok(())
+        let _ = (owner_root, fresh);
+        *lock = match open_private(&lock_path, false) {
+            Ok(file) => file,
+            Err(error) => return reopen_outcome(error),
+        };
+        *event = match open_private(&event_path, true) {
+            Ok(file) => file,
+            Err(error) => return reopen_outcome(error),
+        };
+        if let Err(error) = acquire_exclusive_lock(lock) {
+            return WriteOutcome::failed(error);
+        }
+        let held = LockGuard::arm(lock);
+        return write_under_guard(held, event, fresh, request);
     }
     #[cfg(any(unix, windows))]
     {
         for _attempt in 0..IDENTITY_ATTEMPTS {
-            acquire_exclusive_lock(&stream.lock)?;
-            let lock_ok = match cached_is_current(stream, CachedHandle::Lock, &lock_path) {
+            if let Err(error) = acquire_exclusive_lock(lock) {
+                return WriteOutcome::failed(error);
+            }
+            let mut held = LockGuard::arm(&mut *lock);
+            let lock_ok = match file_is_current(
+                held.file(),
+                &lock_path,
+                #[cfg(windows)]
+                owner_dir,
+            ) {
                 Ok(same) => same,
-                Err(error) => {
-                    let _ = unlock_handle(&stream.lock);
-                    return Err(error.into());
-                }
+                Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                Err(error) => return WriteOutcome::failed(error),
             };
             if !lock_ok {
-                unlock_handle(&stream.lock)?;
-                refresh_owner_dir(stream, &owner_root)?;
-                stream.fresh.lock = true;
-                stream.lock = open_private(&lock_path, false)?;
-                continue;
-            }
-            let event_ok = match cached_is_current(stream, CachedHandle::Event, &event_path) {
-                Ok(same) => same,
-                Err(error) => {
-                    let _ = unlock_handle(&stream.lock);
-                    return Err(error.into());
+                if let Err(error) = held.release() {
+                    return WriteOutcome::failed(error);
                 }
+                match reopen_lock_file(
+                    lock,
+                    fresh,
+                    &lock_path,
+                    &owner_root,
+                    #[cfg(windows)]
+                    owner_dir,
+                ) {
+                    Ok(()) => continue,
+                    Err(PrepareError::Retry) => return WriteOutcome::Retry,
+                    Err(PrepareError::Fatal(error)) => return WriteOutcome::failed(error),
+                }
+            }
+            let event_ok = match file_is_current(
+                event,
+                &event_path,
+                #[cfg(windows)]
+                owner_dir,
+            ) {
+                Ok(same) => same,
+                Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                Err(error) => return WriteOutcome::failed(error),
             };
             if !event_ok {
-                stream.fresh.event = true;
-                stream.event = open_private(&event_path, true)?;
-                let reopened_ok = match cached_is_current(stream, CachedHandle::Event, &event_path)
-                {
+                fresh.event = true;
+                *event = match open_private(&event_path, true) {
+                    Ok(file) => file,
+                    Err(error) => return reopen_outcome(error),
+                };
+                let reopened_ok = match file_is_current(
+                    event,
+                    &event_path,
+                    #[cfg(windows)]
+                    owner_dir,
+                ) {
                     Ok(same) => same,
-                    Err(error) => {
-                        let _ = unlock_handle(&stream.lock);
-                        return Err(error.into());
-                    }
+                    Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                    Err(error) => return WriteOutcome::failed(error),
                 };
                 if !reopened_ok {
-                    unlock_handle(&stream.lock)?;
-                    refresh_owner_dir(stream, &owner_root)?;
+                    if let Err(error) = held.release() {
+                        return WriteOutcome::failed(error);
+                    }
+                    #[cfg(windows)]
+                    if let Err(error) = refresh_owner_dir(owner_dir, &owner_root) {
+                        return reopen_outcome(error);
+                    }
                     continue;
                 }
             }
-            return Ok(());
+            return write_under_guard(held, event, fresh, request);
         }
-        Err(PrepareError::Retry)
+        WriteOutcome::Retry
     }
 }
 
-fn unlock_handle(file: &File) -> EventResult<()> {
-    fs4::fs_std::FileExt::unlock(file).map_err(EventLogError::Io)
+fn reopen_outcome(error: EventLogError) -> WriteOutcome {
+    match classify_reopen(error) {
+        PrepareError::Retry => WriteOutcome::Retry,
+        PrepareError::Fatal(error) => WriteOutcome::failed(error),
+    }
+}
+
+fn write_under_guard(
+    mut held: LockGuard<'_>,
+    event_file: &mut File,
+    fresh: &mut FreshPaths,
+    request: AppendRequest<'_>,
+) -> WriteOutcome {
+    let AppendRequest {
+        root,
+        owner,
+        stream_id,
+        event,
+        durability,
+    } = request;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        write_locked_record(
+            AppendTarget {
+                root,
+                owner,
+                stream_id,
+            },
+            event,
+            durability,
+            held.file(),
+            event_file,
+            fresh,
+        )
+    }));
+    match result {
+        Ok(result) => match held.release() {
+            Ok(()) => WriteOutcome::done(result),
+            Err(unlock_error) => WriteOutcome::done(match result {
+                Ok(_) => Err(unlock_error),
+                Err(error) => Err(error),
+            }),
+        },
+        Err(payload) => {
+            drop(held);
+            WriteOutcome::Panic(payload)
+        }
+    }
+}
+
+/// The previous lock handle is already unlocked. A missing directory asks the
+/// caller to drop the slot and create the tree again.
+fn reopen_lock_file(
+    lock: &mut File,
+    fresh: &mut FreshPaths,
+    lock_path: &Path,
+    owner_root: &Path,
+    #[cfg(windows)] owner_dir: &mut File,
+) -> Result<(), PrepareError> {
+    #[cfg(windows)]
+    refresh_owner_dir(owner_dir, owner_root).map_err(classify_reopen)?;
+    #[cfg(not(windows))]
+    let _ = owner_root;
+    fresh.lock = true;
+    *lock = match open_private(lock_path, false) {
+        Ok(file) => file,
+        Err(error) => return Err(classify_reopen(error)),
+    };
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]
-fn cached_is_current(stream: &OpenStream, handle: CachedHandle, path: &Path) -> EventResult<bool> {
-    let file = match handle {
-        CachedHandle::Lock => &stream.lock,
-        CachedHandle::Event => &stream.event,
-    };
+fn file_is_current(
+    file: &File,
+    path: &Path,
+    #[cfg(windows)] owner_dir: &File,
+) -> EventResult<bool> {
     let path_meta = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -900,18 +1089,13 @@ fn cached_is_current(stream: &OpenStream, handle: CachedHandle, path: &Path) -> 
     #[cfg(windows)]
     {
         let _ = path_meta;
-        windows_same_file(file, path, &stream.owner_dir)
+        windows_same_file(file, path, owner_dir)
     }
 }
 
 #[cfg(windows)]
-fn refresh_owner_dir(stream: &mut OpenStream, owner_root: &Path) -> EventResult<()> {
-    stream.owner_dir = open_owner_dir(owner_root)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn refresh_owner_dir(_stream: &mut OpenStream, _owner_root: &Path) -> EventResult<()> {
+fn refresh_owner_dir(owner_dir: &mut File, owner_root: &Path) -> EventResult<()> {
+    *owner_dir = open_owner_dir(owner_root)?;
     Ok(())
 }
 

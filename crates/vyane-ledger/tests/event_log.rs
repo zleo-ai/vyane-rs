@@ -852,3 +852,80 @@ async fn independent_event_logs_stay_strictly_increasing() {
         (1..=u64::try_from(total).unwrap()).collect()
     );
 }
+
+#[tokio::test]
+async fn jsonl_replaced_by_a_directory_does_not_stick_the_lock() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let log = EventLog::new(&root);
+    log.append(
+        "bench",
+        event("local", "bench.tick"),
+        EventDurability::Buffered,
+    )
+    .await
+    .unwrap();
+    let jsonl = owner_root(&root, "local").join("bench.jsonl");
+    std::fs::remove_file(&jsonl).unwrap();
+    std::fs::create_dir(&jsonl).unwrap();
+
+    let error = log
+        .append(
+            "bench",
+            event("local", "bench.blocked"),
+            EventDurability::Buffered,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+
+    std::fs::remove_dir(&jsonl).unwrap();
+    let started = std::time::Instant::now();
+    let recovered = log
+        .append(
+            "bench",
+            event("local", "bench.recovered"),
+            EventDurability::Buffered,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "append after restoring jsonl took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(recovered.sequence, 2);
+    let page = log.read_after("local", "bench", 0, 10).await.unwrap();
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].sequence, 2);
+    assert_eq!(page.events[0].event_type, "bench.recovered");
+}
+
+#[tokio::test]
+async fn deleted_event_root_is_recreated_by_the_same_log() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let log = EventLog::new(&root);
+    log.append(
+        "bench",
+        event("local", "bench.tick"),
+        EventDurability::Buffered,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let rebuilt = log
+        .append(
+            "bench",
+            event("local", "bench.rebuilt"),
+            EventDurability::Buffered,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.sequence, 1);
+    let page = log.read_after("local", "bench", 0, 10).await.unwrap();
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].event_type, "bench.rebuilt");
+}
