@@ -6,9 +6,13 @@
 //! `model_provider`, `base_url`, `api_key_env`, and `wire_api`). It never
 //! stores secret values — `api_key_env` is an environment variable name only.
 //!
-//! Every coordinate is normalized by trimming surrounding whitespace, and
-//! `base_url` additionally strips trailing `'/'` characters so equivalent URLs
-//! compare equal.
+//! Every coordinate is normalized by trimming surrounding whitespace.
+//! `base_url` also drops authority userinfo (`user:secret@`), query strings,
+//! fragments, and trailing `'/'` characters so equivalent URLs compare equal
+//! and embedded secrets do not survive normalization. `api_key_env` is kept
+//! only when the trimmed value matches an environment variable name
+//! (`[A-Za-z_][A-Za-z0-9_]*`); any other value, including a raw token, becomes
+//! empty.
 //!
 //! This module is a standalone library and is not wired into [`crate::Provider`],
 //! service assembly, or the CLI.
@@ -56,8 +60,12 @@ impl EndpointIdentity {
         Self::default()
     }
 
-    /// Return a normalized copy with surrounding whitespace trimmed on every
-    /// field and trailing `'/'` characters stripped from `base_url`.
+    /// Return a normalized copy.
+    ///
+    /// Surrounding whitespace is trimmed on every field. `base_url` also drops
+    /// authority userinfo, query strings, fragments, and trailing `'/'`
+    /// characters. `api_key_env` is kept only when it is an environment
+    /// variable name; any other value becomes empty.
     #[must_use]
     pub fn normalized(&self) -> Self {
         Self {
@@ -166,12 +174,74 @@ impl EndpointIdentity {
 }
 
 fn normalize_field(name: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if name == "base_url" {
-        trimmed.trim_end_matches('/').to_owned()
-    } else {
-        trimmed.to_owned()
+    match name {
+        "base_url" => normalize_base_url(raw),
+        "api_key_env" => normalize_api_key_env(raw),
+        _ => raw.trim().to_owned(),
     }
+}
+
+/// Drop credential material from a base URL and trim trailing slashes.
+///
+/// Userinfo is the `user:secret@` prefix of the authority (the last `@` before
+/// the path). Query strings and fragments are removed wherever they sit, so a
+/// `?` inside a malformed userinfo cannot keep the secret.
+fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme, after_scheme) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let mut authority = &after_scheme[..authority_end];
+    let mut path = &after_scheme[authority_end..];
+    if let Some(at) = authority.rfind('@') {
+        authority = &authority[at + 1..];
+    }
+    authority = strip_query_and_fragment(authority);
+    path = strip_query_and_fragment(path);
+
+    let mut url = String::with_capacity(trimmed.len());
+    if let Some(scheme) = scheme {
+        url.push_str(scheme);
+        url.push_str("://");
+    }
+    url.push_str(authority);
+    url.push_str(path);
+    url.trim_end_matches('/').to_owned()
+}
+
+fn strip_query_and_fragment(input: &str) -> &str {
+    match input.find(['?', '#']) {
+        Some(index) => &input[..index],
+        None => input,
+    }
+}
+
+fn normalize_api_key_env(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_env_var_name(trimmed) {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]*$`, and empty input is not a name.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if is_env_var_start(first) => chars.all(is_env_var_continue),
+        _ => false,
+    }
+}
+
+fn is_env_var_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_env_var_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn normalize_json_field(name: &str, value: &Value) -> String {
@@ -192,8 +262,10 @@ fn normalize_json_field(name: &str, value: &Value) -> String {
 /// Return `true` when any explicit non-empty normalized coordinate in
 /// `override_id` differs from the corresponding normalized coordinate in `base`.
 ///
-/// Blank (or whitespace-only, or slash-only `base_url`) fields in `override_id`
-/// inherit from `base` and do not signal an endpoint change.
+/// Blank fields in `override_id` inherit from `base` and do not signal an
+/// endpoint change. Whitespace-only text, a `base_url` that normalizes to
+/// empty, and an `api_key_env` that is not an environment variable name are
+/// blank after normalization.
 #[must_use]
 pub fn endpoint_identity_changed(base: &EndpointIdentity, override_id: &EndpointIdentity) -> bool {
     let base_norm = base.normalized();
