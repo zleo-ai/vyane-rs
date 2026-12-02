@@ -4,8 +4,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use vyane_core::ErrorKind;
+
+/// Hard ceiling for an honored `Retry-After`.
+///
+/// This is not [`RetryConfig::max_delay`]. The default max delay is 5 seconds,
+/// and a legal 30 second `Retry-After` must still be waited out in full.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
 
 type SleepFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 type Sleeper = Arc<dyn Fn(Duration) -> SleepFuture + Send + Sync + 'static>;
@@ -113,6 +120,23 @@ impl RetryConfig {
     pub async fn sleep(&self, delay: Duration) {
         (self.sleeper)(delay).await;
     }
+
+    /// Parse `Retry-After` and honor a bounded Retry-After.
+    ///
+    /// Accepts a non-negative delta-seconds value or an IMF-fixdate HTTP date
+    /// such as `Wed, 21 Oct 2015 07:28:00 GMT`. Values of 60 seconds or less
+    /// are returned unchanged, including delays above [`Self::max_delay`].
+    /// Longer values are capped at 60 seconds. An HTTP date already in the
+    /// past yields [`Duration::ZERO`], so the caller moves to the next attempt
+    /// immediately without skipping the attempt budget. A missing or
+    /// unparseable header yields `None`; callers fall back to [`Self::delay_for`].
+    pub(crate) fn retry_after(&self, headers: &HeaderMap) -> Option<Duration> {
+        let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        parse_retry_after(raw).map(|delay| delay.min(RETRY_AFTER_CAP))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,10 +145,20 @@ pub(crate) enum RetryDecision {
     Stop,
 }
 
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let seconds = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds))
+fn parse_retry_after(raw: &str) -> Option<Duration> {
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let when: DateTime<Utc> = DateTime::parse_from_rfc2822(raw).ok()?.with_timezone(&Utc);
+    let now = Utc::now();
+    if when <= now {
+        return Some(Duration::ZERO);
+    }
+    Some(
+        when.signed_duration_since(now)
+            .to_std()
+            .unwrap_or(RETRY_AFTER_CAP),
+    )
 }
 
 fn jitter_bucket(attempt: u32) -> u32 {
@@ -143,11 +177,69 @@ mod tests {
 
     use super::*;
 
+    fn headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
     #[test]
     fn retry_after_parses_delta_seconds() {
-        let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
-        assert_eq!(retry_after(&headers), Some(Duration::from_secs(2)));
+        let retry = RetryConfig::default().with_max_delay(Duration::from_secs(1));
+        assert_eq!(
+            retry.retry_after(&headers("2")),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry.retry_after(&headers("30")),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn retry_after_caps_delta_seconds_above_sixty() {
+        let retry = RetryConfig::default().with_max_delay(Duration::from_secs(1));
+        assert_eq!(
+            retry.retry_after(&headers("86400")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            retry.retry_after(&headers("999999999")),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn retry_after_past_http_date_is_zero_and_garbage_is_absent() {
+        let retry = RetryConfig::default();
+        assert_eq!(
+            retry.retry_after(&headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry.retry_after(&headers("soon")), None);
+        assert_eq!(retry.retry_after(&headers("")), None);
+        assert_eq!(retry.retry_after(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn retry_after_http_date_honors_near_future_and_caps_far_future() {
+        let retry = RetryConfig::default().with_max_delay(Duration::from_secs(1));
+        let near = (Utc::now() + chrono::Duration::seconds(25))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let waited = retry.retry_after(&headers(&near)).unwrap();
+        assert!(
+            waited + Duration::from_secs(5) >= Duration::from_secs(25)
+                && waited <= Duration::from_secs(26),
+            "waited {waited:?}"
+        );
+        let far = (Utc::now() + chrono::Duration::seconds(300))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        assert_eq!(
+            retry.retry_after(&headers(&far)),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]
