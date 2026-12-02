@@ -188,20 +188,22 @@ fn schemeless_base_url_does_not_keep_a_nested_scheme_or_its_query() {
     assert_secret_absent(&userinfo_and_query.to_map(), "user:fake");
     assert_secret_absent(&userinfo_and_query.to_map(), "http://x.test");
 
-    // The `?` ends the URL. `@b.example` is inside the query, not userinfo.
+    // `@` after `?` or `#` in the authority is rejected, not rewritten to the
+    // other host and not kept as `https://a.example`.
     let query_at = EndpointIdentity {
         base_url: "https://a.example?@b.example/v1".to_owned(),
         ..Default::default()
     };
-    assert_eq!(query_at.normalized().base_url, "https://a.example");
-    assert!(!query_at.normalized().base_url.contains("b.example"));
+    assert_eq!(query_at.normalized().base_url, "");
     assert_secret_absent(&query_at.to_map(), "b.example");
+    assert_ne!(query_at.normalized().base_url, "https://b.example/v1");
 
     let fragment_at = EndpointIdentity {
         base_url: "https://a.example#@b.example/v1".to_owned(),
         ..Default::default()
     };
-    assert_eq!(fragment_at.normalized().base_url, "https://a.example");
+    assert_eq!(fragment_at.normalized().base_url, "");
+    assert_secret_absent(&fragment_at.to_map(), "b.example");
 
     // `://` in the path is not a scheme. Userinfo before the first `/` still drops.
     let path_scheme = EndpointIdentity {
@@ -213,6 +215,52 @@ fn schemeless_base_url_does_not_keep_a_nested_scheme_or_its_query() {
         "api.example.com/v1/http://x.test"
     );
     assert_secret_absent(&path_scheme.to_map(), "user:fake");
+}
+
+#[test]
+fn password_delimiter_before_at_is_empty() {
+    for raw_value in [
+        "https://user:pa?ss@api.example.com/v1",
+        "https://user:pa#ss@api.example.com/v1",
+        "https://user:abc123?xyz@api.example.com",
+    ] {
+        let id = EndpointIdentity {
+            base_url: raw_value.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(id.normalized().base_url, "", "{raw_value}");
+        assert_eq!(
+            id.to_map().get("base_url").map(String::as_str),
+            Some(""),
+            "{raw_value}"
+        );
+        assert_secret_absent(&id.to_map(), "user:pa");
+        assert_secret_absent(&id.to_map(), "abc123");
+    }
+}
+
+#[test]
+fn invalid_scheme_before_path_is_empty() {
+    let id = EndpointIdentity {
+        base_url: "1http://user:fake@x.test/v1".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(id.normalized().base_url, "");
+    assert_eq!(id.to_map().get("base_url").map(String::as_str), Some(""));
+    assert_secret_absent(&id.to_map(), "user:fake");
+}
+
+#[test]
+fn degenerate_authority_is_empty() {
+    for raw_value in ["://", "https://@", "https://", "https://user:fake@"] {
+        let id = EndpointIdentity {
+            base_url: raw_value.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(id.normalized().base_url, "", "{raw_value}");
+        assert_secret_absent(&id.to_map(), "user:fake");
+        assert_secret_absent(&id.to_map(), "https:");
+    }
 }
 
 #[test]

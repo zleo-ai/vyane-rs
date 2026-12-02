@@ -10,9 +10,12 @@
 //! `base_url` drops authority userinfo, the query, the fragment, and trailing
 //! `'/'` characters. The query and fragment are cut at the first `?` or `#`
 //! before a scheme is recognized, and `://` is a scheme separator only when
-//! the prefix matches RFC 3986 (`[A-Za-z][A-Za-z0-9+.-]*`). An unencoded `/`
-//! is not userinfo: RFC 3986 requires that slash to be percent-encoded, and
-//! this normalizer keeps the path that starts there, including a later `@`.
+//! the prefix matches RFC 3986 (`[A-Za-z][A-Za-z0-9+.-]*`). An authority that
+//! has `@` after a `?` or `#`, a `://` before the path whose prefix is not an
+//! RFC 3986 scheme, and an empty authority (`://`, `https://@`, `https://`)
+//! all become empty. An unencoded `/` is not userinfo: RFC 3986 requires that
+//! slash to be percent-encoded, and this normalizer keeps the path that
+//! starts there, including a later `@`.
 //! `api_key_env` is kept only when the trimmed value matches an environment
 //! variable name (`[A-Za-z_][A-Za-z0-9_]*`); any other value, including a raw
 //! token, becomes empty.
@@ -68,9 +71,11 @@ impl EndpointIdentity {
     /// Surrounding whitespace is trimmed on every field. `base_url` drops
     /// authority userinfo, the query, the fragment, and trailing `'/'`
     /// characters. A `://` counts as a scheme only when its prefix matches
-    /// RFC 3986, and an unencoded `/` in userinfo is kept as the start of
-    /// the path. `api_key_env` is kept only when it is an environment
-    /// variable name; any other value becomes empty.
+    /// RFC 3986. An authority with `@` after `?` or `#`, an invalid scheme
+    /// before the path, and an empty authority all become empty. An unencoded
+    /// `/` in userinfo is kept as the start of the path. `api_key_env` is
+    /// kept only when it is an environment variable name; any other value
+    /// becomes empty.
     #[must_use]
     pub fn normalized(&self) -> Self {
         Self {
@@ -192,19 +197,34 @@ fn normalize_field(name: &str, raw: &str) -> String {
 /// The first `?` or `#` ends the URL before scheme detection, so a nested
 /// `http://` inside a query cannot be read as this URL's scheme. `://` is a
 /// scheme separator only when the prefix matches RFC 3986. Userinfo is the
-/// `user:secret@` text in the authority, before the first `/`. An unencoded
-/// `/` starts the path instead: `https://user:pa/ss@api.example.com/v1` is
-/// kept, because that slash is not a legal userinfo character and a path
-/// such as `/@org/v1` must stay intact.
+/// `user:secret@` text in the authority, before the first `/`.
+///
+/// Fail closed to an empty string when the authority contains `@` after a
+/// `?` or `#` (`https://user:pa?ss@api.example.com/v1`), when `://` appears
+/// before the path but the prefix is not an RFC 3986 scheme
+/// (`1http://user:fake@x.test/v1`), or when stripping leaves no host
+/// (`://`, `https://@`, `https://`). An unencoded `/` starts the path
+/// instead: `https://user:pa/ss@api.example.com/v1` is kept, because that
+/// slash is not a legal userinfo character and a path such as `/@org/v1`
+/// must stay intact.
 fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || authority_has_at_after_delimiter(trimmed) {
+        return String::new();
+    }
     let without_suffix = strip_query_and_fragment(trimmed);
+    if invalid_scheme_before_path(without_suffix) {
+        return String::new();
+    }
     let (scheme, after_scheme) = split_rfc3986_scheme(without_suffix);
     let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
     let mut authority = &after_scheme[..authority_end];
     let path = &after_scheme[authority_end..];
     if let Some(at) = authority.rfind('@') {
         authority = &authority[at + 1..];
+    }
+    if authority.is_empty() {
+        return String::new();
     }
 
     let mut url = String::with_capacity(trimmed.len());
@@ -215,6 +235,46 @@ fn normalize_base_url(raw: &str) -> String {
     url.push_str(authority);
     url.push_str(path);
     url.trim_end_matches('/').to_owned()
+}
+
+/// True when the authority (after a valid scheme, else before the first `/`)
+/// contains `@` after a `?` or `#`.
+///
+/// That shape is not a legal URL. Cutting at the delimiter would keep the
+/// `user:pa` prefix, so the whole value is rejected instead.
+fn authority_has_at_after_delimiter(input: &str) -> bool {
+    let authority = authority_before_path(input);
+    let Some(delim) = authority.find(['?', '#']) else {
+        return false;
+    };
+    authority[delim + 1..].contains('@')
+}
+
+/// True when `://` begins before any path `/` and its prefix is not a scheme.
+fn invalid_scheme_before_path(input: &str) -> bool {
+    let Some(sep) = input.find("://") else {
+        return false;
+    };
+    if input.find('/').is_some_and(|slash| slash < sep) {
+        return false;
+    }
+    !is_rfc3986_scheme(&input[..sep])
+}
+
+fn authority_before_path(input: &str) -> &str {
+    let rest = match input.find("://") {
+        Some(sep)
+            if input.find('/').is_none_or(|slash| slash >= sep)
+                && is_rfc3986_scheme(&input[..sep]) =>
+        {
+            &input[sep + 3..]
+        }
+        _ => input,
+    };
+    match rest.find('/') {
+        Some(index) => &rest[..index],
+        None => rest,
+    }
 }
 
 /// Split `scheme://rest` only when `scheme` matches RFC 3986.
