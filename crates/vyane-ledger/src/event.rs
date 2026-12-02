@@ -15,11 +15,12 @@
 //! consumers deduplicate that stable id. Transactional task/message stores,
 //! rather than this projection, remain the source of truth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -44,6 +45,9 @@ const MAX_ALLOCATOR_BYTES: u64 = 4 * 1024;
 const ALLOCATOR_SCHEMA: u32 = 1;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+/// Keep a few stream handles open. Reopening the lock file dominates buffered
+/// appends; the advisory lock is still taken and released on every append.
+const MAX_OPEN_STREAMS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,15 +330,22 @@ pub struct EventPage {
 }
 
 /// Owner-private directory containing isolated append-only event streams.
+///
+/// Clones share open stream handles. Each append still takes and releases the
+/// advisory lock, and a path that no longer names the open file is reopened.
 #[derive(Debug, Clone)]
 pub struct EventLog {
     root: PathBuf,
+    streams: Arc<Mutex<StreamCache>>,
 }
 
 impl EventLog {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            streams: Arc::new(Mutex::new(StreamCache::default())),
+        }
     }
 
     #[must_use]
@@ -352,10 +363,11 @@ impl EventLog {
         validate_stream_id(stream_id)?;
         event.validate()?;
         let root = self.root.clone();
+        let streams = Arc::clone(&self.streams);
         let owner = event.owner.clone();
         let stream_id = stream_id.to_string();
         tokio::task::spawn_blocking(move || {
-            append_blocking(&root, &owner, &stream_id, event, durability)
+            append_blocking(&root, &streams, &owner, &stream_id, event, durability)
         })
         .await
         .map_err(EventLogError::Join)?
@@ -492,87 +504,277 @@ fn acquire_lock(
 
 fn append_blocking(
     root: &Path,
+    streams: &Mutex<StreamCache>,
     owner: &str,
     stream_id: &str,
     event: NewEvent,
     durability: EventDurability,
 ) -> EventResult<EventRecord> {
-    let root_created = secure_directory(root)?;
-    let owner_root = owner_directory(root, owner);
-    let owner_created = secure_directory(&owner_root)?;
-    let lock_path = lock_path(root, owner, stream_id);
-    let lock_created = !lock_path.exists();
-    let mut lock = open_private(&lock_path, false)?;
-    acquire_exclusive_lock(&lock)?;
-    let result = (|| {
-        let path = event_path(root, owner, stream_id);
-        let event_created = !path.exists();
-        let mut file = open_private(&path, true)?;
-        ensure_line_boundary(&mut file, durability)?;
-        let file_len = file.metadata()?.len();
-        let allocator = read_allocator_state(&mut lock)?;
-        let maximum = match allocator {
-            Some(state) if state.file_len == file_len => state.sequence,
-            Some(state) => state
-                .sequence
-                .max(max_valid_sequence(&path, owner, stream_id)?),
-            None => max_valid_sequence(&path, owner, stream_id)?,
-        };
-        let next = maximum
-            .checked_add(1)
-            .ok_or_else(|| EventLogError::InvalidInput("event sequence overflow".into()))?;
-        let record = EventRecord {
-            schema: EVENT_SCHEMA,
-            event_id: event.event_id,
-            stream_id: stream_id.to_string(),
-            sequence: next,
-            occurred_at: Utc::now(),
-            owner: event.owner,
-            category: event.category,
-            event_type: event.event_type,
-            source: event.source,
-            trace_id: event.trace_id,
-            correlation_id: event.correlation_id,
-            summary: event.summary,
-            payload: event.payload,
-        };
-        let mut line = serde_json::to_vec(&record).map_err(EventLogError::Serialize)?;
-        line.push(b'\n');
-        let line_len = u64::try_from(line.len())
-            .map_err(|_| EventLogError::InvalidInput("event record is too large".into()))?;
-        let expected_file_len = file_len
-            .checked_add(line_len)
-            .ok_or_else(|| EventLogError::InvalidInput("event file length overflow".into()))?;
-        write_allocator_state(
-            &mut lock,
-            AllocatorState::new(next, expected_file_len),
-            durability,
-        )?;
-        file.write_all(&line)?;
-        file.flush()?;
-        if durability == EventDurability::Durable {
-            file.sync_data()?;
-            if event_created || lock_created || owner_created {
-                sync_directory(&owner_root)?;
-            }
-            if owner_created {
-                sync_directory(root)?;
-            }
-            if root_created && let Some(parent) = root.parent() {
-                if parent.as_os_str().is_empty() {
-                    sync_directory(Path::new("."))?;
-                } else {
-                    sync_directory(parent)?;
+    with_open_stream(streams, root, owner, stream_id, |lock, file, created| {
+        let owner_root = owner_directory(root, owner);
+        acquire_exclusive_lock(lock)?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let path = event_path(root, owner, stream_id);
+            ensure_line_boundary(file, durability)?;
+            let file_len = file.metadata()?.len();
+            let allocator = read_allocator_state(lock)?;
+            let maximum = match allocator {
+                Some(state) if state.file_len == file_len => state.sequence,
+                Some(state) => state
+                    .sequence
+                    .max(max_valid_sequence(&path, owner, stream_id)?),
+                None => max_valid_sequence(&path, owner, stream_id)?,
+            };
+            let next = maximum
+                .checked_add(1)
+                .ok_or_else(|| EventLogError::InvalidInput("event sequence overflow".into()))?;
+            let record = EventRecord {
+                schema: EVENT_SCHEMA,
+                event_id: event.event_id,
+                stream_id: stream_id.to_string(),
+                sequence: next,
+                occurred_at: Utc::now(),
+                owner: event.owner,
+                category: event.category,
+                event_type: event.event_type,
+                source: event.source,
+                trace_id: event.trace_id,
+                correlation_id: event.correlation_id,
+                summary: event.summary,
+                payload: event.payload,
+            };
+            let mut line = serde_json::to_vec(&record).map_err(EventLogError::Serialize)?;
+            line.push(b'\n');
+            let line_len = u64::try_from(line.len())
+                .map_err(|_| EventLogError::InvalidInput("event record is too large".into()))?;
+            let expected_file_len = file_len
+                .checked_add(line_len)
+                .ok_or_else(|| EventLogError::InvalidInput("event file length overflow".into()))?;
+            write_allocator_state(
+                lock,
+                AllocatorState::new(next, expected_file_len),
+                durability,
+            )?;
+            file.write_all(&line)?;
+            file.flush()?;
+            if durability == EventDurability::Durable {
+                file.sync_data()?;
+                if created.event || created.lock || created.owner {
+                    sync_directory(&owner_root)?;
                 }
+                if created.owner {
+                    sync_directory(root)?;
+                }
+                if created.root
+                    && let Some(parent) = root.parent()
+                {
+                    if parent.as_os_str().is_empty() {
+                        sync_directory(Path::new("."))?;
+                    } else {
+                        sync_directory(parent)?;
+                    }
+                }
+                // Keep the flags until this sync finishes. A later durable
+                // append in this process still covers entries created earlier
+                // by a buffered open of the same cached handles.
+                *created = FreshPaths::default();
             }
+            Ok(record)
+        }));
+        let unlock = fs4::fs_std::FileExt::unlock(lock).map_err(EventLogError::Io);
+        let result = match result {
+            Ok(result) => result,
+            Err(panic) => {
+                let _ = unlock;
+                std::panic::resume_unwind(panic);
+            }
+        };
+        match (result, unlock) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Ok(record), Ok(())) => Ok(record),
         }
-        Ok(record)
-    })();
-    let unlock = fs4::fs_std::FileExt::unlock(&lock).map_err(EventLogError::Io);
-    match (result, unlock) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(record), Ok(())) => Ok(record),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FreshPaths {
+    root: bool,
+    owner: bool,
+    lock: bool,
+    event: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct StreamKey {
+    owner: String,
+    stream_id: String,
+}
+
+impl StreamKey {
+    fn new(owner: &str, stream_id: &str) -> Self {
+        Self {
+            owner: owner.to_string(),
+            stream_id: stream_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OpenStream {
+    lock: File,
+    event: File,
+    /// Set when this process created the stream paths. Cleared after the first
+    /// durable append syncs those new directory entries.
+    fresh: FreshPaths,
+}
+
+impl OpenStream {
+    fn matches(&self, root: &Path, owner: &str, stream_id: &str) -> bool {
+        same_open_file(&self.lock, &lock_path(root, owner, stream_id))
+            && same_open_file(&self.event, &event_path(root, owner, stream_id))
+    }
+}
+
+#[derive(Debug, Default)]
+struct StreamCache {
+    order: VecDeque<StreamKey>,
+    slots: HashMap<StreamKey, Arc<Mutex<OpenStream>>>,
+}
+
+impl StreamCache {
+    fn touch(&mut self, key: &StreamKey) {
+        let Some(position) = self.order.iter().position(|item| item == key) else {
+            return;
+        };
+        let Some(item) = self.order.remove(position) else {
+            return;
+        };
+        self.order.push_back(item);
+    }
+
+    fn invalidate(&mut self, key: &StreamKey, slot: &Arc<Mutex<OpenStream>>) {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            self.slots.remove(key);
+            self.order.retain(|item| item != key);
+        }
+    }
+
+    fn borrow_or_open(
+        &mut self,
+        root: &Path,
+        owner: &str,
+        stream_id: &str,
+    ) -> EventResult<Arc<Mutex<OpenStream>>> {
+        let key = StreamKey::new(owner, stream_id);
+        if let Some(slot) = self.slots.get(&key).cloned() {
+            self.touch(&key);
+            return Ok(slot);
+        }
+        self.open_new(key, root, owner, stream_id)
+    }
+
+    fn open_new(
+        &mut self,
+        key: StreamKey,
+        root: &Path,
+        owner: &str,
+        stream_id: &str,
+    ) -> EventResult<Arc<Mutex<OpenStream>>> {
+        let root_created = secure_directory(root)?;
+        let owner_root = owner_directory(root, owner);
+        let owner_created = secure_directory(&owner_root)?;
+        let lock_path = lock_path(root, owner, stream_id);
+        let event_path = event_path(root, owner, stream_id);
+        let lock_created = !lock_path.exists();
+        let event_created = !event_path.exists();
+        let slot = Arc::new(Mutex::new(OpenStream {
+            lock: open_private(&lock_path, false)?,
+            event: open_private(&event_path, true)?,
+            fresh: FreshPaths {
+                root: root_created,
+                owner: owner_created,
+                lock: lock_created,
+                event: event_created,
+            },
+        }));
+        while self.slots.len() >= MAX_OPEN_STREAMS {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.slots.remove(&old);
+        }
+        self.order.retain(|item| item != &key);
+        self.order.push_back(key.clone());
+        self.slots.insert(key, Arc::clone(&slot));
+        Ok(slot)
+    }
+}
+
+fn lock_cache<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn with_open_stream<T>(
+    cache: &Mutex<StreamCache>,
+    root: &Path,
+    owner: &str,
+    stream_id: &str,
+    body: impl FnOnce(&mut File, &mut File, &mut FreshPaths) -> EventResult<T>,
+) -> EventResult<T> {
+    let mut stale: Option<Arc<Mutex<OpenStream>>> = None;
+    for _attempt in 0..3 {
+        let slot = {
+            let mut index = lock_cache(cache);
+            if let Some(stale) = stale.take() {
+                index.invalidate(&StreamKey::new(owner, stream_id), &stale);
+            }
+            index.borrow_or_open(root, owner, stream_id)?
+        };
+        let mut guard = lock_cache(&slot);
+        if guard.matches(root, owner, stream_id) {
+            let OpenStream { lock, event, fresh } = &mut *guard;
+            return body(lock, event, fresh);
+        }
+        drop(guard);
+        stale = Some(slot);
+    }
+    Err(EventLogError::Io(std::io::Error::other(
+        "event stream handle changed while opening",
+    )))
+}
+
+fn same_open_file(file: &File, path: &Path) -> bool {
+    let Ok(open_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !path_meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        return open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // `file_index` is still unstable. Creation time survives an in-place
+        // rewrite and changes when the path is replaced by a new file.
+        open_meta.creation_time() == path_meta.creation_time()
+            && open_meta.file_size() == path_meta.file_size()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (open_meta, path_meta);
+        false
     }
 }
 

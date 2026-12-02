@@ -649,3 +649,72 @@ async fn event_directory_files_and_locks_are_owner_only() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloned_event_logs_allocate_each_sequence_once() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let first = EventLog::new(&root);
+    let second = first.clone();
+    let writer = |log: EventLog, label: &'static str| async move {
+        for index in 0..40_u16 {
+            let mut row = event("alice", "tool.result");
+            row.payload = BTreeMap::from([
+                ("writer".into(), label.into()),
+                ("index".into(), index.into()),
+            ]);
+            log.append("run-shared", row, EventDurability::Buffered)
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(writer(first, "a"), writer(second, "b"));
+
+    let page = EventLog::new(&root)
+        .read_after("alice", "run-shared", 0, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 80);
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<BTreeSet<_>>(),
+        (1..=80).collect()
+    );
+}
+
+#[tokio::test]
+async fn buffered_appends_keep_allocator_length_without_reopening_each_record() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let log = EventLog::new(&root);
+    let started = std::time::Instant::now();
+    for index in 0..2_000 {
+        let mut row = event("local", "bench.tick");
+        row.payload.insert("i".into(), serde_json::json!(index));
+        log.append("bench", row, EventDurability::Buffered)
+            .await
+            .unwrap();
+    }
+    let elapsed = started.elapsed();
+    // Opening the lock file on every append measured about 3.8 ms per record
+    // (about 7.6 s for 2,000) on Windows. Reusing the handle stays under this
+    // budget; putting the open back inside the loop fails it.
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "buffered appends took {elapsed:?}"
+    );
+
+    let page = log.read_after("local", "bench", 0, 10_000).await.unwrap();
+    assert_eq!(page.events.len(), 2_000);
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(page.next_sequence, 2_000);
+    let folder = owner_root(&root, "local");
+    let event_len = std::fs::metadata(folder.join("bench.jsonl")).unwrap().len();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(folder.join("bench.lock")).unwrap()).unwrap();
+    assert_eq!(state["sequence"], 2_000);
+    assert_eq!(state["file_len"], event_len);
+}
