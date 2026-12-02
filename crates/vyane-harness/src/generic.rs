@@ -1,21 +1,22 @@
 //! One-shot adapter for a caller-supplied CLI.
 //!
 //! Callers construct [`GenericCliHarness`] with a harness name, the command to
-//! execute, and an argv template. The template is rendered by literal
-//! substring replacement, in this order:
+//! execute, and an argv template. Each template argument is scanned once from
+//! left to right. A `{key}` placeholder is replaced when `key` is one of:
 //!
 //! 1. `{task}` from the job prompt
 //! 2. `{workdir}` from the job working directory (`""` when absent)
 //! 3. `{sandbox}` from [`vyane_core::Sandbox::as_str`] (`read-only`, `write`, or `full`)
 //! 4. `{session_id}` from `job.resume` (`""` when absent)
-//! 5. each remaining entry of [`vyane_core::GenParams::extra`], in key order
+//! 5. a remaining entry of [`vyane_core::GenParams::extra`]
 //!
 //! Keys `task`, `workdir`, `sandbox`, and `session_id` in `params.extra` are
-//! ignored, so extras cannot replace those four values. Replacement is the
-//! literal substring `{key}`: `{task}` does not match `{task_extra}`. A value
-//! inserted by an earlier key can still contain a later placeholder. Text
-//! inserted for a key is not scanned for that same key again. An empty
-//! template means `["{task}"]`. The command string itself is not a template.
+//! ignored, so extras cannot replace those four values. Replacement matches
+//! the whole placeholder `{key}`: `{task}` does not match `{task_extra}`.
+//! Substituted template text is literal and is not scanned for later
+//! placeholders. The same placeholder may appear more than once. An unclosed
+//! `{` or an unknown `{unknown}` stays as written. An empty template means
+//! `["{task}"]`. The command string itself is not a template.
 //!
 //! String extras are substituted as their text. Any other JSON value is
 //! substituted as its JSON text (`true`, `null`, `1`, objects and arrays).
@@ -261,13 +262,37 @@ fn extra_value_text(value: &Value) -> String {
     }
 }
 
+/// Replace each `{key}` in one left-to-right pass over `template`.
+///
+/// Substituted template text is literal and is not scanned for later placeholders.
 fn render_arg(template: &str, substitutions: &[(String, String)]) -> String {
-    let mut rendered = template.to_string();
-    for (key, value) in substitutions {
-        let placeholder = format!("{{{key}}}");
-        rendered = rendered.replace(&placeholder, value);
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            rendered.push_str(&rest[open..]);
+            return rendered;
+        };
+        let key = &after_open[..close];
+        if let Some(value) = substitution_value(substitutions, key) {
+            rendered.push_str(value);
+            rest = &after_open[close + 1..];
+        } else {
+            rendered.push('{');
+            rest = after_open;
+        }
     }
+    rendered.push_str(rest);
     rendered
+}
+
+fn substitution_value<'a>(substitutions: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    substitutions
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
 }
 
 fn workdir_text(path: Option<&Path>) -> String {
@@ -482,8 +507,8 @@ mod tests {
 
     #[test]
     fn extras_follow_key_order_and_the_same_key_is_not_rescanned() {
-        // `params.extra` iterates in key order, so `a` is applied before `b`.
-        // `{b}` becomes `{a}` after `a` has already been substituted.
+        // `{b}` is replaced by the literal `{a}`. Substituted template text is
+        // literal and is not scanned for later placeholders.
         let mut extra = Map::new();
         extra.insert("b".into(), Value::String("{a}".into()));
         extra.insert("a".into(), Value::String("Z".into()));
@@ -521,7 +546,7 @@ mod tests {
         extra.insert("model".into(), Value::String("llama3".into()));
         assert_eq!(
             command(&["{task}"], "see {model}", "", "read-only", "", &extra),
-            vec!["echo".to_string(), "see llama3".to_string()]
+            vec!["echo".to_string(), "see {model}".to_string()]
         );
     }
 
