@@ -7,12 +7,15 @@
 //! stores secret values — `api_key_env` is an environment variable name only.
 //!
 //! Every coordinate is normalized by trimming surrounding whitespace.
-//! `base_url` also drops authority userinfo (`user:secret@`), query strings,
-//! fragments, and trailing `'/'` characters so equivalent URLs compare equal
-//! and embedded secrets do not survive normalization. `api_key_env` is kept
-//! only when the trimmed value matches an environment variable name
-//! (`[A-Za-z_][A-Za-z0-9_]*`); any other value, including a raw token, becomes
-//! empty.
+//! `base_url` drops authority userinfo, the query, the fragment, and trailing
+//! `'/'` characters. The query and fragment are cut at the first `?` or `#`
+//! before a scheme is recognized, and `://` is a scheme separator only when
+//! the prefix matches RFC 3986 (`[A-Za-z][A-Za-z0-9+.-]*`). An unencoded `/`
+//! is not userinfo: RFC 3986 requires that slash to be percent-encoded, and
+//! this normalizer keeps the path that starts there, including a later `@`.
+//! `api_key_env` is kept only when the trimmed value matches an environment
+//! variable name (`[A-Za-z_][A-Za-z0-9_]*`); any other value, including a raw
+//! token, becomes empty.
 //!
 //! This module is a standalone library and is not wired into [`crate::Provider`],
 //! service assembly, or the CLI.
@@ -62,9 +65,11 @@ impl EndpointIdentity {
 
     /// Return a normalized copy.
     ///
-    /// Surrounding whitespace is trimmed on every field. `base_url` also drops
-    /// authority userinfo, query strings, fragments, and trailing `'/'`
-    /// characters. `api_key_env` is kept only when it is an environment
+    /// Surrounding whitespace is trimmed on every field. `base_url` drops
+    /// authority userinfo, the query, the fragment, and trailing `'/'`
+    /// characters. A `://` counts as a scheme only when its prefix matches
+    /// RFC 3986, and an unencoded `/` in userinfo is kept as the start of
+    /// the path. `api_key_env` is kept only when it is an environment
     /// variable name; any other value becomes empty.
     #[must_use]
     pub fn normalized(&self) -> Self {
@@ -181,25 +186,26 @@ fn normalize_field(name: &str, raw: &str) -> String {
     }
 }
 
-/// Drop credential material from a base URL and trim trailing slashes.
+/// Drop query, fragment, and authority userinfo from a base URL, then trim
+/// trailing slashes.
 ///
-/// Userinfo is the `user:secret@` prefix of the authority (the last `@` before
-/// the path). Query strings and fragments are removed wherever they sit, so a
-/// `?` inside a malformed userinfo cannot keep the secret.
+/// The first `?` or `#` ends the URL before scheme detection, so a nested
+/// `http://` inside a query cannot be read as this URL's scheme. `://` is a
+/// scheme separator only when the prefix matches RFC 3986. Userinfo is the
+/// `user:secret@` text in the authority, before the first `/`. An unencoded
+/// `/` starts the path instead: `https://user:pa/ss@api.example.com/v1` is
+/// kept, because that slash is not a legal userinfo character and a path
+/// such as `/@org/v1` must stay intact.
 fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    let (scheme, after_scheme) = match trimmed.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, trimmed),
-    };
+    let without_suffix = strip_query_and_fragment(trimmed);
+    let (scheme, after_scheme) = split_rfc3986_scheme(without_suffix);
     let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
     let mut authority = &after_scheme[..authority_end];
-    let mut path = &after_scheme[authority_end..];
+    let path = &after_scheme[authority_end..];
     if let Some(at) = authority.rfind('@') {
         authority = &authority[at + 1..];
     }
-    authority = strip_query_and_fragment(authority);
-    path = strip_query_and_fragment(path);
 
     let mut url = String::with_capacity(trimmed.len());
     if let Some(scheme) = scheme {
@@ -209,6 +215,27 @@ fn normalize_base_url(raw: &str) -> String {
     url.push_str(authority);
     url.push_str(path);
     url.trim_end_matches('/').to_owned()
+}
+
+/// Split `scheme://rest` only when `scheme` matches RFC 3986.
+///
+/// A `://` later in a schemeless path or in text that was a query is not a
+/// scheme separator. Callers must already have removed the query and fragment.
+fn split_rfc3986_scheme(input: &str) -> (Option<&str>, &str) {
+    match input.split_once("://") {
+        Some((prefix, rest)) if is_rfc3986_scheme(prefix) => (Some(prefix), rest),
+        _ => (None, input),
+    }
+}
+
+fn is_rfc3986_scheme(prefix: &str) -> bool {
+    let mut chars = prefix.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        }
+        _ => false,
+    }
 }
 
 fn strip_query_and_fragment(input: &str) -> &str {

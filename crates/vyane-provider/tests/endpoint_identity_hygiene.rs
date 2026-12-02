@@ -167,6 +167,67 @@ fn from_map_and_from_json_apply_the_same_hygiene() {
     assert_secret_absent(&from_json.to_map(), "KEY=val");
 }
 
+#[test]
+fn schemeless_base_url_does_not_keep_a_nested_scheme_or_its_query() {
+    let query_secret = EndpointIdentity {
+        base_url: "api.example.com/v1?api_key=fake&next=http://x.test".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(query_secret.normalized().base_url, "api.example.com/v1");
+    assert_secret_absent(&query_secret.to_map(), "api_key=fake");
+    assert_secret_absent(&query_secret.to_map(), "http://x.test");
+
+    let userinfo_and_query = EndpointIdentity {
+        base_url: "user:fake@api.example.com/v1?next=http://x.test".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        userinfo_and_query.normalized().base_url,
+        "api.example.com/v1"
+    );
+    assert_secret_absent(&userinfo_and_query.to_map(), "user:fake");
+    assert_secret_absent(&userinfo_and_query.to_map(), "http://x.test");
+
+    // The `?` ends the URL. `@b.example` is inside the query, not userinfo.
+    let query_at = EndpointIdentity {
+        base_url: "https://a.example?@b.example/v1".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(query_at.normalized().base_url, "https://a.example");
+    assert!(!query_at.normalized().base_url.contains("b.example"));
+    assert_secret_absent(&query_at.to_map(), "b.example");
+
+    let fragment_at = EndpointIdentity {
+        base_url: "https://a.example#@b.example/v1".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(fragment_at.normalized().base_url, "https://a.example");
+
+    // `://` in the path is not a scheme. Userinfo before the first `/` still drops.
+    let path_scheme = EndpointIdentity {
+        base_url: "user:fake@api.example.com/v1/http://x.test".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        path_scheme.normalized().base_url,
+        "api.example.com/v1/http://x.test"
+    );
+    assert_secret_absent(&path_scheme.to_map(), "user:fake");
+}
+
+#[test]
+fn unencoded_slash_in_userinfo_stays_in_the_path() {
+    // RFC 3986 userinfo cannot contain a raw `/`. The first slash starts the
+    // path, so this normalizer does not treat the later `@` as userinfo.
+    let raw = "https://user:pa/ss@api.example.com/v1";
+    let norm = EndpointIdentity {
+        base_url: raw.to_owned(),
+        ..Default::default()
+    }
+    .normalized();
+    assert_eq!(norm.base_url, raw);
+}
+
 fn assert_secret_absent(map: &BTreeMap<String, String>, secret: &str) {
     let leaked = map.values().any(|value| value.contains(secret));
     assert!(!leaked, "normalized map kept {secret:?}: {map:?}");
