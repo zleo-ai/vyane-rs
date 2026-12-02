@@ -486,8 +486,12 @@ fn single_record_over_the_cap_does_not_rotate() {
         for json in [false, true] {
             let output = invoke(&layout, dry_run, json, Some(&max_bytes));
             assert_ok(&output);
-            assert_eq!(tree(&layout.data), before);
+            // Reading the one record takes the live ledger sidecar. That file
+            // is not a directory lock and is not an archive. Every other path
+            // under the data directory still has to match.
+            assert_eq!(without_live_ledger_sidecar(tree(&layout.data)), before);
             assert!(!archive_directory(&ledger).exists());
+            assert!(!pending_directory(&ledger).exists());
             assert_eq!(fs::read(&ledger).unwrap(), raw);
             if json {
                 let value = json_stdout(&output);
@@ -505,6 +509,15 @@ fn single_record_over_the_cap_does_not_rotate() {
             }
         }
     }
+    assert!(
+        layout.data.join(".ledger.jsonl.vyane-lock").is_file(),
+        "reading the oversized single record still takes the live ledger lock"
+    );
+}
+
+fn without_live_ledger_sidecar(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    files.remove(".ledger.jsonl.vyane-lock");
+    files
 }
 
 #[test]
