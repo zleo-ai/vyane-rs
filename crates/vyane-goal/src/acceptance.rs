@@ -543,15 +543,31 @@ fn join_tail_bounded(reader: Option<thread::JoinHandle<String>>) -> String {
 pub(crate) enum ContainedCommandError {
     Cancelled,
     /// Returned where process-group or job containment is unavailable.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(
+            target_os = "cygwin",
+            target_os = "openbsd",
+            target_os = "redox",
+            not(any(unix, windows))
+        )),
+        allow(dead_code)
+    )]
     Unsupported,
+    #[cfg(windows)]
     NotFound,
+    #[cfg(windows)]
     LaunchRejected(String),
     SpawnFailed,
     TimedOut,
     PollFailed,
     /// Unix reap failure. Windows reports poll failures instead.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(all(
+            unix,
+            not(any(target_os = "cygwin", target_os = "openbsd", target_os = "redox"))
+        )),
+        allow(dead_code)
+    )]
     ReapFailed,
 }
 
@@ -564,12 +580,17 @@ pub(crate) struct ContainedCommandOutput {
 }
 
 #[cfg(any(unix, windows))]
-fn contained_error_detail(error: ContainedCommandError, program: &str) -> String {
+fn contained_error_detail(
+    error: ContainedCommandError,
+    #[cfg_attr(not(windows), allow(unused_variables))] program: &str,
+) -> String {
     match error {
         ContainedCommandError::TimedOut => "acceptance command timed out".to_owned(),
+        #[cfg(windows)]
         ContainedCommandError::NotFound => format!(
             "failed to start acceptance command: executable `{program}` not found or not launchable"
         ),
+        #[cfg(windows)]
         ContainedCommandError::LaunchRejected(message) => {
             format!("failed to start acceptance command: {message}")
         }

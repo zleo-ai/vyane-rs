@@ -749,9 +749,16 @@ fn rerun_satisfied_commands(
             }
             Err(
                 crate::acceptance::ContainedCommandError::SpawnFailed
-                | crate::acceptance::ContainedCommandError::NotFound
-                | crate::acceptance::ContainedCommandError::LaunchRejected(_)
                 | crate::acceptance::ContainedCommandError::Unsupported,
+            ) => {
+                return Err(GoalStoreError::InvalidInput(
+                    "satisfied command verification failed to spawn".into(),
+                ));
+            }
+            #[cfg(windows)]
+            Err(
+                crate::acceptance::ContainedCommandError::NotFound
+                | crate::acceptance::ContainedCommandError::LaunchRejected(_),
             ) => {
                 return Err(GoalStoreError::InvalidInput(
                     "satisfied command verification failed to spawn".into(),

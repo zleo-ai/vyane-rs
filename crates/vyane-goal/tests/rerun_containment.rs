@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use vyane_goal::{
-    AcceptanceCriterion, AcceptanceVerification, CriterionResult, CriterionStatus, GoalStatus,
-    GoalStore, GoalStoreError, NewGoal, SqliteGoalStore, criterion_key,
+    AcceptanceCriterion, AcceptanceVerification, CriterionResult, CriterionStatus,
+    GoalPursuitCheckpoint, GoalStatus, GoalStore, GoalStoreError, NewGoal, PursuitCheckpointStatus,
+    SqliteGoalStore, criterion_key,
 };
 
 const OWNER: &str = "owner-a";
@@ -105,6 +106,32 @@ fn verification(
 
 fn open_store(directory: &Path) -> SqliteGoalStore {
     SqliteGoalStore::open(directory.join("goals.sqlite3")).expect("open goal store")
+}
+
+fn replace_persisted_target(database: &Path, id: &str, from: &str, to: &str) {
+    let connection = rusqlite::Connection::open(database).expect("open mutator connection");
+    let json: String = connection
+        .query_row(
+            "SELECT acceptance_json FROM goals WHERE owner = ?1 AND id = ?2",
+            rusqlite::params![OWNER, id],
+            |row| row.get(0),
+        )
+        .expect("read acceptance criteria");
+    let mut criteria: Vec<AcceptanceCriterion> =
+        serde_json::from_str(&json).expect("parse acceptance criteria");
+    assert_eq!(
+        criteria[0].target, from,
+        "criterion changed before the re-run"
+    );
+    criteria[0].target = to.to_owned();
+    let updated = serde_json::to_string(&criteria).expect("encode acceptance criteria");
+    let changed = connection
+        .execute(
+            "UPDATE goals SET acceptance_json = ?1 WHERE owner = ?2 AND id = ?3",
+            rusqlite::params![updated, OWNER, id],
+        )
+        .expect("replace criterion target");
+    assert_eq!(changed, 1);
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -431,6 +458,195 @@ fn satisfied_rerun_does_not_hold_the_write_lock() {
         )
         .expect("re-run completes after the concurrent write");
     writer.join().expect("concurrent writer");
+}
+
+fn reject_criterion_replaced_during_rerun(
+    store: &SqliteGoalStore,
+    db_path: &Path,
+    pinned: &Path,
+    id: &str,
+    at: DateTime<Utc>,
+    record: impl FnOnce(&AcceptanceVerification) -> GoalStoreError,
+) {
+    let (target, command) = helper_command(pinned, "sleep-marker");
+    started_goal(store, id, &target, at);
+    let goal = store.get(OWNER, id).expect("get").expect("goal");
+    let artifact = verification(id, &goal.acceptance_criteria[0], command, pinned);
+    // A previous re-run in this directory may have left the marker. The swap
+    // has to land after this call's pre-check and during its contained re-run.
+    let _ = std::fs::remove_file(pinned.join(MARKER_FILE));
+    let mutator = {
+        let pinned = pinned.to_path_buf();
+        let db_path = db_path.to_path_buf();
+        let target = target.clone();
+        let id = id.to_owned();
+        thread::spawn(move || {
+            let marker = pinned.join(MARKER_FILE);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !marker.exists() {
+                if Instant::now() >= deadline {
+                    panic!("timed out waiting for the re-run to start");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            replace_persisted_target(&db_path, &id, &target, "cmd:replaced-during-rerun");
+        })
+    };
+    let error = record(&artifact);
+    mutator.join().expect("criterion mutator");
+    assert!(
+        matches!(
+            &error,
+            GoalStoreError::InvalidInput(message)
+                if message.contains("not bound to the current acceptance criterion")
+        ),
+        "{error}"
+    );
+    assert!(
+        store
+            .verifications(OWNER, id)
+            .expect("artifacts")
+            .is_empty()
+    );
+}
+
+#[test]
+fn in_transaction_recheck_rejects_a_criterion_changed_during_the_rerun() {
+    let root = common::private_tempdir();
+    let work = common::private_tempdir();
+    let pinned = canonical_dir(work.path());
+    let db_path = root.path().join("goals.sqlite3");
+    let store = SqliteGoalStore::open(&db_path).expect("open goal store");
+    let at = timestamp(1_700_000_000);
+    reject_criterion_replaced_during_rerun(
+        &store,
+        &db_path,
+        &pinned,
+        "toctou-target",
+        at,
+        |artifact| {
+            store
+                .record_verification(
+                    OWNER,
+                    "toctou-target",
+                    None,
+                    artifact,
+                    &pinned,
+                    at + TimeDelta::seconds(1),
+                )
+                .expect_err("a criterion replaced during record_verification is rejected")
+        },
+    );
+    reject_criterion_replaced_during_rerun(
+        &store,
+        &db_path,
+        &pinned,
+        "toctou-pursuit",
+        at,
+        |artifact| {
+            let claimed = store
+                .claim(OWNER, "toctou-pursuit", "worker-1", 60, at)
+                .expect("claim pursuit goal");
+            let checkpoint = GoalPursuitCheckpoint {
+                owner: OWNER.to_owned(),
+                goal_id: "toctou-pursuit".to_owned(),
+                checkpoint_revision: 0,
+                goal_revision: claimed.revision,
+                claim_generation: claimed.claim_generation,
+                worker_id: "worker-1".to_owned(),
+                runtime: "test-runtime".to_owned(),
+                workdir: pinned.clone(),
+                started_at: at,
+                updated_at: at,
+                segments_started: 0,
+                segments_completed: 0,
+                consecutive_failures: 0,
+                status: PursuitCheckpointStatus::Running,
+                last_run_id: None,
+                last_verification_id: None,
+            };
+            store
+                .record_pursuit_verification(
+                    OWNER,
+                    "toctou-pursuit",
+                    "worker-1",
+                    artifact,
+                    &pinned,
+                    &checkpoint,
+                    "verify",
+                    at + TimeDelta::seconds(1),
+                )
+                .expect_err("a criterion replaced during pursuit verification is rejected")
+        },
+    );
+}
+
+#[test]
+fn pursuit_verification_rejects_cwd_outside_pinned_workdir() {
+    let root = common::private_tempdir();
+    let pinned_dir = common::private_tempdir();
+    let other_dir = common::private_tempdir();
+    let pinned = canonical_dir(pinned_dir.path());
+    let other = canonical_dir(other_dir.path());
+    assert_ne!(pinned, other);
+    let (target, command) = always_succeeds();
+    let store = open_store(root.path());
+    let at = timestamp(1_700_000_000);
+    started_goal(&store, "pursuit-cwd", &target, at);
+    let claimed = store
+        .claim(OWNER, "pursuit-cwd", "worker-1", 60, at)
+        .expect("claim");
+    let record = store.get(OWNER, "pursuit-cwd").expect("get").expect("goal");
+    let artifact = verification(
+        "pursuit-cwd",
+        &record.acceptance_criteria[0],
+        command,
+        &other,
+    );
+    let checkpoint = GoalPursuitCheckpoint {
+        owner: OWNER.to_owned(),
+        goal_id: "pursuit-cwd".to_owned(),
+        checkpoint_revision: 0,
+        goal_revision: claimed.revision,
+        claim_generation: claimed.claim_generation,
+        worker_id: "worker-1".to_owned(),
+        runtime: "test-runtime".to_owned(),
+        workdir: pinned.clone(),
+        started_at: at,
+        updated_at: at,
+        segments_started: 0,
+        segments_completed: 0,
+        consecutive_failures: 0,
+        status: PursuitCheckpointStatus::Running,
+        last_run_id: None,
+        last_verification_id: None,
+    };
+    let error = store
+        .record_pursuit_verification(
+            OWNER,
+            "pursuit-cwd",
+            "worker-1",
+            &artifact,
+            &pinned,
+            &checkpoint,
+            "verify",
+            at + TimeDelta::seconds(1),
+        )
+        .expect_err("pursuit cwd outside the pinned workdir is rejected");
+    assert!(
+        matches!(
+            &error,
+            GoalStoreError::InvalidInput(message)
+                if message.contains("does not match the pinned workdir")
+        ),
+        "{error}"
+    );
+    assert!(
+        store
+            .verifications(OWNER, "pursuit-cwd")
+            .expect("artifacts")
+            .is_empty()
+    );
 }
 
 #[test]
