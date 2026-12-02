@@ -18,7 +18,7 @@ use vyane_workflow::{
 };
 
 const SECRET: &str = "SECRET_RENDER_BODY_7f3a";
-const RENDER_FAILURE: &str = "workflow step prompt could not be rendered";
+const RENDER_FAILURE: &str = "workflow step `seed` has no recorded output";
 
 #[derive(Clone)]
 enum Behaviour {
@@ -542,4 +542,92 @@ async fn parallel_peer_survives_render_failure_and_the_run_terminates() {
             .all(|prompt| !prompt.contains(SECRET))
     );
     assert_eq!(probe.prompts(), vec!["peer-prompt".to_string()]);
+}
+
+/// `max_concurrency = 1` fills the permit window with the render failure.
+/// The next independent ready step must still run.
+#[tokio::test]
+async fn continue_render_failure_at_concurrency_one_runs_the_next_ready_step() {
+    let dir = TempDir::new().unwrap();
+    let journal_dir = dir.path().join("journals");
+    let workflow = workflow_from(
+        &dir,
+        &format!(
+            r#"
+            [workflow]
+            name = "render-fail-continue-serial"
+            max_concurrency = 1
+
+            [[step]]
+            id = "seed"
+            target = "seed"
+            prompt = "seed"
+
+            [[step]]
+            id = "broken"
+            needs = ["seed"]
+            target = "broken"
+            on_error = "continue"
+            prompt = "{SECRET} {{{{steps.seed.output}}}}"
+
+            [[step]]
+            id = "other"
+            needs = ["seed"]
+            target = "other"
+            prompt = "other-prompt"
+            "#
+        ),
+    );
+    let targets = ["seed", "broken", "other"];
+    let run_id = running_journal_with_missing_output(&journal_dir, &workflow, &targets);
+    let factory = MockFactory::new()
+        .on("seed", Behaviour::Succeed("seed-out".to_string()))
+        .on("broken", Behaviour::Succeed("broken-out".to_string()))
+        .on("other", Behaviour::Succeed("other-done".to_string()));
+    let (engine, probe) = engine_for(factory, &targets, &journal_dir);
+
+    let outcome = engine
+        .resume(run_id.as_str(), &workflow, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_terminal(&outcome, WorkflowRunStatus::CompletedWithFailures);
+    assert_render_failure(&outcome);
+    assert_eq!(
+        outcome.journal.steps["other"].status,
+        JournalStepStatus::Success
+    );
+    assert_eq!(
+        outcome.journal.steps["other"].output.as_deref(),
+        Some("other-done")
+    );
+    assert!(outcome.journal.steps["other"].error.is_none());
+    assert_eq!(probe.call_count("other"), 1);
+    assert_eq!(probe.call_count("broken"), 0);
+    assert_eq!(probe.call_count("seed"), 0);
+    assert_eq!(probe.prompts(), vec!["other-prompt".to_string()]);
+
+    let persisted = read_journal(
+        outcome.journal_path.parent().unwrap(),
+        outcome.wf_run_id.as_str(),
+    )
+    .unwrap();
+    assert_eq!(persisted.status, outcome.status);
+    assert_eq!(
+        persisted.steps["seed"].status,
+        outcome.journal.steps["seed"].status
+    );
+    assert_eq!(
+        persisted.steps["broken"].status,
+        outcome.journal.steps["broken"].status
+    );
+    assert_eq!(
+        persisted.steps["broken"].error,
+        outcome.journal.steps["broken"].error
+    );
+    assert_eq!(persisted.steps["other"].status, JournalStepStatus::Success);
+    assert_eq!(
+        persisted.steps["other"].output.as_deref(),
+        Some("other-done")
+    );
 }

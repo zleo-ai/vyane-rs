@@ -26,6 +26,11 @@ use crate::worktree::{
     WorktreeKeptReason, WorktreeProvisioner, WorktreeRequest, WorktreeSettlement,
 };
 
+/// Lifecycle events for one workflow step.
+///
+/// [`StepEvent::Failed`] can be emitted with no preceding [`StepEvent::Started`].
+/// A prompt that fails to render is settled before dispatch, so an observer
+/// that pairs start and failure must accept a failure that was never started.
 #[derive(Debug, Clone)]
 pub enum StepEvent {
     Started {
@@ -501,6 +506,14 @@ impl WorkflowEngine {
         let mut futures = FuturesUnordered::new();
 
         loop {
+            // A continue-policy render failure settles the step and returns
+            // its permit, but that step still consumed one `take` slot. When
+            // the whole slot window fails that way, nothing is running and the
+            // steps left outside the window are still ready. Schedule them.
+            // The flag is cleared every pass, so a pass that settles nothing
+            // still leaves the loop.
+            let mut render_continue_advanced = false;
+
             if cancel.is_cancelled() && !aborting {
                 aborting = true;
                 had_failures = true;
@@ -522,6 +535,13 @@ impl WorkflowEngine {
                         )?;
                         break;
                     }
+                    // `ready_steps` already omits terminal ids. An earlier
+                    // continue-policy failure in this same window can still
+                    // skip a later id through `skip_dependents`. Check that
+                    // before taking a permit.
+                    if terminal.contains(&step_id) {
+                        continue;
+                    }
                     let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => break,
@@ -529,9 +549,6 @@ impl WorkflowEngine {
                     let step = step_by_id
                         .get(&step_id)
                         .expect("validated step id should exist");
-                    if terminal.contains(&step_id) {
-                        continue;
-                    }
                     let resolved = validated
                         .resolved_targets
                         .get(&step_id)
@@ -547,7 +564,7 @@ impl WorkflowEngine {
                         &journal.steps,
                     ) {
                         Ok(prompt) => prompt,
-                        Err(_) => {
+                        Err(error) => {
                             drop(permit);
                             self.settle_step_failure(
                                 StepFailureSettlement {
@@ -555,10 +572,7 @@ impl WorkflowEngine {
                                     run_ids: Vec::new(),
                                     output: None,
                                     outputs: None,
-                                    // Validation text can echo placeholder
-                                    // contents. Keep the journal record free of
-                                    // the prompt body.
-                                    error: prompt_render_failure_error(),
+                                    error: prompt_render_failure_error(&error),
                                     cancelled: false,
                                     duration: Duration::ZERO,
                                     on_error: step.on_error,
@@ -576,6 +590,7 @@ impl WorkflowEngine {
                             if aborting {
                                 break;
                             }
+                            render_continue_advanced = true;
                             continue;
                         }
                     };
@@ -640,6 +655,12 @@ impl WorkflowEngine {
             }
 
             if running.is_empty() {
+                // The state machine moved (the failed step is terminal) and
+                // abort was not requested. Take another pass at the ready
+                // set. A later pass with this flag still false exits below.
+                if render_continue_advanced && !aborting {
+                    continue;
+                }
                 break;
             }
 
@@ -1050,8 +1071,52 @@ fn migrate_or_validate_plan_binding(
     }
 }
 
-fn prompt_render_failure_error() -> String {
-    "workflow step prompt could not be rendered".to_string()
+const PROMPT_RENDER_FAILURE: &str = "workflow step prompt could not be rendered";
+
+/// Journal text for a prompt that failed to render.
+///
+/// Unknown placeholders quote the raw template span, so that text can carry
+/// the prompt body. Only a locator sentence whose quoted token is a short
+/// step id or variable name is kept. Every other problem, including a mixed
+/// report, falls back to `PROMPT_RENDER_FAILURE`.
+fn prompt_render_failure_error(error: &WorkflowError) -> String {
+    let WorkflowError::Validation(report) = error else {
+        return PROMPT_RENDER_FAILURE.to_string();
+    };
+    if report.problems.is_empty()
+        || report
+            .problems
+            .iter()
+            .any(|problem| !render_locator_is_safe(problem))
+    {
+        return PROMPT_RENDER_FAILURE.to_string();
+    }
+    report.problems.join("; ")
+}
+
+fn render_locator_is_safe(problem: &str) -> bool {
+    if problem.contains('\n') || problem.contains('\r') || problem.len() > 256 {
+        return false;
+    }
+    locator_token(problem, "workflow step `", "` has no recorded output").is_some()
+        || locator_token(problem, "unknown workflow step `", "`").is_some()
+        || locator_token(problem, "unknown workflow variable `", "`").is_some()
+        || problem == "template has an unclosed placeholder"
+}
+
+fn locator_token<'a>(problem: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let name = problem.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty() || name.len() > 128 {
+        return None;
+    }
+    if name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        Some(name)
+    } else {
+        None
+    }
 }
 
 struct StepFailureScope<'a> {
