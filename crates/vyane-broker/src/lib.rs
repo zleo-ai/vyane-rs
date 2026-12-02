@@ -14,6 +14,7 @@ mod projector;
 mod supervisor;
 #[cfg(test)]
 mod test_support;
+mod wake_envelope;
 
 pub use adapter::{
     AdapterContext, AdapterFailure, AdapterOutcome, DeliveryAdapter, DeliveryEnvelope, ReplaySafety,
@@ -33,4 +34,8 @@ pub use projector::{
 pub use supervisor::{
     DeliveryLane, DeliveryLoopExit, LoopExit, ResidentBrokerSupervisor, SupervisorExit,
     SupervisorOptions,
+};
+pub use wake_envelope::{
+    MAX_WAKE_SUMMARY_BYTES, MAX_WAKE_TEXT_BYTES, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND,
+    WakeCategory, WakeEnvelope, WakeEnvelopeError, sanitize_wake_summary, validate_wake_envelope,
 };
