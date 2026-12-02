@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(windows)]
 use std::path::Path;
+use std::thread;
 
 use serde_json::Value;
 use vyane_ledger::audit::{AuditEntry, AuditError, log_dispatch};
@@ -106,6 +108,38 @@ fn symlink_or_junction_leaf_is_refused_without_echoing_fixture_text() {
             );
         }
     }
+}
+
+#[test]
+fn concurrent_dispatches_keep_every_json_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_file = dir.path().join("audit.jsonl");
+    let threads = 8;
+    let per_thread = 25;
+    thread::scope(|scope| {
+        for thread_id in 0..threads {
+            let audit_file = &audit_file;
+            scope.spawn(move || {
+                for index in 0..per_thread {
+                    let owner = format!("owner-{thread_id}-{index}");
+                    log_dispatch(audit_file, &entry(&owner, "append")).unwrap();
+                }
+            });
+        }
+    });
+
+    let raw = fs::read(&audit_file).unwrap();
+    assert!(raw.ends_with(b"\n"));
+    let text = std::str::from_utf8(&raw).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), threads * per_thread);
+    let mut owners = BTreeSet::new();
+    for line in lines {
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        let owner = parsed["owner_user_id"].as_str().unwrap().to_owned();
+        assert!(owners.insert(owner));
+    }
+    assert_eq!(owners.len(), threads * per_thread);
 }
 
 #[cfg(windows)]

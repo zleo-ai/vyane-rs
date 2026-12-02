@@ -2,18 +2,27 @@
 //! lifecycle events.
 //!
 //! Callers pass an explicit `audit_file` path — this module never derives a
-//! home directory or default path on its own. Every write opens the file via
-//! [`vyane_core::securefile::open_nofollow`] with mode `0o600`, so a symlink
-//! or junction planted at the leaf is refused fail-closed. The first open is
-//! `O_WRONLY | O_CREAT | O_APPEND`. When that handle cannot take an exclusive
-//! lock or read the last byte, the same append reopens with
-//! `O_RDWR | O_CREAT | O_APPEND` and still writes at end of file. audit JSONL
-//! appends take an exclusive lock and never glue onto a torn tail.
+//! home directory or default path on its own. Every write opens the audit
+//! file via [`vyane_core::securefile::open_nofollow`] with mode `0o600`, so a
+//! symlink or junction planted at the leaf is refused fail-closed. The first
+//! open is `O_WRONLY | O_CREAT | O_APPEND`. When that handle cannot read the
+//! last byte, the same append reopens with `O_RDWR | O_CREAT | O_APPEND` and
+//! still writes at end of file. audit JSONL appends take an exclusive lock
+//! and never glue onto a torn tail.
 //!
-//! This module stands alone and is not wired into the CLI, HTTP/MCP surface,
-//! or daemon service.
+//! The cross-process lock is an exclusive `fs4` lock on the sibling
+//! `.<audit-file-name>.vyane-lock`. It is acquired after the in-process path
+//! mutex and unlocked explicitly after the audit handle is closed. The audit
+//! file itself stays unlocked: Windows `LockFileEx` is mandatory, and a locked
+//! read looks like end of file to [`read_recent`] and [`count_recent`]. A
+//! poisoned path mutex is recovered with `into_inner`. The production path
+//! waits for both locks so a busy lock does not drop a line.
+//!
+//! `vyane-service` appends dispatch and security rows through this module and
+//! uses [`count_recent`] when enforcing call-rate limits.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -586,13 +595,32 @@ fn lock_process(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
 }
 
 /// audit JSONL appends take an exclusive lock and never glue onto a torn tail.
+///
+/// Caller holds the in-process path mutex. This function then locks the
+/// sibling file, writes the audit line, closes that handle, and unlocks.
 fn write_audit_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
     if let Some(parent) = audit_file.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = open_and_lock(audit_file)?;
+    let sidecar = open_append_lock(audit_file)?;
+    if let Err(err) = lock_append_handle(&sidecar) {
+        drop(sidecar);
+        return Err(err.into());
+    }
+    let write_result = write_one_record(audit_file, line);
+    // Close the audit handle before unlocking. Windows does not define when a
+    // lock is released if the only step is closing the handle.
+    let unlock_result = FileExt::unlock(&sidecar);
+    drop(sidecar);
+    write_result?;
+    unlock_result?;
+    Ok(())
+}
+
+fn write_one_record(audit_file: &Path, line: &str) -> Result<(), AuditError> {
+    let mut file = open_data_for_append(audit_file)?;
     let mut payload = Vec::with_capacity(line.len() + 2);
     // A crash mid-line leaves a tail with no newline. Start a fresh line so
     // this record is not glued onto that torn tail.
@@ -606,44 +634,47 @@ fn write_audit_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
     file.seek(SeekFrom::End(0))?;
     file.write_all(&payload)?;
     file.flush()?;
+    drop(file);
     Ok(())
 }
 
-fn open_and_lock(path: &Path) -> Result<File, AuditError> {
+/// Exclusive lock file beside `audit_file`: `.<file-name>.vyane-lock`.
+///
+/// This is the path [`write_audit_line`] locks. Locking the audit bytes
+/// instead makes a Windows read return no rows.
+fn sidecar_lock_path(audit_file: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(audit_file.file_name().unwrap_or(OsStr::new("audit")));
+    name.push(".vyane-lock");
+    match audit_file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn open_append_lock(audit_file: &Path) -> Result<File, AuditError> {
+    let flags = OpenFlags::RDWR | OpenFlags::CREAT;
+    Ok(open_nofollow(
+        sidecar_lock_path(audit_file),
+        flags,
+        PRIVATE_FILE_MODE,
+    )?)
+}
+
+fn open_data_for_append(path: &Path) -> Result<File, AuditError> {
     let primary = OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND;
-    let file = open_nofollow(path, primary, PRIVATE_FILE_MODE)?;
-    if let Some(file) = lock_primary(file)? {
+    let mut file = open_nofollow(path, primary, PRIVATE_FILE_MODE)?;
+    if tail_is_readable(&mut file) {
         return Ok(file);
     }
     // Windows `WRONLY|APPEND` is `FILE_APPEND_DATA` without read access, so
-    // `LockFileEx` or the tail read fails. `RDWR|APPEND` keeps append writes
-    // (no `FILE_WRITE_DATA`) and can lock and read the last byte. Unix
-    // `O_WRONLY` cannot read the tail either, so it uses the same reopen.
-    let fallback = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::APPEND;
-    let file = open_nofollow(path, fallback, PRIVATE_FILE_MODE)?;
-    lock_append_handle(&file)?;
-    Ok(file)
-}
-
-/// Lock `file` and keep it when the tail can be read.
-///
-/// `Ok(None)` means the caller should reopen with read access. The primary
-/// handle is closed first, which drops any lock it held.
-fn lock_primary(mut file: File) -> Result<Option<File>, AuditError> {
-    if let Err(err) = lock_append_handle(&file) {
-        drop(file);
-        return if cfg!(windows) {
-            Ok(None)
-        } else {
-            Err(err.into())
-        };
-    }
-    if tail_is_readable(&mut file) {
-        return Ok(Some(file));
-    }
-    let _ = FileExt::unlock(&file);
+    // the tail read fails. `RDWR|APPEND` keeps append writes (no
+    // `FILE_WRITE_DATA`) and can read the last byte. Unix `O_WRONLY` cannot
+    // read the tail either, so it uses the same reopen. Neither open locks
+    // the audit file.
     drop(file);
-    Ok(None)
+    let fallback = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::APPEND;
+    Ok(open_nofollow(path, fallback, PRIVATE_FILE_MODE)?)
 }
 
 fn lock_append_handle(file: &File) -> io::Result<()> {
@@ -865,5 +896,41 @@ mod tests {
             }
             TryAppendError::Busy => panic!("process lock was free"),
         }
+    }
+
+    #[test]
+    fn count_recent_stays_at_five_while_append_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        for index in 0..5 {
+            log_dispatch(
+                &audit_file,
+                &AuditEntry {
+                    timestamp: stamp.clone(),
+                    owner_user_id: "o1".to_owned(),
+                    provider: "codex".to_owned(),
+                    task_summary: format!("row-{index}"),
+                    ..AuditEntry::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // Same locks as a production append: path mutex, then the sibling
+        // lock file. Readers must still see the five rows already on disk.
+        let process = process_lock(&audit_file);
+        let _process_guard = lock_process(&process);
+        let sidecar = open_append_lock(&audit_file).unwrap();
+        lock_append_handle(&sidecar).unwrap();
+
+        let counted = count_recent(&audit_file, now, 1.0, Some("o1"));
+        let recent = read_recent(&audit_file, now, 1.0, Some("o1"), true);
+        assert_eq!(counted, 5, "count_recent dropped to {counted}");
+        assert_eq!(recent.len(), 5);
+        assert!(recent.iter().all(|row| row.owner_user_id == "o1"));
+
+        FileExt::unlock(&sidecar).unwrap();
     }
 }
