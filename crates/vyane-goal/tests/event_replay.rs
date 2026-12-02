@@ -120,7 +120,7 @@ fn record_independent_verification(
         summary: format!("independent verification for {id}"),
     };
     store
-        .record_verification(OWNER, id, worker_id, &verification, at)
+        .record_verification(OWNER, id, worker_id, &verification, workdir.path(), at)
         .expect("record independent verification");
 }
 

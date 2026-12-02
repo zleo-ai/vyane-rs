@@ -1022,6 +1022,7 @@ fn verify(args: GoalVerifyArgs) -> Result<ExitCode> {
             &args.id,
             args.worker.as_deref(),
             &verification,
+            verifier.workdir(),
             verified_at,
         )
         .context("persist verification artifact")?;

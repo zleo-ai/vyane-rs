@@ -7,7 +7,7 @@
 
 #[cfg(any(unix, windows))]
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(any(unix, windows))]
@@ -57,6 +57,12 @@ impl AcceptanceVerifier {
             workdir: canonical,
             timeout,
         })
+    }
+
+    /// Directory this verifier pins, already canonicalized.
+    #[must_use]
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
     }
 
     #[must_use]
@@ -269,144 +275,7 @@ impl AcceptanceVerifier {
                 "command criteria require a cmd: prefix and non-empty argv",
             ));
         };
-        let started = Instant::now();
-        let mut process = Command::new(&command[0]);
-        process
-            .args(&command[1..])
-            .current_dir(&self.workdir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            process.process_group(0);
-        }
-        let deadline = started + self.timeout;
-        let mut child = match spawn_with_busy_retry(&mut process, deadline, cancel) {
-            Ok(child) => child,
-            Err(_) if cancel.is_cancelled() => return None,
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                return Some(self.result(
-                    index,
-                    key,
-                    kind,
-                    target,
-                    CriterionStatus::Error,
-                    command,
-                    None,
-                    "acceptance command timed out",
-                ));
-            }
-            Err(error) => {
-                return Some(self.result(
-                    index,
-                    key,
-                    kind,
-                    target,
-                    CriterionStatus::Error,
-                    command,
-                    None,
-                    &format!("failed to start acceptance command: {error}"),
-                ));
-            }
-        };
-        let stdout = child.stdout.take().map(spawn_tail_reader);
-        let stderr = child.stderr.take().map(spawn_tail_reader);
-        loop {
-            if cancel.is_cancelled() {
-                terminate_child_group(&mut child);
-                let _ = join_tail_bounded(stdout);
-                let _ = join_tail_bounded(stderr);
-                return None;
-            }
-            match child_exited_without_reap(child.id()) {
-                Ok(true) => {
-                    // waitid(WNOWAIT) leaves the exited leader waitable, so its
-                    // PID remains the live process-group identity while every
-                    // descendant is stopped. Reap only after group cleanup;
-                    // signalling a cached PGID after try_wait would risk PID
-                    // reuse and an unrelated process group.
-                    kill_process_group(child.id());
-                    let status = match child.wait() {
-                        Ok(status) => status,
-                        Err(error) => {
-                            let _ = join_tail_bounded(stdout);
-                            let _ = join_tail_bounded(stderr);
-                            return Some(self.result(
-                                index,
-                                key,
-                                kind,
-                                target,
-                                CriterionStatus::Error,
-                                command,
-                                None,
-                                &format!("failed to reap acceptance command: {error}"),
-                            ));
-                        }
-                    };
-                    let stdout = join_tail_bounded(stdout);
-                    let stderr = join_tail_bounded(stderr);
-                    let status_kind = if status.success() {
-                        CriterionStatus::Satisfied
-                    } else {
-                        CriterionStatus::Unsatisfied
-                    };
-                    return Some(self.result_with_output(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        status_kind,
-                        command,
-                        status.code(),
-                        started.elapsed(),
-                        stdout,
-                        stderr,
-                        if status.success() {
-                            "acceptance command passed"
-                        } else {
-                            "acceptance command failed"
-                        },
-                    ));
-                }
-                Ok(false) if started.elapsed() < self.timeout => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Ok(false) => {
-                    terminate_child_group(&mut child);
-                    let _ = join_tail_bounded(stdout);
-                    let _ = join_tail_bounded(stderr);
-                    return Some(self.result(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        CriterionStatus::Error,
-                        command,
-                        None,
-                        "acceptance command timed out",
-                    ));
-                }
-                Err(error) => {
-                    terminate_child_group(&mut child);
-                    let _ = join_tail_bounded(stdout);
-                    let _ = join_tail_bounded(stderr);
-                    return Some(self.result(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        CriterionStatus::Error,
-                        command,
-                        None,
-                        &format!("failed to poll acceptance command: {error}"),
-                    ));
-                }
-            }
-        }
+        self.finish_command(index, key, kind, target, command, cancel)
     }
 
     #[cfg(windows)]
@@ -430,172 +299,58 @@ impl AcceptanceVerifier {
                 "command criteria require a cmd: prefix and non-empty argv",
             ));
         };
-        let resolved = if vyane_core::binaries::has_path_separator(&command[0]) {
-            let candidate = if std::path::Path::new(&command[0]).is_absolute() {
-                PathBuf::from(&command[0])
-            } else {
-                self.workdir.join(&command[0])
-            };
-            vyane_core::binaries::resolve_executable_path(&candidate)
-        } else {
-            vyane_core::binaries::which(&command[0], None)
-        };
-        let Some(resolved) = resolved else {
-            let detail = format!(
-                "failed to start acceptance command: executable `{}` not found or not launchable",
-                command[0]
-            );
-            return Some(self.result(
-                index,
-                key,
-                kind,
-                target,
-                CriterionStatus::Error,
-                command,
-                None,
-                &detail,
-            ));
-        };
-        let mut resolved_argv = Vec::with_capacity(command.len());
-        resolved_argv.push(resolved.to_string_lossy().into_owned());
-        resolved_argv.extend(command.iter().skip(1).cloned());
-        let launched = match vyane_core::binaries::launch_argv(&resolved_argv) {
-            Ok(launched) => launched,
-            Err(error) => {
-                return Some(self.result(
+        self.finish_command(index, key, kind, target, command, cancel)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn finish_command(
+        &self,
+        index: usize,
+        key: String,
+        kind: String,
+        target: String,
+        command: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Option<CriterionResult> {
+        let program = command.first().map(String::as_str).unwrap_or("");
+        match run_contained_command(&command, &self.workdir, self.timeout, cancel, true) {
+            Ok(output) => {
+                let status = if output.success {
+                    CriterionStatus::Satisfied
+                } else {
+                    CriterionStatus::Unsatisfied
+                };
+                Some(self.result_with_output(
                     index,
                     key,
                     kind,
                     target,
-                    CriterionStatus::Error,
+                    status,
                     command,
-                    None,
-                    &format!("failed to start acceptance command: {error}"),
-                ));
-            }
-        };
-        let (launch_program, launch_args) = match launched.split_first() {
-            Some((program, args)) => (program.clone(), args.to_vec()),
-            None => {
-                return Some(self.result(
-                    index,
-                    key,
-                    kind,
-                    target,
-                    CriterionStatus::Error,
-                    command,
-                    None,
-                    "failed to start acceptance command: resolved launch argv was empty",
-                ));
-            }
-        };
-        let parent_env: Vec<(String, String)> = std::env::vars().collect();
-        let scrubbed_env = vyane_core::EnvPolicy::default().build(parent_env);
-        if cancel.is_cancelled() {
-            return None;
-        }
-        let started = Instant::now();
-        let kwargs = vyane_core::proc::SpawnKwargs {
-            env: Some(scrubbed_env),
-            cwd: Some(self.workdir.clone()),
-            stdin: vyane_core::proc::StdioMode::Null,
-            stdout: vyane_core::proc::StdioMode::Piped,
-            stderr: vyane_core::proc::StdioMode::Piped,
-            ..vyane_core::proc::SpawnKwargs::default()
-        };
-        let mut child =
-            match vyane_core::proc::popen_contained(&launch_program, &launch_args, kwargs) {
-                Ok(child) => child,
-                Err(error) => {
-                    return Some(self.result(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        CriterionStatus::Error,
-                        command,
-                        None,
-                        &format!("failed to start acceptance command: {error}"),
-                    ));
-                }
-            };
-        let stdout = child.take_stdout().map(spawn_tail_reader);
-        let stderr = child.take_stderr().map(spawn_tail_reader);
-        loop {
-            if cancel.is_cancelled() {
-                terminate_windows_tree(&mut child);
-                drop(child);
-                let _ = join_tail_bounded(stdout);
-                let _ = join_tail_bounded(stderr);
-                return None;
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = vyane_core::proc::kill_process_tree(&mut child);
-                    if let Some(job) = vyane_core::proc::process_job(&child) {
-                        job.close();
-                    }
-                    drop(child);
-                    let stdout = join_tail_bounded(stdout);
-                    let stderr = join_tail_bounded(stderr);
-                    let status_kind = if status.success() {
-                        CriterionStatus::Satisfied
+                    output.exit_code,
+                    output.elapsed,
+                    output.stdout,
+                    output.stderr,
+                    if output.success {
+                        "acceptance command passed"
                     } else {
-                        CriterionStatus::Unsatisfied
-                    };
-                    return Some(self.result_with_output(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        status_kind,
-                        command,
-                        status.code(),
-                        started.elapsed(),
-                        stdout,
-                        stderr,
-                        if status.success() {
-                            "acceptance command passed"
-                        } else {
-                            "acceptance command failed"
-                        },
-                    ));
-                }
-                Ok(None) if started.elapsed() < self.timeout => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Ok(None) => {
-                    terminate_windows_tree(&mut child);
-                    drop(child);
-                    let _ = join_tail_bounded(stdout);
-                    let _ = join_tail_bounded(stderr);
-                    return Some(self.result(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        CriterionStatus::Error,
-                        command,
-                        None,
-                        "acceptance command timed out",
-                    ));
-                }
-                Err(error) => {
-                    terminate_windows_tree(&mut child);
-                    drop(child);
-                    let _ = join_tail_bounded(stdout);
-                    let _ = join_tail_bounded(stderr);
-                    return Some(self.result(
-                        index,
-                        key,
-                        kind,
-                        target,
-                        CriterionStatus::Error,
-                        command,
-                        None,
-                        &format!("failed to poll acceptance command: {error}"),
-                    ));
-                }
+                        "acceptance command failed"
+                    },
+                ))
+            }
+            Err(ContainedCommandError::Cancelled) => None,
+            Err(error) => {
+                let detail = contained_error_detail(error, program);
+                Some(self.result(
+                    index,
+                    key,
+                    kind,
+                    target,
+                    CriterionStatus::Error,
+                    command,
+                    None,
+                    &detail,
+                ))
             }
         }
     }
@@ -782,6 +537,290 @@ fn join_tail_bounded(reader: Option<thread::JoinHandle<String>>) -> String {
         // the verifier itself remains bounded and the reader exits on EOF.
         String::new()
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum ContainedCommandError {
+    Cancelled,
+    /// Returned where process-group or job containment is unavailable.
+    #[allow(dead_code)]
+    Unsupported,
+    NotFound,
+    LaunchRejected(String),
+    SpawnFailed,
+    TimedOut,
+    PollFailed,
+    /// Unix reap failure. Windows reports poll failures instead.
+    #[allow(dead_code)]
+    ReapFailed,
+}
+
+pub(crate) struct ContainedCommandOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed: Duration,
+}
+
+#[cfg(any(unix, windows))]
+fn contained_error_detail(error: ContainedCommandError, program: &str) -> String {
+    match error {
+        ContainedCommandError::TimedOut => "acceptance command timed out".to_owned(),
+        ContainedCommandError::NotFound => format!(
+            "failed to start acceptance command: executable `{program}` not found or not launchable"
+        ),
+        ContainedCommandError::LaunchRejected(message) => {
+            format!("failed to start acceptance command: {message}")
+        }
+        ContainedCommandError::ReapFailed => "failed to reap acceptance command".to_owned(),
+        ContainedCommandError::PollFailed => "failed to poll acceptance command".to_owned(),
+        ContainedCommandError::Cancelled
+        | ContainedCommandError::Unsupported
+        | ContainedCommandError::SpawnFailed => "failed to start acceptance command".to_owned(),
+    }
+}
+
+/// Run `argv` in `workdir` with the acceptance verifier's containment.
+///
+/// Unix clears the environment, puts back `PATH`, and starts a new process
+/// group. Windows resolves the executable, scrubs the environment, and assigns
+/// a kill-on-close job. Success, timeout, and cancellation all reap the tree.
+#[cfg(all(
+    unix,
+    not(any(target_os = "cygwin", target_os = "openbsd", target_os = "redox"))
+))]
+pub(crate) fn run_contained_command(
+    argv: &[String],
+    workdir: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    capture_output: bool,
+) -> std::result::Result<ContainedCommandOutput, ContainedCommandError> {
+    if argv.is_empty() {
+        return Err(ContainedCommandError::SpawnFailed);
+    }
+    let started = Instant::now();
+    let mut process = Command::new(&argv[0]);
+    process
+        .args(&argv[1..])
+        .current_dir(workdir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::null());
+    if capture_output {
+        process.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        process.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    {
+        use std::os::unix::process::CommandExt as _;
+        process.process_group(0);
+    }
+    let deadline = started + timeout;
+    let mut child = match spawn_with_busy_retry(&mut process, deadline, cancel) {
+        Ok(child) => child,
+        Err(_) if cancel.is_cancelled() => return Err(ContainedCommandError::Cancelled),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(ContainedCommandError::TimedOut);
+        }
+        Err(_) => return Err(ContainedCommandError::SpawnFailed),
+    };
+    let stdout = capture_output
+        .then(|| child.stdout.take())
+        .flatten()
+        .map(spawn_tail_reader);
+    let stderr = capture_output
+        .then(|| child.stderr.take())
+        .flatten()
+        .map(spawn_tail_reader);
+    loop {
+        if cancel.is_cancelled() {
+            terminate_child_group(&mut child);
+            let _ = join_tail_bounded(stdout);
+            let _ = join_tail_bounded(stderr);
+            return Err(ContainedCommandError::Cancelled);
+        }
+        match child_exited_without_reap(child.id()) {
+            Ok(true) => {
+                // waitid(WNOWAIT) leaves the exited leader waitable, so its PID
+                // remains the live process-group identity while descendants are
+                // stopped. Reap only after group cleanup.
+                kill_process_group(child.id());
+                let status = match child.wait() {
+                    Ok(status) => status,
+                    Err(_) => {
+                        let _ = join_tail_bounded(stdout);
+                        let _ = join_tail_bounded(stderr);
+                        return Err(ContainedCommandError::ReapFailed);
+                    }
+                };
+                let stdout = join_tail_bounded(stdout);
+                let stderr = join_tail_bounded(stderr);
+                return Ok(ContainedCommandOutput {
+                    success: status.success(),
+                    exit_code: status.code(),
+                    stdout,
+                    stderr,
+                    elapsed: started.elapsed(),
+                });
+            }
+            Ok(false) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(false) => {
+                terminate_child_group(&mut child);
+                let _ = join_tail_bounded(stdout);
+                let _ = join_tail_bounded(stderr);
+                return Err(ContainedCommandError::TimedOut);
+            }
+            Err(_) => {
+                terminate_child_group(&mut child);
+                let _ = join_tail_bounded(stdout);
+                let _ = join_tail_bounded(stderr);
+                return Err(ContainedCommandError::PollFailed);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "cygwin", target_os = "openbsd", target_os = "redox"))]
+pub(crate) fn run_contained_command(
+    argv: &[String],
+    workdir: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    capture_output: bool,
+) -> std::result::Result<ContainedCommandOutput, ContainedCommandError> {
+    let _ = (argv, workdir, timeout, cancel, capture_output);
+    Err(ContainedCommandError::Unsupported)
+}
+
+#[cfg(windows)]
+pub(crate) fn run_contained_command(
+    argv: &[String],
+    workdir: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    capture_output: bool,
+) -> std::result::Result<ContainedCommandOutput, ContainedCommandError> {
+    if argv.is_empty() {
+        return Err(ContainedCommandError::SpawnFailed);
+    }
+    let resolved = if vyane_core::binaries::has_path_separator(&argv[0]) {
+        let candidate = if Path::new(&argv[0]).is_absolute() {
+            PathBuf::from(&argv[0])
+        } else {
+            workdir.join(&argv[0])
+        };
+        vyane_core::binaries::resolve_executable_path(&candidate)
+    } else {
+        vyane_core::binaries::which(&argv[0], None)
+    };
+    let Some(resolved) = resolved else {
+        return Err(ContainedCommandError::NotFound);
+    };
+    let mut resolved_argv = Vec::with_capacity(argv.len());
+    resolved_argv.push(resolved.to_string_lossy().into_owned());
+    resolved_argv.extend(argv.iter().skip(1).cloned());
+    let launched = match vyane_core::binaries::launch_argv(&resolved_argv) {
+        Ok(launched) => launched,
+        Err(error) => return Err(ContainedCommandError::LaunchRejected(error.to_string())),
+    };
+    let (launch_program, launch_args) = match launched.split_first() {
+        Some((program, args)) => (program.clone(), args.to_vec()),
+        None => return Err(ContainedCommandError::SpawnFailed),
+    };
+    let parent_env: Vec<(String, String)> = std::env::vars().collect();
+    let scrubbed_env = vyane_core::EnvPolicy::default().build(parent_env);
+    if cancel.is_cancelled() {
+        return Err(ContainedCommandError::Cancelled);
+    }
+    let started = Instant::now();
+    let kwargs = vyane_core::proc::SpawnKwargs {
+        env: Some(scrubbed_env),
+        cwd: Some(workdir.to_path_buf()),
+        stdin: vyane_core::proc::StdioMode::Null,
+        stdout: if capture_output {
+            vyane_core::proc::StdioMode::Piped
+        } else {
+            vyane_core::proc::StdioMode::Null
+        },
+        stderr: if capture_output {
+            vyane_core::proc::StdioMode::Piped
+        } else {
+            vyane_core::proc::StdioMode::Null
+        },
+        ..vyane_core::proc::SpawnKwargs::default()
+    };
+    let mut child = match vyane_core::proc::popen_contained(&launch_program, &launch_args, kwargs) {
+        Ok(child) => child,
+        Err(_) => return Err(ContainedCommandError::SpawnFailed),
+    };
+    let stdout = capture_output
+        .then(|| child.take_stdout())
+        .flatten()
+        .map(spawn_tail_reader);
+    let stderr = capture_output
+        .then(|| child.take_stderr())
+        .flatten()
+        .map(spawn_tail_reader);
+    loop {
+        if cancel.is_cancelled() {
+            terminate_windows_tree(&mut child);
+            drop(child);
+            let _ = join_tail_bounded(stdout);
+            let _ = join_tail_bounded(stderr);
+            return Err(ContainedCommandError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = vyane_core::proc::kill_process_tree(&mut child);
+                if let Some(job) = vyane_core::proc::process_job(&child) {
+                    job.close();
+                }
+                drop(child);
+                let stdout = join_tail_bounded(stdout);
+                let stderr = join_tail_bounded(stderr);
+                return Ok(ContainedCommandOutput {
+                    success: status.success(),
+                    exit_code: status.code(),
+                    stdout,
+                    stderr,
+                    elapsed: started.elapsed(),
+                });
+            }
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                terminate_windows_tree(&mut child);
+                drop(child);
+                let _ = join_tail_bounded(stdout);
+                let _ = join_tail_bounded(stderr);
+                return Err(ContainedCommandError::TimedOut);
+            }
+            Err(_) => {
+                terminate_windows_tree(&mut child);
+                drop(child);
+                let _ = join_tail_bounded(stdout);
+                let _ = join_tail_bounded(stderr);
+                return Err(ContainedCommandError::PollFailed);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn run_contained_command(
+    argv: &[String],
+    workdir: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    capture_output: bool,
+) -> std::result::Result<ContainedCommandOutput, ContainedCommandError> {
+    let _ = (argv, workdir, timeout, cancel, capture_output);
+    Err(ContainedCommandError::Unsupported)
 }
 
 #[cfg(unix)]

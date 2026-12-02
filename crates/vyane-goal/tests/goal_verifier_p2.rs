@@ -102,7 +102,7 @@ fn record_independent_verification(
         results,
     };
     store
-        .record_verification(OWNER, id, worker_id, &verification, at)
+        .record_verification(OWNER, id, worker_id, &verification, workdir.path(), at)
         .expect("record independent verification");
 }
 
@@ -281,6 +281,7 @@ fn satisfy_then_empty_satisfied_artifact_does_not_unlock_done() {
         "pre-satisfy",
         None,
         &verification,
+        std::path::Path::new("."),
         at + TimeDelta::seconds(2),
     );
     assert!(
@@ -333,6 +334,7 @@ fn mismatched_command_payload_is_rejected_even_with_exit_zero() {
             "mismatch",
             None,
             &verification,
+            directory.path(),
             at + TimeDelta::seconds(1)
         ),
         Err(GoalStoreError::InvalidInput(_))
@@ -374,6 +376,7 @@ fn forged_satisfied_artifact_without_command_evidence_is_rejected() {
                 "forged",
                 None,
                 &verification,
+                std::path::Path::new("."),
                 at + TimeDelta::seconds(1)
             ),
             Err(GoalStoreError::InvalidInput(_))
@@ -652,6 +655,7 @@ fn long_running_command_verification_is_accepted_within_verifier_budget() {
             "long-cmd",
             None,
             &verification,
+            directory.path(),
             at + TimeDelta::seconds(1),
         )
         .expect("long command re-run should stay within verifier budget");

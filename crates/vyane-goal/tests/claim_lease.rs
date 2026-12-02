@@ -367,7 +367,7 @@ fn record_independent_verification(
         results,
     };
     store
-        .record_verification(OWNER, id, worker_id, &verification, at)
+        .record_verification(OWNER, id, worker_id, &verification, workdir.path(), at)
         .expect("record independent verification");
 }
 

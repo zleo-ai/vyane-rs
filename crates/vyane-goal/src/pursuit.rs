@@ -587,6 +587,7 @@ where
                 goal_id,
                 &self.config.worker_id,
                 &verification,
+                self.verifier.workdir(),
                 &checkpoint,
                 &verification.summary,
                 verified_at,
