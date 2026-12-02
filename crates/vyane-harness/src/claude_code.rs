@@ -11,10 +11,15 @@
 //!
 //! * `-p/--print` runs non-interactively and exits — the workspace-trust dialog
 //!   is skipped, so it never blocks on a prompt.
-//! * The prompt is the positional argument and always follows a `--`
+//! * The prompt is one positional argument and always follows a `--`
 //!   end-of-options marker, so task text that starts with `-` can never be
 //!   parsed as a CLI option (for example a task reading
-//!   `--dangerously-skip-permissions`).
+//!   `--dangerously-skip-permissions`). When the working directory has
+//!   project instructions, that same argument is a bounded `AGENTS.md`
+//!   preamble followed by the task text. Claude may also import that file,
+//!   and each resume turn includes the preamble again. On Windows an
+//!   unwrappable batch shim refuses the preamble because it contains
+//!   newlines.
 //! * `--output-format json` yields a single JSON result object we parse for the
 //!   answer text, native session id, and usage ([`crate::parse`]).
 //! * Sandbox mapping (`Sandbox` → permission flags): see [`sandbox_args`].
@@ -218,7 +223,8 @@ pub(crate) fn build_argv(job: &HarnessJob) -> Vec<String> {
 
 fn build_argv_scoped(job: &HarnessJob, pinned_workdir: Option<&PinnedWorkdir>) -> Vec<String> {
     // Non-interactive print mode + machine-readable output. The prompt is
-    // appended last, after `--` (see `push_prompt`).
+    // appended last, after `--` (see `push_prompt`). A bounded AGENTS.md
+    // preamble, when one exists, is part of that same positional.
     let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "json".into()];
 
     // Model selection (empty model id ⇒ let the CLI/endpoint decide).
@@ -256,16 +262,21 @@ fn build_argv_scoped(job: &HarnessJob, pinned_workdir: Option<&PinnedWorkdir>) -
         args.push(id.clone());
     }
 
-    push_prompt(&mut args, &job.prompt);
+    push_prompt(&mut args, job);
     args
 }
 
 /// Append the prompt as the final positional argument behind a `--`
 /// end-of-options marker. `-p/--print` is a boolean flag, so without the
 /// marker a prompt starting with `-` would reach the CLI option parser.
-fn push_prompt(args: &mut Vec<String>, prompt: &str) {
+/// The preamble and the task stay in this one argument, so neither is a
+/// separate argv element ahead of `--`.
+fn push_prompt(args: &mut Vec<String>, job: &HarnessJob) {
     args.push("--".into());
-    args.push(prompt.to_string());
+    args.push(crate::agents_md::compose_prompt_with_agents_md(
+        &job.prompt,
+        job.workdir.as_deref(),
+    ));
 }
 
 /// Build argv for streaming mode: identical to [`build_argv`] but uses
@@ -317,7 +328,7 @@ fn build_stream_argv_scoped(
         args.push(id.clone());
     }
 
-    push_prompt(&mut args, &job.prompt);
+    push_prompt(&mut args, job);
     args
 }
 
