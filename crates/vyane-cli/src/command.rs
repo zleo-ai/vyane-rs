@@ -36,8 +36,8 @@ use crate::cli::{
 use crate::daemon_client::DaemonWorkflowClient;
 use crate::output::{BroadcastJson, BroadcastRow, DurableTaskStatusJson, RunJson, TaskRow};
 use crate::task::proc::{
-    IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_group_alive,
-    signal_group, verify_controller_identity, verify_identity,
+    IdentityCheck, RecordedSignal, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint,
+    process_group_alive, signal_recorded_controller, verify_controller_identity, verify_identity,
 };
 use crate::task::store::{
     HARNESS_CONTROLLER_SCHEMA, HarnessControllerFile, JobSpec, StatusFile, TargetSnapshot,
@@ -1683,11 +1683,61 @@ async fn run_task_cancel(args: TaskCancelArgs) -> Result<ExitCode> {
         }
     }
 
-    // Identity confirmed: `status.pgid` is the live worker's group. SIGTERM the
-    // whole group — the worker catches it and finalizes; any harness
-    // grandchildren it spawned die with the group.
+    // Identity confirmed: `status.pgid` is the live worker's group. Unix sends
+    // SIGTERM to that group so the worker can finalize and its grandchildren
+    // die with it. Legacy `status.json` has no birth fingerprint, so Windows
+    // refuses instead of killing a bare pid.
     let pgid = status.pgid;
-    signal_group(pgid, SIGTERM);
+    match signal_recorded_controller(status.pid, pgid, SIGTERM, None) {
+        RecordedSignal::Delivered => {}
+        RecordedSignal::AlreadyExited => {
+            if let Err(error) = force_cleanup_orphaned_nested_harness(&paths).await {
+                eprintln!(
+                    "{}",
+                    crate::output::format_worker_gone_nested_cleanup_failed_line(
+                        &args.id,
+                        &format!("{error:#}")
+                    )
+                );
+                return Ok(ExitCode::from(1));
+            }
+            eprintln!(
+                "{}",
+                crate::output::format_worker_gone_nested_cleanup_complete_line(&args.id)
+            );
+            return Ok(ExitCode::from(1));
+        }
+        RecordedSignal::Refused(reason) => {
+            if let Err(error) = force_cleanup_orphaned_nested_harness(&paths).await {
+                eprintln!(
+                    "{}",
+                    crate::output::format_identity_mismatch_nested_cleanup_failed_line(
+                        &args.id,
+                        reason,
+                        &format!("{error:#}")
+                    )
+                );
+                return Ok(ExitCode::from(1));
+            }
+            if reason == "process birth fingerprint was not recorded" {
+                eprintln!(
+                    "{}",
+                    crate::output::format_process_identity_unavailable_line(
+                        &args.id,
+                        "before signal delivery",
+                        reason,
+                        status.state.as_str()
+                    )
+                );
+            } else {
+                eprintln!(
+                    "{}",
+                    crate::output::format_identity_mismatch_refuse_signal_line(&args.id, reason)
+                );
+            }
+            return Ok(ExitCode::from(1));
+        }
+    }
 
     // First let the worker drive the nested harness's own cancellation path.
     // Only once that distinct budget is exhausted do we use the sidecar for an
@@ -1727,7 +1777,19 @@ async fn run_task_cancel(args: TaskCancelArgs) -> Result<ExitCode> {
         // Revalidate the original worker at the exact escalation boundary so
         // a delayed SIGKILL can never target an unrelated replacement group.
         match verify_identity(status.pid, status.pgid, status.started_at) {
-            IdentityCheck::Match => signal_group(pgid, SIGKILL),
+            IdentityCheck::Match => {
+                if let Err(reason) = signal_recorded_controller(status.pid, pgid, SIGKILL, None)
+                    .delivered_or_exited()
+                {
+                    eprintln!(
+                        "{}",
+                        crate::output::format_identity_changed_before_sigkill_line(
+                            &args.id, reason
+                        )
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+            }
             IdentityCheck::Dead => eprintln!(
                 "{}",
                 crate::output::format_worker_leader_exited_group_remains_line(&args.id)
@@ -1973,7 +2035,69 @@ async fn run_durable_task_cancel(
         }
     }
 
-    signal_group(pgid, SIGTERM);
+    match signal_recorded_controller(pid, pgid, SIGTERM, birth_fingerprint.as_deref()) {
+        RecordedSignal::Delivered => {}
+        RecordedSignal::AlreadyExited => {
+            if let Err(error) = force_cleanup_orphaned_nested_harness(paths).await {
+                return refuse_unverifiable_cancel(
+                    store,
+                    id,
+                    paths,
+                    &format!(
+                        "worker exited before signal delivery and nested harness cleanup failed: {error:#}"
+                    ),
+                    "after worker loss",
+                )
+                .await;
+            }
+            let interrupted =
+                interrupt_current_task(store, id, Some(controller_epoch), FailureCode::WorkerLost)?;
+            return Ok(report_cancel_interruption(
+                id,
+                paths,
+                "worker exited before signal delivery",
+                &interrupted,
+            )
+            .await);
+        }
+        RecordedSignal::Refused(reason) => {
+            if !is_proven_identity_mismatch(reason) {
+                return refuse_unverifiable_cancel(
+                    store,
+                    id,
+                    paths,
+                    reason,
+                    "before signal delivery",
+                )
+                .await;
+            }
+            if let Err(error) = force_cleanup_orphaned_nested_harness(paths).await {
+                return refuse_unverifiable_cancel(
+                    store,
+                    id,
+                    paths,
+                    &format!(
+                        "outer process identity changed ({reason}) and nested harness cleanup failed: {error:#}"
+                    ),
+                    "after proven worker replacement",
+                )
+                .await;
+            }
+            let interrupted = interrupt_current_task(
+                store,
+                id,
+                Some(controller_epoch),
+                FailureCode::ControlUnavailable,
+            )?;
+            return Ok(report_cancel_interruption(
+                id,
+                paths,
+                &format!("process identity changed before signal delivery ({reason})"),
+                &interrupted,
+            )
+            .await);
+        }
+    }
     // Do not signal the nested harness independently during the graceful
     // phase. The worker's SIGTERM handler sets the cancellation token, letting
     // the harness classify the outcome as Cancelled. A direct nested TERM could
@@ -2013,7 +2137,38 @@ async fn run_durable_task_cancel(
     .is_none()
     {
         match verify_controller_identity(pid, pgid, started_at, birth_fingerprint.as_deref()) {
-            IdentityCheck::Match => signal_group(pgid, SIGKILL),
+            IdentityCheck::Match => {
+                if let Err(reason) =
+                    signal_recorded_controller(pid, pgid, SIGKILL, birth_fingerprint.as_deref())
+                        .delivered_or_exited()
+                {
+                    if !is_proven_identity_mismatch(reason) {
+                        return refuse_unverifiable_cancel(
+                            store,
+                            id,
+                            paths,
+                            reason,
+                            "before SIGKILL escalation",
+                        )
+                        .await;
+                    }
+                    let interrupted = interrupt_current_task(
+                        store,
+                        id,
+                        Some(controller_epoch),
+                        FailureCode::ControlUnavailable,
+                    )?;
+                    return Ok(report_cancel_interruption(
+                        id,
+                        paths,
+                        &format!(
+                            "process identity changed before SIGKILL ({reason}); refusing escalation"
+                        ),
+                        &interrupted,
+                    )
+                    .await);
+                }
+            }
             IdentityCheck::Dead => {
                 let interrupted = interrupt_current_task(
                     store,
@@ -2226,7 +2381,14 @@ async fn cleanup_terminal_detached_processes(record: &TaskRecord, paths: &TaskPa
         }) => {
             match verify_controller_identity(*pid, *pgid, *started_at, birth_fingerprint.as_deref())
             {
-                IdentityCheck::Match => Some(*pgid),
+                IdentityCheck::Match => {
+                    signal_recorded_controller(*pid, *pgid, SIGKILL, birth_fingerprint.as_deref())
+                        .delivered_or_exited()
+                        .map_err(|reason| {
+                            anyhow!("terminal outer worker termination refused ({reason})")
+                        })?;
+                    Some(*pgid)
+                }
                 IdentityCheck::Dead => None,
                 IdentityCheck::Mismatch(reason) if is_proven_identity_mismatch(reason) => None,
                 IdentityCheck::Mismatch(reason) => {
@@ -2241,7 +2403,6 @@ async fn cleanup_terminal_detached_processes(record: &TaskRecord, paths: &TaskPa
     };
 
     if let Some(pgid) = outer_pgid {
-        signal_group(pgid, SIGKILL);
         // A SIGSTOP'ed outer cannot reap a dead nested leader. Give its hard
         // kill a bounded chance to release/reparent that zombie before judging
         // a dead nested sentinel against a still-visible numeric PGID.
@@ -2271,7 +2432,15 @@ async fn cleanup_terminal_detached_processes(record: &TaskRecord, paths: &TaskPa
 
 async fn cleanup_terminal_legacy_processes(status: &StatusFile, paths: &TaskPaths) -> Result<()> {
     let outer_pgid = match verify_identity(status.pid, status.pgid, status.started_at) {
-        IdentityCheck::Match => Some(status.pgid),
+        IdentityCheck::Match => {
+            // Legacy status stores a wall-clock start, not a birth fingerprint.
+            signal_recorded_controller(status.pid, status.pgid, SIGKILL, None)
+                .delivered_or_exited()
+                .map_err(|reason| {
+                    anyhow!("terminal legacy worker termination refused ({reason})")
+                })?;
+            Some(status.pgid)
+        }
         IdentityCheck::Dead => None,
         IdentityCheck::Mismatch(reason) if is_proven_identity_mismatch(reason) => None,
         IdentityCheck::Mismatch(reason) => {
@@ -2279,7 +2448,6 @@ async fn cleanup_terminal_legacy_processes(status: &StatusFile, paths: &TaskPath
         }
     };
     if let Some(pgid) = outer_pgid {
-        signal_group(pgid, SIGKILL);
         let _ = wait_until(
             FORCED_PROCESS_CLEANUP_GRACE,
             Duration::from_millis(50),
@@ -2337,7 +2505,20 @@ fn signal_nested_harness(paths: &TaskPaths, signal: i32) -> Result<()> {
         controller.birth_fingerprint.as_deref(),
     ) {
         IdentityCheck::Match => {
-            signal_group(controller.pgid, signal);
+            signal_recorded_controller(
+                controller.pid,
+                controller.pgid,
+                signal,
+                controller.birth_fingerprint.as_deref(),
+            )
+            .delivered_or_exited()
+            .map_err(|reason| {
+                anyhow!(
+                    "nested harness identity mismatch for pid {} pgid {} ({reason})",
+                    controller.pid,
+                    controller.pgid
+                )
+            })?;
             Ok(())
         }
         IdentityCheck::Dead if !process_group_alive(controller.pgid) => {
@@ -3991,6 +4172,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::task::proc::signal_group;
     #[cfg(target_os = "linux")]
     use crate::task::spawn::SpawnedWorker;
 

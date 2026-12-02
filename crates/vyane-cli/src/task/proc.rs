@@ -15,9 +15,10 @@
 //!
 //! On Windows, liveness, birth time, and exact termination delegate to
 //! `vyane_core::proc` with no `unsafe` in this module. A bare PID is never
-//! killed here; exact termination goes through
-//! [`kill_exact_process_by_fingerprint`]. Targets that are neither Unix nor
-//! Windows keep fail-closed stubs.
+//! killed here. `task cancel` uses [`signal_recorded_controller`], which on
+//! Windows calls [`kill_exact_process_by_fingerprint`] and otherwise keeps
+//! [`signal_group`] as a no-op. Targets that are neither Unix nor Windows
+//! keep fail-closed stubs.
 
 #[cfg(unix)]
 use std::process::Command;
@@ -168,9 +169,98 @@ pub fn signal_group(pgid: i32, sig: i32) {
 #[cfg(not(unix))]
 pub fn signal_group(_pgid: i32, _sig: i32) {
     // Fail closed. Windows has no POSIX process group, and a bare PID must not
-    // be killed without creation-time proof. Exact Windows termination is
-    // [`kill_exact_process_by_fingerprint`]. Other targets cannot signal a
-    // process group either; this stub does not pretend a signal was delivered.
+    // be killed without creation-time proof. `task cancel` calls
+    // [`signal_recorded_controller`] instead of this stub. Other targets
+    // cannot signal a process group either; this stub does not pretend a
+    // signal was delivered.
+}
+
+/// What happened when cancellation tried to stop one recorded controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedSignal {
+    /// Unix submitted the process-group signal (`ESRCH` is ignored). Windows
+    /// terminated a process whose birth fingerprint still matched.
+    Delivered,
+    /// The recorded pid is already gone. Nothing was killed. Callers keep the
+    /// idempotent "already exited" result and must not report a termination.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    AlreadyExited,
+    /// No signal was delivered and a live process may still hold `pid`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Refused(&'static str),
+}
+
+impl RecordedSignal {
+    /// `Ok` when the signal was submitted or the process had already exited.
+    ///
+    /// `Err` means nothing was signalled. Callers must not describe that as a
+    /// successful termination.
+    pub fn delivered_or_exited(self) -> Result<(), &'static str> {
+        match self {
+            Self::Delivered | Self::AlreadyExited => Ok(()),
+            Self::Refused(reason) => Err(reason),
+        }
+    }
+}
+
+/// Stop a controller that cancellation has already identified.
+///
+/// On Unix this is [`signal_group`] and the fingerprint is not read again, so
+/// group-signal behavior stays the same, including a group that has already
+/// disappeared. On Windows there is no process group and no POSIX signal:
+/// termination goes through [`kill_exact_process_by_fingerprint`] and ignores
+/// `signal`. A missing, malformed, or mismatched fingerprint returns
+/// [`RecordedSignal::Refused`] and leaves the process alive. A pid that has
+/// already exited returns [`RecordedSignal::AlreadyExited`].
+#[must_use = "a refused signal must not be reported as termination"]
+pub fn signal_recorded_controller(
+    pid: i32,
+    pgid: i32,
+    signal: i32,
+    birth_fingerprint: Option<&str>,
+) -> RecordedSignal {
+    #[cfg(unix)]
+    {
+        let _ = (pid, birth_fingerprint);
+        signal_group(pgid, signal);
+        RecordedSignal::Delivered
+    }
+    #[cfg(windows)]
+    {
+        let _ = (pgid, signal);
+        signal_recorded_controller_windows(pid, birth_fingerprint)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, birth_fingerprint);
+        signal_group(pgid, signal);
+        RecordedSignal::Delivered
+    }
+}
+
+#[cfg(windows)]
+fn signal_recorded_controller_windows(pid: i32, birth_fingerprint: Option<&str>) -> RecordedSignal {
+    // A non-positive pid is not a live worker. A pid that is already gone is
+    // the idempotent exit, including when no fingerprint was stored.
+    if pid <= 0 {
+        return RecordedSignal::Refused("process birth fingerprint mismatch");
+    }
+    if !pid_alive(pid) {
+        return RecordedSignal::AlreadyExited;
+    }
+    let Some(fingerprint) = birth_fingerprint else {
+        return RecordedSignal::Refused("process birth fingerprint was not recorded");
+    };
+    if parse_windows_birth_fingerprint(fingerprint).is_none() {
+        return RecordedSignal::Refused("process birth fingerprint mismatch");
+    }
+    if kill_exact_process_by_fingerprint(pid, fingerprint) {
+        return RecordedSignal::Delivered;
+    }
+    if !pid_alive(pid) {
+        return RecordedSignal::AlreadyExited;
+    }
+    RecordedSignal::Refused("process birth fingerprint mismatch")
 }
 
 /// Send `sig` to one exact process id. Callers must verify the recorded birth
@@ -765,6 +855,39 @@ mod tests {
     }
 
     #[test]
+    fn signal_recorded_controller_kills_the_group_without_a_fingerprint() {
+        let mut cmd = Command::new(spawn_established_sleep_program());
+        cmd.arg("30");
+        install_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn grouped sleep");
+        let pid = child.id() as i32;
+        let pgid = pgid_of(pid).expect("grouped sleep pgid");
+        assert_eq!(pgid, pid);
+        // Unix cancellation still group-signals after identity was checked.
+        // A missing or non-Windows fingerprint must not refuse that signal.
+        assert_eq!(
+            signal_recorded_controller(pid, pgid, SIGKILL, Some("not-a-fingerprint")),
+            RecordedSignal::Delivered
+        );
+        let _ = child.wait();
+        assert!(!pid_alive(pid), "group signal must reap the leader");
+        assert!(!process_group_alive(pgid));
+    }
+
+    fn spawn_established_sleep_program() -> &'static str {
+        const TRUSTED_SLEEP_PATHS: [&str; 3] = [
+            "/bin/sleep",
+            "/usr/bin/sleep",
+            "/run/current-system/sw/bin/sleep",
+        ];
+        TRUSTED_SLEEP_PATHS
+            .iter()
+            .copied()
+            .find(|path| std::path::Path::new(path).is_file())
+            .unwrap_or(TRUSTED_SLEEP_PATHS[0])
+    }
+
+    #[test]
     fn parse_etime_handles_all_shapes() {
         // MM:SS
         assert_eq!(parse_etime_secs("00:05"), Some(5));
@@ -1072,9 +1195,10 @@ mod windows_format_tests {
 #[allow(clippy::unwrap_used)]
 mod windows_tests {
     use super::{
-        IdentityCheck, kill_exact_process_by_fingerprint, parse_windows_birth_fingerprint,
-        pid_alive, process_birth_fingerprint, process_group_alive, process_start_time,
-        verify_controller_identity, verify_identity,
+        IdentityCheck, RecordedSignal, SIGKILL, kill_exact_process_by_fingerprint,
+        parse_windows_birth_fingerprint, pid_alive, process_birth_fingerprint, process_group_alive,
+        process_start_time, signal_group, signal_recorded_controller, verify_controller_identity,
+        verify_identity,
     };
     use chrono::Utc;
 
@@ -1237,5 +1361,96 @@ mod windows_tests {
         child.0.wait().expect("reap terminated ping");
         assert!(!pid_alive(pid));
         assert!(!kill_exact_process_by_fingerprint(pid, &fingerprint));
+    }
+
+    fn wait_until_dead(pid: i32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn signal_recorded_controller_terminates_only_the_matching_birth() {
+        let mut child = spawn_ping();
+        let pid = child.0.id() as i32;
+        let fingerprint = process_birth_fingerprint(pid).expect("birth fingerprint");
+        let (boot_id, start_time) =
+            parse_windows_birth_fingerprint(&fingerprint).expect("parse fingerprint");
+
+        assert_eq!(
+            signal_recorded_controller(0, 0, SIGKILL, Some(&fingerprint)),
+            RecordedSignal::Refused("process birth fingerprint mismatch")
+        );
+        assert_eq!(
+            signal_recorded_controller(-1, -1, SIGKILL, Some(&fingerprint)),
+            RecordedSignal::Refused("process birth fingerprint mismatch")
+        );
+        assert!(
+            pid_alive(pid),
+            "non-positive pid must leave the child alive"
+        );
+
+        let wrong_start = format!("windows:{boot_id}:{}", start_time.wrapping_add(1));
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, Some(&wrong_start)),
+            RecordedSignal::Refused("process birth fingerprint mismatch")
+        );
+        assert!(
+            pid_alive(pid),
+            "wrong start time must leave the child alive"
+        );
+
+        let wrong_boot = format!("windows:wrong-{boot_id}:{start_time}");
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, Some(&wrong_boot)),
+            RecordedSignal::Refused("process birth fingerprint mismatch")
+        );
+        assert!(pid_alive(pid), "wrong boot id must leave the child alive");
+
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, Some("not-a-fingerprint")),
+            RecordedSignal::Refused("process birth fingerprint mismatch")
+        );
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, None),
+            RecordedSignal::Refused("process birth fingerprint was not recorded")
+        );
+        assert!(
+            pid_alive(pid),
+            "missing or malformed fingerprint must leave the child alive"
+        );
+
+        // The bare group signal stays a no-op. Cancellation must not start
+        // killing through it.
+        signal_group(pid, SIGKILL);
+        assert!(
+            pid_alive(pid),
+            "signal_group must not kill a Windows process"
+        );
+
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, Some(&fingerprint)),
+            RecordedSignal::Delivered
+        );
+        assert!(
+            wait_until_dead(pid),
+            "matching birth fingerprint must terminate the child"
+        );
+        let _ = child.0.wait();
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, Some(&fingerprint)),
+            RecordedSignal::AlreadyExited
+        );
+        assert_eq!(
+            signal_recorded_controller(pid, pid, SIGKILL, None),
+            RecordedSignal::AlreadyExited
+        );
     }
 }
