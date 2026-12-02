@@ -4,9 +4,11 @@
 //! answers `initialize`, remembers `session/new` only in this process, and
 //! streams one canned `session/prompt` turn: a plan, framed echo chunks, and
 //! a demo tool call. `session/cancel` during that turn stops it. Closing
-//! stdin ends the process with status 0. `session/load`, `session/resume`,
-//! `session/fork`, and `session/set_config_option` are not implemented:
-//! each request is method not found and does not create a session.
+//! stdin ends the process with status 0. `initialize` leaves
+//! `sessionCapabilities` empty: omitted fields do not advertise support.
+//! `session/load`, `session/resume`, `session/fork`, and
+//! `session/set_config_option` are not implemented. Each request is method
+//! not found and does not create a session.
 //!
 //! `--stub` selects this same stub and is the default. This module does not
 //! load configuration, read credentials, dispatch a target, call a model,
@@ -535,13 +537,6 @@ fn step(shell: &mut Shell, line: &str) -> Step {
         }
         return Step::Messages(Vec::new());
     }
-    // Advertised as unsupported. Do not create a session or start a turn.
-    if matches!(
-        method,
-        "session/load" | "session/resume" | "session/fork" | "session/set_config_option"
-    ) {
-        return Step::Messages(vec![Fail::not_found().response(id)]);
-    }
     match method {
         "initialize" => Step::Messages(result_messages(id, on_initialize(shell, &params))),
         "session/new" => Step::Messages(result_messages(id, on_new_session(shell, &params))),
@@ -560,6 +555,8 @@ fn step(shell: &mut Shell, line: &str) -> Step {
             },
             Err(fail) => Step::Messages(vec![fail.response(id)]),
         },
+        // Includes session/load, session/resume, session/fork, and
+        // session/set_config_option. Do not create a session or start a turn.
         _ => Step::Messages(vec![Fail::not_found().response(id)]),
     }
 }
@@ -603,12 +600,7 @@ fn initialize_result() -> Value {
                 "http": false,
                 "sse": false
             },
-            "sessionCapabilities": {
-                "resume": false,
-                "fork": false,
-                "close": false,
-                "delete": false
-            }
+            "sessionCapabilities": {}
         },
         "authMethods": [],
         "agentInfo": {
@@ -937,15 +929,14 @@ mod tests {
             response[0]["result"]["agentCapabilities"]["loadSession"],
             false
         );
-        assert_eq!(
-            response[0]["result"]["agentCapabilities"]["sessionCapabilities"],
-            json!({
-                "resume": false,
-                "fork": false,
-                "close": false,
-                "delete": false
-            })
-        );
+        let session = &response[0]["result"]["agentCapabilities"]["sessionCapabilities"];
+        assert_eq!(session, &json!({}));
+        for key in ["resume", "fork", "close", "delete"] {
+            assert!(
+                session.get(key).is_none_or(serde_json::Value::is_null),
+                "{key} advertises support"
+            );
+        }
         assert_eq!(
             response[0]["result"]["agentCapabilities"]["mcpCapabilities"],
             json!({ "http": false, "sse": false })

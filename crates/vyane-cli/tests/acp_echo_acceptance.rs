@@ -279,15 +279,14 @@ fn assert_advertised_capabilities(init: &Value) {
         caps["promptCapabilities"],
         json!({ "image": false, "audio": false, "embeddedContext": false })
     );
-    assert_eq!(
-        caps["sessionCapabilities"],
-        json!({
-            "resume": false,
-            "fork": false,
-            "close": false,
-            "delete": false
-        })
-    );
+    let session = &caps["sessionCapabilities"];
+    assert_eq!(session, &json!({}));
+    for key in ["resume", "fork", "close", "delete"] {
+        assert!(
+            session.get(key).is_none_or(Value::is_null),
+            "{key} advertises support"
+        );
+    }
     assert_eq!(
         caps["mcpCapabilities"],
         json!({ "http": false, "sse": false })
