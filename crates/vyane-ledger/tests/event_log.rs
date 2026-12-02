@@ -718,3 +718,137 @@ async fn buffered_appends_keep_allocator_length_without_reopening_each_record() 
     assert_eq!(state["sequence"], 2_000);
     assert_eq!(state["file_len"], event_len);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_lock_file_is_reopened_without_duplicate_sequences() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let first = EventLog::new(&root);
+    for _ in 0..20 {
+        first
+            .append(
+                "bench",
+                event("local", "bench.tick"),
+                EventDurability::Buffered,
+            )
+            .await
+            .unwrap();
+    }
+    let lock_path = owner_root(&root, "local").join("bench.lock");
+    std::fs::remove_file(&lock_path).unwrap();
+
+    let second = EventLog::new(&root);
+    second
+        .append(
+            "bench",
+            event("local", "bench.tick"),
+            EventDurability::Buffered,
+        )
+        .await
+        .unwrap();
+
+    let write = |log: EventLog| async move {
+        for index in 0..200 {
+            let mut row = event("local", "bench.tick");
+            row.payload.insert("i".into(), serde_json::json!(index));
+            log.append("bench", row, EventDurability::Buffered)
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(write(first), write(second));
+
+    let page = EventLog::new(&root)
+        .read_after("local", "bench", 0, 10_000)
+        .await
+        .unwrap();
+    let total = 20 + 1 + 200 + 200;
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(page.events.len(), total);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<BTreeSet<_>>(),
+        (1..=u64::try_from(total).unwrap()).collect()
+    );
+}
+
+#[tokio::test]
+async fn replaced_jsonl_receives_later_appends() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    let log = EventLog::new(&root);
+    log.append(
+        "bench",
+        event("local", "bench.tick"),
+        EventDurability::Buffered,
+    )
+    .await
+    .unwrap();
+    let folder = owner_root(&root, "local");
+    let live = folder.join("bench.jsonl");
+    let moved = folder.join("bench.jsonl.moved");
+    std::fs::rename(&live, &moved).unwrap();
+    let original = std::fs::read(&moved).unwrap();
+    std::fs::write(&live, &original).unwrap();
+
+    log.append(
+        "bench",
+        event("local", "bench.replaced"),
+        EventDurability::Buffered,
+    )
+    .await
+    .unwrap();
+
+    let moved_bytes = std::fs::read(&moved).unwrap();
+    let live_bytes = std::fs::read(&live).unwrap();
+    assert_eq!(moved_bytes, original);
+    assert!(live_bytes.len() > original.len());
+    let live_text = String::from_utf8(live_bytes).unwrap();
+    let moved_text = String::from_utf8(moved_bytes).unwrap();
+    assert!(live_text.contains("bench.replaced"));
+    assert!(!moved_text.contains("bench.replaced"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn independent_event_logs_stay_strictly_increasing() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().join("events");
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 3;
+    const EACH: usize = 150;
+    for _round in 0..ROUNDS {
+        let mut tasks = Vec::with_capacity(WRITERS);
+        for writer_id in 0..WRITERS {
+            let log = EventLog::new(&root);
+            tasks.push(tokio::spawn(async move {
+                for index in 0..EACH {
+                    let mut row = event("local", "bench.tick");
+                    row.payload.insert("w".into(), serde_json::json!(writer_id));
+                    row.payload.insert("i".into(), serde_json::json!(index));
+                    log.append("bench", row, EventDurability::Buffered)
+                        .await
+                        .expect("append");
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("writer task");
+        }
+    }
+    let total = WRITERS * ROUNDS * EACH;
+    let page = EventLog::new(&root)
+        .read_after("local", "bench", 0, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(page.skipped_lines, 0);
+    assert_eq!(page.events.len(), total);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<BTreeSet<_>>(),
+        (1..=u64::try_from(total).unwrap()).collect()
+    );
+}
