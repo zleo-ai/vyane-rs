@@ -74,17 +74,26 @@ CLI contracts. The platform split in source is:
   child exits, `cleanup_residual_job` polls `JobObject::active_processes` and
   can call `TerminateJobObject`. This is tree containment for that spawn. It
   is not a Linux pid-namespace or bubblewrap sandbox.
-- `vyane task` and `vyane daemon stop` do not kill a bare PID.
-  `signal_group` and `signal_process` fail closed off Unix. Windows termination
-  goes through `kill_exact_process_by_fingerprint`. The fingerprint form is
+- `vyane task cancel` does not terminate a Windows worker.
+  `kill_exact_process_by_fingerprint` is not on this path. A durable SQLite
+  record is checked with `verify_controller_identity` (the recorded birth
+  fingerprint). A legacy status file is checked with `verify_identity` (start
+  time, not that fingerprint). Nested-harness cleanup uses
+  `verify_controller_identity` as well. After a match, those paths call
+  `signal_group`. Off Unix, `signal_group` and `signal_process` are empty:
+  they do not deliver a signal. Windows cancellation that actually kills a
+  detached task is not implemented.
+- The only production call of `kill_exact_process_by_fingerprint` is
+  `vyane daemon stop`. The fingerprint form is
   `windows:<boot id>:<creation FILETIME>`. A mismatched boot id or creation
   time does not kill. `process_birth_fingerprint` records that identity.
+  On non-Windows hosts the function returns false and does not kill.
 - `vyane daemon start` on Windows binds
   `vyane_core::localipc::LoopbackDatagramListener` at the control port before
   it publishes the daemon descriptor. `vyane daemon stop` sends
   `stop:<instance_id>` with `send_loopback_datagram`, waits, and only then
-  falls back to the fingerprint kill above. A missing birth fingerprint
-  refuses the force kill. Control directories and files go through
+  falls back to `kill_exact_process_by_fingerprint`. A missing birth
+  fingerprint refuses the force kill. Control directories and files go through
   `vyane_core::securefile` (`make_private`, `private_problem`, `replace`,
   `fsync_directory`). This path is not the old fail-closed "unverifiable
   sidecar kept forever" behavior.

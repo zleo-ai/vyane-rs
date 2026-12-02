@@ -8,6 +8,8 @@ This is an early, source-build project with unstable APIs. The workspace version
 
 The workspace members are `vyane-core`, `vyane-agent`, `vyane-message`, `vyane-goal`, `vyane-quota`, `vyane-task`, `vyane-config`, `vyane-provider`, `vyane-protocol`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-broker`, `vyane-router`, `vyane-workflow`, `vyane-service`, `vyane-mcp`, and `vyane-cli`.
 
+CI checks Linux, macOS and Windows builds/tests; some resident execution and sandbox features are Linux-specific. The [Windows gate](WINDOWS.md) covers compilation and offline tests, with explicit process-control and security restrictions; full Windows feature support is not claimed. Model access, credentials and any coding-agent CLI must be supplied separately. Provider calls may incur costs; building and the [offline checks](QUICKSTART.md#first-run-without-credentials) do not call models.
+
 ## What the CLI and resident daemon call
 
 | Surface | Wired on this commit |
@@ -27,7 +29,7 @@ The workspace members are `vyane-core`, `vyane-agent`, `vyane-message`, `vyane-g
 
 Native runs opened by the Linux daemon host are fresh and sessionless (`FreshNativeAgentOperation`). Native approval resume, native session resume, and automatic restart replay are not implemented. Owner fields and loopback authentication do not provide hostile same-user or multi-user isolation.
 
-Windows process-tree containment, exact daemon stop, and private-file checks are implemented. A Windows OS sandbox is not. See [WINDOWS.md](WINDOWS.md).
+Windows process-tree containment for harness spawn and `cmd:` checks, exact `vyane daemon stop` (`kill_exact_process_by_fingerprint` after the loopback stop datagram), and private-file checks are implemented. Windows `vyane task cancel` checks identity and then calls `signal_group`, which does not terminate the worker. A Windows OS sandbox is not. See [WINDOWS.md](WINDOWS.md).
 
 ## Opt-in Rust call sites
 
@@ -77,7 +79,7 @@ These functions live in product crates and have callers. `vyane dispatch`, `vyan
 | `vyane-router` | `route_task` is on `route` and automatic dispatch. `dag` and `decompose` are not. |
 | `vyane-workflow` | The CLI and the daemon supervisor. |
 | `vyane-goal` | The CLI and the daemon supervisor. Windows `cmd:` verification uses `popen_contained`. |
-| `vyane-task` | Detached `vyane task` records. Windows cancellation uses a birth fingerprint, not a bare PID. |
+| `vyane-task` | Detached `vyane task` records. Windows `vyane task cancel` checks a birth fingerprint on the durable path, or start time on the legacy status path, then calls `signal_group`. Off Unix that call does not terminate the worker, and it does not use `kill_exact_process_by_fingerprint`. |
 | `vyane-agent` | Durable AgentRun store. The resident host that executes it is compiled only for Linux. |
 | `vyane-message` | Local message rows. `vyane a2a` is that same-machine inbox, not HTTP A2A. |
 | `vyane-broker` | `resident_broker` runs inside `vyane daemon` on every host, including Windows. |
