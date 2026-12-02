@@ -3,20 +3,26 @@
 //!
 //! Callers pass an explicit `audit_file` path — this module never derives a
 //! home directory or default path on its own. Every write opens the file via
-//! [`vyane_core::securefile::open_nofollow`] with
-//! `O_WRONLY | O_CREAT | O_APPEND` and mode `0o600`, so a symlink or junction
-//! planted at the leaf is refused fail-closed.
+//! [`vyane_core::securefile::open_nofollow`] with mode `0o600`, so a symlink
+//! or junction planted at the leaf is refused fail-closed. The first open is
+//! `O_WRONLY | O_CREAT | O_APPEND`. When that handle cannot take an exclusive
+//! lock or read the last byte, the same append reopens with
+//! `O_RDWR | O_CREAT | O_APPEND` and still writes at end of file. audit JSONL
+//! appends take an exclusive lock and never glue onto a torn tail.
 //!
 //! This module stands alone and is not wired into the CLI, HTTP/MCP surface,
 //! or daemon service.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use fs4::fs_std::FileExt;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -505,18 +511,170 @@ pub fn get_audit_stats(audit_file: &Path, owner_user_id: Option<&str>) -> AuditS
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
 fn append_jsonl_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
+    // Production waits. A busy lock must not drop an audit line.
+    let lock = process_lock(audit_file);
+    let _guard = lock_process(&lock);
+    write_audit_line(audit_file, line)
+}
+
+/// Non-blocking append used only to prove same-process contention.
+/// [`append_jsonl_line`] waits, so a busy lock does not drop a line.
+#[cfg(test)]
+fn try_append_jsonl_line(audit_file: &Path, line: &str) -> Result<(), TryAppendError> {
+    let lock = process_lock(audit_file);
+    let _guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(TryAppendError::Busy),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    write_audit_line(audit_file, line).map_err(TryAppendError::Audit)
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum TryAppendError {
+    Busy,
+    Audit(AuditError),
+}
+
+/// In-process mutexes keyed by audit path. The file lock covers other
+/// processes; this one stops two threads here from interleaving a torn-tail
+/// repair. A poisoned mutex is recovered with `into_inner` so a panicked
+/// writer does not stick later audit lines.
+fn process_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = match locks.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let key = lock_key(path);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&created));
+    created
+}
+
+fn lock_key(path: &Path) -> PathBuf {
+    let mut key = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                key.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                key.push(component.as_os_str());
+            }
+        }
+    }
+    if key.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        key
+    }
+}
+
+fn lock_process(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// audit JSONL appends take an exclusive lock and never glue onto a torn tail.
+fn write_audit_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
     if let Some(parent) = audit_file.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let flags = OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND;
-    let mut file = open_nofollow(audit_file, flags, PRIVATE_FILE_MODE)?;
-    let mut buf = Vec::with_capacity(line.len() + 1);
-    buf.extend_from_slice(line.as_bytes());
-    buf.push(b'\n');
-    file.write_all(&buf)?;
+    let mut file = open_and_lock(audit_file)?;
+    let mut payload = Vec::with_capacity(line.len() + 2);
+    // A crash mid-line leaves a tail with no newline. Start a fresh line so
+    // this record is not glued onto that torn tail.
+    if !ends_at_line_boundary(&mut file)? {
+        payload.push(b'\n');
+    }
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+    // `O_APPEND` already forces EOF. Seeking here also covers a handle whose
+    // cursor still sits on the previous tail byte after the boundary read.
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(&payload)?;
+    file.flush()?;
     Ok(())
+}
+
+fn open_and_lock(path: &Path) -> Result<File, AuditError> {
+    let primary = OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND;
+    let file = open_nofollow(path, primary, PRIVATE_FILE_MODE)?;
+    if let Some(file) = lock_primary(file)? {
+        return Ok(file);
+    }
+    // Windows `WRONLY|APPEND` is `FILE_APPEND_DATA` without read access, so
+    // `LockFileEx` or the tail read fails. `RDWR|APPEND` keeps append writes
+    // (no `FILE_WRITE_DATA`) and can lock and read the last byte. Unix
+    // `O_WRONLY` cannot read the tail either, so it uses the same reopen.
+    let fallback = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::APPEND;
+    let file = open_nofollow(path, fallback, PRIVATE_FILE_MODE)?;
+    lock_append_handle(&file)?;
+    Ok(file)
+}
+
+/// Lock `file` and keep it when the tail can be read.
+///
+/// `Ok(None)` means the caller should reopen with read access. The primary
+/// handle is closed first, which drops any lock it held.
+fn lock_primary(mut file: File) -> Result<Option<File>, AuditError> {
+    if let Err(err) = lock_append_handle(&file) {
+        drop(file);
+        return if cfg!(windows) {
+            Ok(None)
+        } else {
+            Err(err.into())
+        };
+    }
+    if tail_is_readable(&mut file) {
+        return Ok(Some(file));
+    }
+    let _ = FileExt::unlock(&file);
+    drop(file);
+    Ok(None)
+}
+
+fn lock_append_handle(file: &File) -> io::Result<()> {
+    match file.try_lock_exclusive() {
+        Ok(true) => Ok(()),
+        // The handle can lock; someone else holds it. Wait, so the line is kept.
+        Ok(false) => file.lock_exclusive(),
+        Err(err) => Err(err),
+    }
+}
+
+fn tail_is_readable(file: &mut File) -> bool {
+    match file.metadata() {
+        Ok(metadata) if metadata.len() == 0 => true,
+        Ok(_) => read_last_byte(file).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn ends_at_line_boundary(file: &mut File) -> io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    Ok(read_last_byte(file)? == b'\n')
+}
+
+fn read_last_byte(file: &mut File) -> io::Result<u8> {
+    file.seek(SeekFrom::End(-1))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)?;
+    Ok(byte[0])
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -668,6 +826,44 @@ mod tests {
                 Err(AuditError::UnknownDeviceEvent(_))
             ));
             assert!(serde_json::from_str::<DeviceAuditEventKind>(&format!("\"{bad}\"")).is_err());
+        }
+    }
+
+    #[test]
+    fn try_append_is_busy_while_the_process_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        let lock = process_lock(&audit_file);
+        let _guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let err = try_append_jsonl_line(&audit_file, "{}").unwrap_err();
+        assert!(matches!(err, TryAppendError::Busy));
+    }
+
+    #[test]
+    fn try_append_writes_when_the_process_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        try_append_jsonl_line(&audit_file, r#"{"owner_user_id":"free"}"#).unwrap();
+        let raw = std::fs::read(&audit_file).unwrap();
+        let mut expected = br#"{"owner_user_id":"free"}"#.to_vec();
+        expected.push(b'\n');
+        assert_eq!(raw, expected);
+    }
+
+    #[test]
+    fn try_append_directory_error_does_not_echo_fixture_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = try_append_jsonl_line(dir.path(), "token=secret").unwrap_err();
+        match err {
+            TryAppendError::Audit(inner) => {
+                assert!(matches!(inner, AuditError::SecureFile(_)));
+                assert!(!inner.to_string().contains("token=secret"));
+                assert!(!format!("{inner:?}").contains("token=secret"));
+            }
+            TryAppendError::Busy => panic!("process lock was free"),
         }
     }
 }
