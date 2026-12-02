@@ -9,6 +9,9 @@ use futures::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::refresh_failures::{
+    QuotaAnomalyEvent, QuotaRefreshFailureTracker, RefreshCardObservation, RefreshCardStatus,
+};
 use crate::{QuotaCard, model::validate_connector_identity};
 
 pub const MAX_CONNECTORS: usize = 32;
@@ -331,6 +334,11 @@ pub struct QuotaSnapshot {
     pub error_detail: Option<String>,
 }
 
+/// Bounded reader for one finite connector set.
+///
+/// [`Self::snapshot`] returns the read.
+/// [`Self::refresh`] returns that same read and feeds each connector's
+/// success or failure into a caller-owned [`QuotaRefreshFailureTracker`].
 pub struct QuotaSnapshotRunner {
     connectors: Vec<Arc<dyn QuotaConnector>>,
     concurrency: usize,
@@ -428,6 +436,44 @@ impl QuotaSnapshotRunner {
         snapshots.sort_by(|left, right| left.connector_id.cmp(&right.connector_id));
         snapshots
     }
+
+    /// Read every connector, then record each outcome on `tracker`.
+    ///
+    /// [`QuotaSnapshotStatus::Ok`] is a success. [`QuotaSnapshotStatus::Error`]
+    /// and [`QuotaSnapshotStatus::Timeout`] are failures. The tracked path is
+    /// the connector id. Connector error detail is not copied into the
+    /// events; each returned snapshot still keeps that detail after the
+    /// 1024-byte cap and secret-line removal.
+    ///
+    /// `owner_user_id` and `threshold` are forwarded to
+    /// [`QuotaRefreshFailureTracker::observe`]. A streak below the threshold
+    /// emits nothing. A count greater than or equal to the threshold emits
+    /// one failure event. Further failures in that episode do not emit
+    /// again. The next success after that failure emits one recovery and the
+    /// following outage starts at zero.
+    pub async fn refresh(
+        &self,
+        tracker: &mut QuotaRefreshFailureTracker,
+        owner_user_id: Option<&str>,
+        threshold: Option<usize>,
+    ) -> (Vec<QuotaSnapshot>, Vec<QuotaAnomalyEvent>) {
+        let snapshots = self.snapshot().await;
+        let observations = snapshots
+            .iter()
+            .map(refresh_observation)
+            .collect::<Vec<_>>();
+        let events = tracker.observe(owner_user_id, &observations, threshold, None);
+        (snapshots, events)
+    }
+}
+
+/// Connector id plus success or failure. Error text stays on the snapshot.
+fn refresh_observation(snapshot: &QuotaSnapshot) -> RefreshCardObservation {
+    let status = match snapshot.status {
+        QuotaSnapshotStatus::Ok => RefreshCardStatus::Ok,
+        QuotaSnapshotStatus::Error | QuotaSnapshotStatus::Timeout => RefreshCardStatus::Error,
+    };
+    RefreshCardObservation::new(snapshot.connector_id.as_str(), status)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
