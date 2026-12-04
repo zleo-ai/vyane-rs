@@ -623,6 +623,16 @@ fn scan_credential_leaks(text: &str, severity: ThreatLevel, findings: &mut Vec<S
     if let Some(m) = find_prefix_run(text, "gho_", 36, |b| b.is_ascii_alphanumeric()) {
         push("github_oauth", m);
     }
+    // detect GitHub fine-grained and server tokens
+    if let Some(m) = find_prefix_run(text, "github_pat_", 20, is_token_char) {
+        push("github_fine_grained", m);
+    }
+    if let Some(m) = find_prefix_run(text, "ghs_", 36, |b| b.is_ascii_alphanumeric()) {
+        push("github_server", m);
+    }
+    if let Some(m) = find_prefix_run(text, "ghu_", 36, |b| b.is_ascii_alphanumeric()) {
+        push("github_user_to_server", m);
+    }
     if let Some(m) = find_prefix_run(text, "glpat-", 20, is_token_char) {
         push("gitlab_pat", m);
     }
