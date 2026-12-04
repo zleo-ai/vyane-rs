@@ -28,6 +28,7 @@
 //! orchestration lives in the sibling crates (`vyane-kernel`, `vyane-protocol`,
 //! `vyane-harness`, `vyane-ledger`, …).
 
+pub mod acp_update;
 pub mod adapter_clock;
 pub mod attachments;
 pub mod binaries;
@@ -54,6 +55,7 @@ pub mod web_fetch;
 pub mod web_search;
 pub mod workdir;
 
+pub use acp_update::{MAX_TOOL_NAME_BYTES, MAX_TOOL_SUMMARY_BYTES, project_session_update};
 pub use adapter_clock::{expiry_proof_time, fence_expired_claim, monotonic_time, server_time};
 pub use attachments::{
     ATTACHMENT_TYPES, AttachmentError, AttachmentMetadata, AttachmentStore, DeliveryAttachment,
