@@ -26,6 +26,11 @@ use crate::worktree::{
     WorktreeKeptReason, WorktreeProvisioner, WorktreeRequest, WorktreeSettlement,
 };
 
+/// Lifecycle events for one workflow step.
+///
+/// [`StepEvent::Failed`] can be emitted with no preceding [`StepEvent::Started`].
+/// A prompt that fails to render is settled before dispatch, so an observer
+/// that pairs start and failure must accept a failure that was never started.
 #[derive(Debug, Clone)]
 pub enum StepEvent {
     Started {
@@ -501,6 +506,14 @@ impl WorkflowEngine {
         let mut futures = FuturesUnordered::new();
 
         loop {
+            // A continue-policy render failure settles the step and returns
+            // its permit, but that step still consumed one `take` slot. When
+            // the whole slot window fails that way, nothing is running and the
+            // steps left outside the window are still ready. Schedule them.
+            // The flag is cleared every pass, so a pass that settles nothing
+            // still leaves the loop.
+            let mut render_continue_advanced = false;
+
             if cancel.is_cancelled() && !aborting {
                 aborting = true;
                 had_failures = true;
@@ -522,6 +535,13 @@ impl WorkflowEngine {
                         )?;
                         break;
                     }
+                    // `ready_steps` already omits terminal ids. An earlier
+                    // continue-policy failure in this same window can still
+                    // skip a later id through `skip_dependents`. Check that
+                    // before taking a permit.
+                    if terminal.contains(&step_id) {
+                        continue;
+                    }
                     let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => break,
@@ -534,12 +554,46 @@ impl WorkflowEngine {
                         .get(&step_id)
                         .expect("validated step target should exist")
                         .clone();
-                    let prompt = render_template_inner(
+                    // A render error belongs to this step. Returning it would
+                    // leave the run `running`, drop peers already queued in
+                    // this wave, and skip the step's `on_error` policy.
+                    let prompt = match render_template_inner(
                         &step.prompt_template,
                         &wf.name,
                         &journal.vars,
                         &journal.steps,
-                    )?;
+                    ) {
+                        Ok(prompt) => prompt,
+                        Err(error) => {
+                            drop(permit);
+                            self.settle_step_failure(
+                                StepFailureSettlement {
+                                    step_id: &step_id,
+                                    run_ids: Vec::new(),
+                                    output: None,
+                                    outputs: None,
+                                    error: prompt_render_failure_error(&error),
+                                    cancelled: false,
+                                    duration: Duration::ZERO,
+                                    on_error: step.on_error,
+                                },
+                                &mut StepFailureScope {
+                                    journal: &mut journal,
+                                    validated,
+                                    completed: &completed,
+                                    terminal: &mut terminal,
+                                    running: &running,
+                                    had_failures: &mut had_failures,
+                                    aborting: &mut aborting,
+                                },
+                            )?;
+                            if aborting {
+                                break;
+                            }
+                            render_continue_advanced = true;
+                            continue;
+                        }
+                    };
                     if let Some(state) = journal.steps.get_mut(&step_id) {
                         state.status = JournalStepStatus::Running;
                         state.error = None;
@@ -601,6 +655,12 @@ impl WorkflowEngine {
             }
 
             if running.is_empty() {
+                // The state machine moved (the failed step is terminal) and
+                // abort was not requested. Take another pass at the ready
+                // set. A later pass with this flag still false exits below.
+                if render_continue_advanced && !aborting {
+                    continue;
+                }
                 break;
             }
 
@@ -644,77 +704,31 @@ impl WorkflowEngine {
                     error,
                     cancelled,
                 } => {
-                    had_failures = true;
-                    terminal.insert(finished.step_id.clone());
-                    if cancelled {
-                        aborting = true;
-                    }
-                    if let Some(state) = journal.steps.get_mut(&finished.step_id) {
-                        state.status = if cancelled {
-                            JournalStepStatus::Cancelled
-                        } else {
-                            JournalStepStatus::Failed
-                        };
-                        state.run_ids = run_ids;
-                        state.output = output;
-                        state.outputs = outputs;
-                        state.error = Some(error.clone());
-                    }
                     let on_error = step_by_id
                         .get(&finished.step_id)
                         .map(|step| step.on_error)
                         .unwrap_or(OnError::Abort);
-                    if cancelled || on_error == OnError::Abort {
-                        aborting = true;
-                        self.mark_unscheduled_terminal(
-                            &mut journal,
-                            &terminal,
-                            &running,
-                            if cancelled {
-                                JournalStepStatus::Cancelled
-                            } else {
-                                JournalStepStatus::Skipped
-                            },
-                            if cancelled {
-                                "cancelled by caller"
-                            } else {
-                                "workflow aborted after failed step"
-                            },
-                        )?;
-                    } else {
-                        let skipped = skip_dependents(
-                            &finished.step_id,
-                            validated,
-                            &completed,
-                            &mut terminal,
-                            &running,
-                        );
-                        for skipped_id in skipped {
-                            if let Some(state) = journal.steps.get_mut(&skipped_id) {
-                                state.status = JournalStepStatus::Skipped;
-                                state.error =
-                                    Some(format!("dependency `{}` failed", finished.step_id));
-                            }
-                            terminal.insert(skipped_id.clone());
-                            self.emit(StepEvent::Skipped {
-                                step_id: skipped_id,
-                                reason: format!("dependency `{}` failed", finished.step_id),
-                            });
-                        }
-                    }
-                    write_journal_atomic(&self.journal_dir, &mut journal)?;
-                    if cancelled {
-                        self.emit(StepEvent::Cancelled {
-                            step_id: finished.step_id,
-                            duration: finished.duration,
-                        });
-                    } else {
-                        self.emit(StepEvent::Failed {
-                            step_id: finished.step_id,
-                            duration: finished.duration,
+                    self.settle_step_failure(
+                        StepFailureSettlement {
+                            step_id: &finished.step_id,
+                            run_ids,
+                            output,
+                            outputs,
                             error,
-                        });
-                    }
+                            cancelled,
+                            duration: finished.duration,
+                            on_error,
+                        },
+                        &mut StepFailureScope {
+                            journal: &mut journal,
+                            validated,
+                            completed: &completed,
+                            terminal: &mut terminal,
+                            running: &running,
+                            had_failures: &mut had_failures,
+                            aborting: &mut aborting,
+                        },
+                    )?;
                 }
             }
         }
@@ -761,6 +775,90 @@ impl WorkflowEngine {
             journal_path: journal_path(&self.journal_dir, &journal.wf_run_id),
             journal,
         })
+    }
+
+    fn settle_step_failure(
+        &self,
+        failure: StepFailureSettlement<'_>,
+        scope: &mut StepFailureScope<'_>,
+    ) -> WorkflowResult<()> {
+        let StepFailureSettlement {
+            step_id,
+            run_ids,
+            output,
+            outputs,
+            error,
+            cancelled,
+            duration,
+            on_error,
+        } = failure;
+        *scope.had_failures = true;
+        scope.terminal.insert(step_id.to_string());
+        if cancelled {
+            *scope.aborting = true;
+        }
+        if let Some(state) = scope.journal.steps.get_mut(step_id) {
+            state.status = if cancelled {
+                JournalStepStatus::Cancelled
+            } else {
+                JournalStepStatus::Failed
+            };
+            state.run_ids = run_ids;
+            state.output = output;
+            state.outputs = outputs;
+            state.error = Some(error.clone());
+        }
+        if cancelled || on_error == OnError::Abort {
+            *scope.aborting = true;
+            self.mark_unscheduled_terminal(
+                scope.journal,
+                scope.terminal,
+                scope.running,
+                if cancelled {
+                    JournalStepStatus::Cancelled
+                } else {
+                    JournalStepStatus::Skipped
+                },
+                if cancelled {
+                    "cancelled by caller"
+                } else {
+                    "workflow aborted after failed step"
+                },
+            )?;
+        } else {
+            let skipped = skip_dependents(
+                step_id,
+                scope.validated,
+                scope.completed,
+                scope.terminal,
+                scope.running,
+            );
+            for skipped_id in skipped {
+                if let Some(state) = scope.journal.steps.get_mut(&skipped_id) {
+                    state.status = JournalStepStatus::Skipped;
+                    state.error = Some(format!("dependency `{step_id}` failed"));
+                }
+                scope.terminal.insert(skipped_id.clone());
+                self.emit(StepEvent::Skipped {
+                    step_id: skipped_id,
+                    reason: format!("dependency `{step_id}` failed"),
+                });
+            }
+        }
+        write_journal_atomic(&self.journal_dir, scope.journal)?;
+        if cancelled {
+            self.emit(StepEvent::Cancelled {
+                step_id: step_id.to_string(),
+                duration,
+            });
+        } else {
+            self.emit(StepEvent::Failed {
+                step_id: step_id.to_string(),
+                duration,
+                error,
+            });
+        }
+        Ok(())
     }
 
     fn emit(&self, event: StepEvent) {
@@ -971,6 +1069,75 @@ fn migrate_or_validate_plan_binding(
             Ok(())
         }
     }
+}
+
+const PROMPT_RENDER_FAILURE: &str = "workflow step prompt could not be rendered";
+
+/// Journal text for a prompt that failed to render.
+///
+/// Unknown placeholders quote the raw template span, so that text can carry
+/// the prompt body. Only a locator sentence whose quoted token is a short
+/// step id or variable name is kept. Every other problem, including a mixed
+/// report, falls back to `PROMPT_RENDER_FAILURE`.
+fn prompt_render_failure_error(error: &WorkflowError) -> String {
+    let WorkflowError::Validation(report) = error else {
+        return PROMPT_RENDER_FAILURE.to_string();
+    };
+    if report.problems.is_empty()
+        || report
+            .problems
+            .iter()
+            .any(|problem| !render_locator_is_safe(problem))
+    {
+        return PROMPT_RENDER_FAILURE.to_string();
+    }
+    report.problems.join("; ")
+}
+
+fn render_locator_is_safe(problem: &str) -> bool {
+    if problem.contains('\n') || problem.contains('\r') || problem.len() > 256 {
+        return false;
+    }
+    locator_token(problem, "workflow step `", "` has no recorded output").is_some()
+        || locator_token(problem, "unknown workflow step `", "`").is_some()
+        || locator_token(problem, "unknown workflow variable `", "`").is_some()
+        || problem == "template has an unclosed placeholder"
+}
+
+fn locator_token<'a>(problem: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let name = problem.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty() || name.len() > 128 {
+        return None;
+    }
+    if name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+struct StepFailureScope<'a> {
+    journal: &'a mut WorkflowJournal,
+    validated: &'a ValidatedWorkflow,
+    completed: &'a BTreeSet<String>,
+    terminal: &'a mut BTreeSet<String>,
+    running: &'a BTreeSet<String>,
+    had_failures: &'a mut bool,
+    aborting: &'a mut bool,
+}
+
+struct StepFailureSettlement<'a> {
+    step_id: &'a str,
+    run_ids: Vec<String>,
+    output: Option<String>,
+    outputs: Option<Vec<JournalTargetOutput>>,
+    error: String,
+    cancelled: bool,
+    duration: Duration,
+    on_error: OnError,
 }
 
 struct FinishedStep {
