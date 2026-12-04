@@ -165,7 +165,7 @@ fn record_independent_verification(
         results,
     };
     store
-        .record_verification(owner, id, worker_id, &verification, at)
+        .record_verification(owner, id, worker_id, &verification, workdir.path(), at)
         .expect("record independent verification");
 }
 
@@ -680,6 +680,7 @@ fn verification_artifacts_are_owner_scoped_immutable_and_durable() {
             "verified",
             None,
             &verification,
+            std::path::Path::new("."),
             at + TimeDelta::seconds(2),
         )
         .expect("record artifact");
@@ -729,11 +730,25 @@ fn verification_artifacts_require_matching_goal_status_and_worker_lease() {
         ..verification.clone()
     };
     assert!(matches!(
-        store.record_verification(OWNER_A, "missing", None, &missing, at),
+        store.record_verification(
+            OWNER_A,
+            "missing",
+            None,
+            &missing,
+            std::path::Path::new("."),
+            at
+        ),
         Err(GoalStoreError::NotFound { .. })
     ));
     assert!(matches!(
-        store.record_verification(OWNER_A, "fenced-verification", None, &verification, at),
+        store.record_verification(
+            OWNER_A,
+            "fenced-verification",
+            None,
+            &verification,
+            std::path::Path::new("."),
+            at,
+        ),
         Err(GoalStoreError::InvalidStatus { .. })
     ));
     store
@@ -745,6 +760,7 @@ fn verification_artifacts_require_matching_goal_status_and_worker_lease() {
             "fenced-verification",
             Some("worker-b"),
             &verification,
+            std::path::Path::new("."),
             at
         ),
         Err(GoalStoreError::LeaseHeld { .. })
@@ -755,6 +771,7 @@ fn verification_artifacts_require_matching_goal_status_and_worker_lease() {
             "fenced-verification",
             Some("worker-a"),
             &verification,
+            std::path::Path::new("."),
             at,
         )
         .expect("record with lease holder");
@@ -770,6 +787,7 @@ fn verification_artifacts_require_matching_goal_status_and_worker_lease() {
             "fenced-verification",
             Some("worker-a"),
             &wrong_goal,
+            std::path::Path::new("."),
             at
         ),
         Err(GoalStoreError::InvalidInput(_))
@@ -818,7 +836,14 @@ fn verification_artifact_size_and_digest_guards_fail_closed() {
         summary: "x".repeat(1024 * 1024),
     };
     assert!(matches!(
-        store.record_verification(OWNER_A, "bounded-artifact", None, &oversized, at),
+        store.record_verification(
+            OWNER_A,
+            "bounded-artifact",
+            None,
+            &oversized,
+            std::path::Path::new("."),
+            at,
+        ),
         Err(GoalStoreError::InvalidInput(_))
     ));
 
@@ -1180,7 +1205,14 @@ fn verification_history_returns_latest_hundred_in_insert_order() {
     };
     for _ in 0..101 {
         store
-            .record_verification(OWNER_A, "paged-artifacts", None, &verification, at)
+            .record_verification(
+                OWNER_A,
+                "paged-artifacts",
+                None,
+                &verification,
+                std::path::Path::new("."),
+                at,
+            )
             .expect("record artifact");
     }
     let artifacts = store
@@ -1599,7 +1631,14 @@ fn v2_database_migrates_current_goal_features_without_losing_goals() {
         summary: "migrated".into(),
     };
     migrated
-        .record_verification(OWNER_A, "v2-existing", None, &verification, at)
+        .record_verification(
+            OWNER_A,
+            "v2-existing",
+            None,
+            &verification,
+            std::path::Path::new("."),
+            at,
+        )
         .expect("record after migration");
     assert_eq!(
         migrated

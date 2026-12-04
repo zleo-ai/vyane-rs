@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::Duration;
-use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
 use rusqlite::types::{Type, Value};
@@ -546,6 +544,7 @@ fn ensure_substantive_acceptance_criteria(criteria: &[AcceptanceCriterion]) -> R
 fn validate_verification_against_goal(
     goal: &GoalRecord,
     verification: &AcceptanceVerification,
+    pinned_workdir: &Path,
 ) -> Result<()> {
     if verification.goal_id != goal.id {
         return Err(GoalStoreError::InvalidInput(
@@ -554,7 +553,7 @@ fn validate_verification_against_goal(
     }
     let mut seen = HashSet::new();
     for result in &verification.results {
-        validate_verification_result(goal, result, &mut seen)?;
+        validate_verification_result(goal, result, &mut seen, pinned_workdir)?;
     }
     let expected_all_satisfied = !goal.acceptance_criteria.is_empty()
         && verification.results.len() == goal.acceptance_criteria.len()
@@ -574,6 +573,7 @@ fn validate_verification_result(
     goal: &GoalRecord,
     result: &CriterionResult,
     seen: &mut HashSet<usize>,
+    pinned_workdir: &Path,
 ) -> Result<()> {
     if !seen.insert(result.criterion_index) {
         return Err(GoalStoreError::InvalidInput(format!(
@@ -604,7 +604,7 @@ fn validate_verification_result(
         )));
     }
     if result.status == CriterionStatus::Satisfied {
-        validate_satisfied_result_for_criterion(criterion, result)?;
+        validate_satisfied_result_for_criterion(criterion, result, pinned_workdir)?;
     }
     Ok(())
 }
@@ -612,6 +612,7 @@ fn validate_verification_result(
 fn validate_satisfied_result_for_criterion(
     criterion: &AcceptanceCriterion,
     result: &CriterionResult,
+    pinned_workdir: &Path,
 ) -> Result<()> {
     match result.kind.trim() {
         "manual-confirm" => Err(GoalStoreError::InvalidInput(
@@ -629,7 +630,7 @@ fn validate_satisfied_result_for_criterion(
             {
                 return Ok(());
             }
-            validate_and_rerun_command_result(result)
+            validate_command_result_binding(result, pinned_workdir)
         }
         _ => Err(GoalStoreError::InvalidInput(format!(
             "unsupported acceptance criterion kind `{}` cannot be marked satisfied",
@@ -638,7 +639,8 @@ fn validate_satisfied_result_for_criterion(
     }
 }
 
-fn validate_and_rerun_command_result(result: &CriterionResult) -> Result<()> {
+/// Static checks for a satisfied command result. This does not spawn.
+fn validate_command_result_binding(result: &CriterionResult, pinned_workdir: &Path) -> Result<()> {
     let expected = parse_command(result.target.trim()).ok_or_else(|| {
         GoalStoreError::InvalidInput(
             "command acceptance criteria require a cmd: target with non-empty argv".into(),
@@ -659,56 +661,134 @@ fn validate_and_rerun_command_result(result: &CriterionResult) -> Result<()> {
             "satisfied command verification requires a non-empty cwd".into(),
         ));
     }
-    let cwd = std::path::Path::new(result.cwd.trim());
-    if !cwd.is_dir() {
-        return Err(GoalStoreError::InvalidInput(
+    let pinned = canonical_directory(pinned_workdir).map_err(|_| {
+        GoalStoreError::InvalidInput(
+            "pinned verification workdir must be an existing directory".into(),
+        )
+    })?;
+    let cwd = canonical_directory(Path::new(result.cwd.trim())).map_err(|_| {
+        GoalStoreError::InvalidInput(
             "satisfied command verification cwd must be an existing directory".into(),
+        )
+    })?;
+    if pinned != cwd {
+        return Err(GoalStoreError::InvalidInput(
+            "satisfied command verification cwd does not match the pinned workdir".into(),
         ));
     }
-    // Re-run the claimed command so store writers cannot forge a Satisfied
-    // payload with a fabricated exit_code. Keep the store-side budget tight.
-    let mut child = Command::new(&result.command[0])
-        .args(&result.command[1..])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            GoalStoreError::InvalidInput(format!(
-                "satisfied command verification failed to spawn: {error}"
-            ))
-        })?;
-    let deadline = Instant::now() + MAX_VERIFIER_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
+    Ok(())
+}
+
+fn canonical_directory(path: &Path) -> std::result::Result<PathBuf, ()> {
+    let canonical = std::fs::canonicalize(path).map_err(|_| ())?;
+    if canonical.is_dir() {
+        Ok(canonical)
+    } else {
+        Err(())
+    }
+}
+
+fn command_result_needs_rerun(criterion: &AcceptanceCriterion, result: &CriterionResult) -> bool {
+    matches!(result.kind.trim(), "test-passes" | "custom")
+        && result.status == CriterionStatus::Satisfied
+        && !(criterion.satisfied_at.is_some()
+            && result.command.is_empty()
+            && result.exit_code.is_none()
+            && result.detail == "criterion already satisfied")
+}
+
+/// Re-run satisfied command evidence outside any SQLite write transaction.
+///
+/// The caller has already checked that each artifact cwd canonicalizes to
+/// `pinned_workdir`. A non-zero exit or a containment failure rejects the
+/// artifact. OS errors are not copied into the returned message.
+fn rerun_satisfied_commands(
+    goal: &GoalRecord,
+    verification: &AcceptanceVerification,
+    pinned_workdir: &Path,
+) -> Result<()> {
+    let pinned = canonical_directory(pinned_workdir).map_err(|_| {
+        GoalStoreError::InvalidInput(
+            "pinned verification workdir must be an existing directory".into(),
+        )
+    })?;
+    for result in &verification.results {
+        let Some(criterion) = goal.acceptance_criteria.get(result.criterion_index) else {
+            continue;
+        };
+        if !command_result_needs_rerun(criterion, result) {
+            continue;
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match crate::acceptance::run_contained_command(
+            &result.command,
+            &pinned,
+            MAX_VERIFIER_TIMEOUT,
+            &cancel,
+            false,
+        ) {
+            Ok(output) if output.success => {}
+            Ok(_) => {
                 return Err(GoalStoreError::InvalidInput(
                     "satisfied command verification re-run did not exit 0".into(),
                 ));
             }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(StdDuration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+            Err(crate::acceptance::ContainedCommandError::TimedOut) => {
                 return Err(GoalStoreError::InvalidInput(
                     "satisfied command verification re-run timed out".into(),
                 ));
             }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GoalStoreError::InvalidInput(format!(
-                    "satisfied command verification re-run failed: {error}"
-                )));
+            Err(
+                crate::acceptance::ContainedCommandError::PollFailed
+                | crate::acceptance::ContainedCommandError::ReapFailed
+                | crate::acceptance::ContainedCommandError::Cancelled,
+            ) => {
+                return Err(GoalStoreError::InvalidInput(
+                    "satisfied command verification re-run failed".into(),
+                ));
+            }
+            Err(
+                crate::acceptance::ContainedCommandError::SpawnFailed
+                | crate::acceptance::ContainedCommandError::Unsupported,
+            ) => {
+                return Err(GoalStoreError::InvalidInput(
+                    "satisfied command verification failed to spawn".into(),
+                ));
+            }
+            #[cfg(windows)]
+            Err(
+                crate::acceptance::ContainedCommandError::NotFound
+                | crate::acceptance::ContainedCommandError::LaunchRejected(_),
+            ) => {
+                return Err(GoalStoreError::InvalidInput(
+                    "satisfied command verification failed to spawn".into(),
+                ));
             }
         }
     }
+    Ok(())
+}
+
+fn ensure_verification_writable(
+    goal: &GoalRecord,
+    id: &str,
+    worker_id: Option<&str>,
+    at: DateTime<Utc>,
+    operation: &'static str,
+    require_active_lease: bool,
+) -> Result<()> {
+    if goal.status != GoalStatus::InProgress {
+        return Err(GoalStoreError::InvalidStatus {
+            id: id.to_string(),
+            operation,
+            status: goal.status,
+        });
+    }
+    ensure_lease_holder(goal, worker_id, at)?;
+    if require_active_lease && !goal.lease_active(at) {
+        return Err(GoalStoreError::LeaseExpired { id: id.to_string() });
+    }
+    Ok(())
 }
 
 fn result_unlocks_completion(result: &CriterionResult) -> bool {
@@ -1135,26 +1215,44 @@ impl GoalStore for SqliteGoalStore {
         id: &str,
         worker_id: Option<&str>,
         verification: &AcceptanceVerification,
+        pinned_workdir: &Path,
         at: DateTime<Utc>,
     ) -> Result<GoalVerificationArtifact> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
         validate_optional_worker(worker_id)?;
         let at = normalize_timestamp(at)?;
+        let prepared = {
+            let connection = self.connection()?;
+            get_in_connection(&connection, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?
+        };
+        ensure_verification_writable(
+            &prepared,
+            id,
+            worker_id,
+            at,
+            "record verification for",
+            false,
+        )?;
+        validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
+        rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let goal = get_in_transaction(&transaction, owner, id)?
             .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
         let recorded_at = at;
-        if goal.status != GoalStatus::InProgress {
-            return Err(GoalStoreError::InvalidStatus {
-                id: id.to_string(),
-                operation: "record verification for",
-                status: goal.status,
-            });
-        }
-        ensure_lease_holder(&goal, worker_id, recorded_at)?;
-        validate_verification_against_goal(&goal, verification)?;
+        ensure_verification_writable(
+            &goal,
+            id,
+            worker_id,
+            recorded_at,
+            "record verification for",
+            false,
+        )?;
+        // The criterion binding is checked again under the write lock. A change
+        // since the re-run fails the write; nothing is spawned while it is held.
+        validate_verification_against_goal(&goal, verification, pinned_workdir)?;
         let payload_json = serde_json::to_string(verification)?;
         if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
             return Err(GoalStoreError::InvalidInput(format!(
@@ -1201,6 +1299,7 @@ impl GoalStore for SqliteGoalStore {
         id: &str,
         worker_id: &str,
         verification: &AcceptanceVerification,
+        pinned_workdir: &Path,
         checkpoint: &GoalPursuitCheckpoint,
         detail: &str,
         at: DateTime<Utc>,
@@ -1219,27 +1318,44 @@ impl GoalStore for SqliteGoalStore {
             ));
         }
         let occurred_at = normalize_timestamp(at)?;
+        let prepared = {
+            let connection = self.connection()?;
+            get_in_connection(&connection, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?
+        };
+        ensure_verification_writable(
+            &prepared,
+            id,
+            Some(worker_id),
+            occurred_at,
+            "record pursuit verification for",
+            true,
+        )?;
+        if checkpoint.goal_revision != prepared.revision
+            || checkpoint.claim_generation != prepared.claim_generation
+        {
+            return Err(GoalStoreError::CheckpointConflict { id: id.to_string() });
+        }
+        validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
+        rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = get_in_transaction(&transaction, owner, id)?
             .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        if before.status != GoalStatus::InProgress {
-            return Err(GoalStoreError::InvalidStatus {
-                id: id.to_string(),
-                operation: "record pursuit verification for",
-                status: before.status,
-            });
-        }
-        ensure_lease_holder(&before, Some(worker_id), occurred_at)?;
-        if !before.lease_active(occurred_at) {
-            return Err(GoalStoreError::LeaseExpired { id: id.to_string() });
-        }
+        ensure_verification_writable(
+            &before,
+            id,
+            Some(worker_id),
+            occurred_at,
+            "record pursuit verification for",
+            true,
+        )?;
         if checkpoint.goal_revision != before.revision
             || checkpoint.claim_generation != before.claim_generation
         {
             return Err(GoalStoreError::CheckpointConflict { id: id.to_string() });
         }
-        validate_verification_against_goal(&before, verification)?;
+        validate_verification_against_goal(&before, verification, pinned_workdir)?;
         let payload_json = serde_json::to_string(verification)?;
         if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
             return Err(GoalStoreError::InvalidInput(format!(

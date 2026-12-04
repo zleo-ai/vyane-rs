@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 
 use crate::{
@@ -93,17 +95,24 @@ pub trait GoalStore: Send + Sync {
     /// `worker_id`. Each result must bind the current criterion index, kind,
     /// target, and criterion key; `Satisfied` command criteria also require
     /// non-empty command evidence with `exit_code = 0`.
+    ///
+    /// `pinned_workdir` is the caller's canonical verifier directory. Satisfied
+    /// command results are re-run there before the write transaction, and are
+    /// rejected when their cwd is a different directory.
     fn record_verification(
         &self,
         owner: &str,
         id: &str,
         worker_id: Option<&str>,
         verification: &AcceptanceVerification,
+        pinned_workdir: &Path,
         at: DateTime<Utc>,
     ) -> Result<GoalVerificationArtifact>;
 
     /// Atomically append pursuit verification evidence and its lease-fenced
     /// checkpoint. The returned checkpoint carries the new verification id.
+    ///
+    /// `pinned_workdir` is the verifier directory the pursuit re-runs against.
     #[allow(clippy::too_many_arguments)]
     fn record_pursuit_verification(
         &self,
@@ -111,6 +120,7 @@ pub trait GoalStore: Send + Sync {
         id: &str,
         worker_id: &str,
         verification: &AcceptanceVerification,
+        pinned_workdir: &Path,
         checkpoint: &GoalPursuitCheckpoint,
         detail: &str,
         at: DateTime<Utc>,
