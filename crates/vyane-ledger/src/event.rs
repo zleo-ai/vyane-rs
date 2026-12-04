@@ -15,11 +15,12 @@
 //! consumers deduplicate that stable id. Transactional task/message stores,
 //! rather than this projection, remain the source of truth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -44,6 +45,11 @@ const MAX_ALLOCATOR_BYTES: u64 = 4 * 1024;
 const ALLOCATOR_SCHEMA: u32 = 1;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+/// Keep a few stream handles open. Reopening the lock file dominates buffered
+/// appends; the advisory lock is still taken and released on every append.
+const MAX_OPEN_STREAMS: usize = 8;
+/// A replaced lock file is reopened under a bounded number of attempts.
+const IDENTITY_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,15 +332,28 @@ pub struct EventPage {
 }
 
 /// Owner-private directory containing isolated append-only event streams.
+///
+/// Clones share open stream handles. Each append still takes and releases the
+/// advisory lock. A guard unlocks that lock on every return, including a failed
+/// reopen and a panic. After the lock is held, the open files are checked
+/// against the path (Unix device and inode, Windows volume serial and file
+/// index). A replaced lock file is closed, reopened, and locked again. A
+/// replaced jsonl file is reopened before the record is written. A missing
+/// stream directory drops the cached handles so the next attempt creates it
+/// again.
 #[derive(Debug, Clone)]
 pub struct EventLog {
     root: PathBuf,
+    streams: Arc<Mutex<StreamCache>>,
 }
 
 impl EventLog {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            streams: Arc::new(Mutex::new(StreamCache::default())),
+        }
     }
 
     #[must_use]
@@ -352,10 +371,11 @@ impl EventLog {
         validate_stream_id(stream_id)?;
         event.validate()?;
         let root = self.root.clone();
+        let streams = Arc::clone(&self.streams);
         let owner = event.owner.clone();
         let stream_id = stream_id.to_string();
         tokio::task::spawn_blocking(move || {
-            append_blocking(&root, &owner, &stream_id, event, durability)
+            append_blocking(&root, &streams, &owner, &stream_id, event, durability)
         })
         .await
         .map_err(EventLogError::Join)?
@@ -492,87 +512,785 @@ fn acquire_lock(
 
 fn append_blocking(
     root: &Path,
+    streams: &Mutex<StreamCache>,
     owner: &str,
     stream_id: &str,
     event: NewEvent,
     durability: EventDurability,
 ) -> EventResult<EventRecord> {
-    let root_created = secure_directory(root)?;
-    let owner_root = owner_directory(root, owner);
-    let owner_created = secure_directory(&owner_root)?;
-    let lock_path = lock_path(root, owner, stream_id);
-    let lock_created = !lock_path.exists();
-    let mut lock = open_private(&lock_path, false)?;
-    acquire_exclusive_lock(&lock)?;
-    let result = (|| {
-        let path = event_path(root, owner, stream_id);
-        let event_created = !path.exists();
-        let mut file = open_private(&path, true)?;
-        ensure_line_boundary(&mut file, durability)?;
-        let file_len = file.metadata()?.len();
-        let allocator = read_allocator_state(&mut lock)?;
-        let maximum = match allocator {
-            Some(state) if state.file_len == file_len => state.sequence,
-            Some(state) => state
-                .sequence
-                .max(max_valid_sequence(&path, owner, stream_id)?),
-            None => max_valid_sequence(&path, owner, stream_id)?,
-        };
-        let next = maximum
-            .checked_add(1)
-            .ok_or_else(|| EventLogError::InvalidInput("event sequence overflow".into()))?;
-        let record = EventRecord {
-            schema: EVENT_SCHEMA,
-            event_id: event.event_id,
-            stream_id: stream_id.to_string(),
-            sequence: next,
-            occurred_at: Utc::now(),
-            owner: event.owner,
-            category: event.category,
-            event_type: event.event_type,
-            source: event.source,
-            trace_id: event.trace_id,
-            correlation_id: event.correlation_id,
-            summary: event.summary,
-            payload: event.payload,
-        };
-        let mut line = serde_json::to_vec(&record).map_err(EventLogError::Serialize)?;
-        line.push(b'\n');
-        let line_len = u64::try_from(line.len())
-            .map_err(|_| EventLogError::InvalidInput("event record is too large".into()))?;
-        let expected_file_len = file_len
-            .checked_add(line_len)
-            .ok_or_else(|| EventLogError::InvalidInput("event file length overflow".into()))?;
-        write_allocator_state(
-            &mut lock,
-            AllocatorState::new(next, expected_file_len),
-            durability,
-        )?;
-        file.write_all(&line)?;
-        file.flush()?;
-        if durability == EventDurability::Durable {
-            file.sync_data()?;
-            if event_created || lock_created || owner_created {
-                sync_directory(&owner_root)?;
+    let mut stale: Option<Arc<Mutex<OpenStream>>> = None;
+    for _attempt in 0..IDENTITY_ATTEMPTS {
+        let slot = {
+            let mut index = lock_cache(streams);
+            if let Some(stale) = stale.take() {
+                index.invalidate(&StreamKey::new(owner, stream_id), &stale);
             }
-            if owner_created {
-                sync_directory(root)?;
+            index.borrow_or_open(root, owner, stream_id)?
+        };
+        let mut guard = lock_cache(&slot);
+        match prepare_and_write(&mut guard, root, owner, stream_id, &event, durability) {
+            WriteOutcome::Done(result) => return *result,
+            WriteOutcome::Retry => {
+                drop(guard);
+                stale = Some(slot);
             }
-            if root_created && let Some(parent) = root.parent() {
-                if parent.as_os_str().is_empty() {
-                    sync_directory(Path::new("."))?;
-                } else {
-                    sync_directory(parent)?;
-                }
+            WriteOutcome::Panic(payload) => {
+                drop(guard);
+                std::panic::resume_unwind(payload);
             }
         }
-        Ok(record)
-    })();
-    let unlock = fs4::fs_std::FileExt::unlock(&lock).map_err(EventLogError::Io);
-    match (result, unlock) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(record), Ok(())) => Ok(record),
+    }
+    Err(EventLogError::Io(std::io::Error::other(
+        "event stream handle changed while opening",
+    )))
+}
+
+struct AppendTarget<'a> {
+    root: &'a Path,
+    owner: &'a str,
+    stream_id: &'a str,
+}
+
+fn write_locked_record(
+    target: AppendTarget<'_>,
+    event: &NewEvent,
+    durability: EventDurability,
+    lock: &mut File,
+    file: &mut File,
+    created: &mut FreshPaths,
+) -> EventResult<EventRecord> {
+    let AppendTarget {
+        root,
+        owner,
+        stream_id,
+    } = target;
+    let owner_root = owner_directory(root, owner);
+    let path = event_path(root, owner, stream_id);
+    ensure_line_boundary(file, durability)?;
+    let file_len = file.metadata()?.len();
+    let allocator = read_allocator_state(lock)?;
+    let maximum = match allocator {
+        Some(state) if state.file_len == file_len => state.sequence,
+        Some(state) => state
+            .sequence
+            .max(max_valid_sequence(&path, owner, stream_id)?),
+        None => max_valid_sequence(&path, owner, stream_id)?,
+    };
+    let next = maximum
+        .checked_add(1)
+        .ok_or_else(|| EventLogError::InvalidInput("event sequence overflow".into()))?;
+    let record = EventRecord {
+        schema: EVENT_SCHEMA,
+        event_id: event.event_id.clone(),
+        stream_id: stream_id.to_string(),
+        sequence: next,
+        occurred_at: Utc::now(),
+        owner: event.owner.clone(),
+        category: event.category,
+        event_type: event.event_type.clone(),
+        source: event.source,
+        trace_id: event.trace_id.clone(),
+        correlation_id: event.correlation_id.clone(),
+        summary: event.summary.clone(),
+        payload: event.payload.clone(),
+    };
+    let mut line = serde_json::to_vec(&record).map_err(EventLogError::Serialize)?;
+    line.push(b'\n');
+    let line_len = u64::try_from(line.len())
+        .map_err(|_| EventLogError::InvalidInput("event record is too large".into()))?;
+    let expected_file_len = file_len
+        .checked_add(line_len)
+        .ok_or_else(|| EventLogError::InvalidInput("event file length overflow".into()))?;
+    write_allocator_state(
+        lock,
+        AllocatorState::new(next, expected_file_len),
+        durability,
+    )?;
+    file.write_all(&line)?;
+    file.flush()?;
+    if durability == EventDurability::Durable {
+        file.sync_data()?;
+        if created.event || created.lock || created.owner {
+            sync_directory(&owner_root)?;
+        }
+        if created.owner {
+            sync_directory(root)?;
+        }
+        if created.root
+            && let Some(parent) = root.parent()
+        {
+            if parent.as_os_str().is_empty() {
+                sync_directory(Path::new("."))?;
+            } else {
+                sync_directory(parent)?;
+            }
+        }
+        // Keep the flags until this sync finishes. A later durable append in
+        // this process still covers entries created earlier by a buffered open
+        // of the same cached handles.
+        *created = FreshPaths::default();
+    }
+    Ok(record)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FreshPaths {
+    root: bool,
+    owner: bool,
+    lock: bool,
+    event: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct StreamKey {
+    owner: String,
+    stream_id: String,
+}
+
+impl StreamKey {
+    fn new(owner: &str, stream_id: &str) -> Self {
+        Self {
+            owner: owner.to_string(),
+            stream_id: stream_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OpenStream {
+    lock: File,
+    event: File,
+    /// Set when this process created the stream paths. Cleared after the first
+    /// durable append syncs those new directory entries.
+    fresh: FreshPaths,
+    /// Directory query handle used to read child file indexes without opening
+    /// the lock or jsonl path on every append.
+    #[cfg(windows)]
+    owner_dir: File,
+}
+
+#[derive(Debug, Default)]
+struct StreamCache {
+    order: VecDeque<StreamKey>,
+    slots: HashMap<StreamKey, Arc<Mutex<OpenStream>>>,
+}
+
+impl StreamCache {
+    fn touch(&mut self, key: &StreamKey) {
+        let Some(position) = self.order.iter().position(|item| item == key) else {
+            return;
+        };
+        let Some(item) = self.order.remove(position) else {
+            return;
+        };
+        self.order.push_back(item);
+    }
+
+    fn invalidate(&mut self, key: &StreamKey, slot: &Arc<Mutex<OpenStream>>) {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            self.slots.remove(key);
+            self.order.retain(|item| item != key);
+        }
+    }
+
+    fn borrow_or_open(
+        &mut self,
+        root: &Path,
+        owner: &str,
+        stream_id: &str,
+    ) -> EventResult<Arc<Mutex<OpenStream>>> {
+        let key = StreamKey::new(owner, stream_id);
+        if let Some(slot) = self.slots.get(&key).cloned() {
+            self.touch(&key);
+            return Ok(slot);
+        }
+        self.open_new(key, root, owner, stream_id)
+    }
+
+    fn open_new(
+        &mut self,
+        key: StreamKey,
+        root: &Path,
+        owner: &str,
+        stream_id: &str,
+    ) -> EventResult<Arc<Mutex<OpenStream>>> {
+        let root_created = secure_directory(root)?;
+        let owner_root = owner_directory(root, owner);
+        let owner_created = secure_directory(&owner_root)?;
+        let lock_path = lock_path(root, owner, stream_id);
+        let event_path = event_path(root, owner, stream_id);
+        let lock_created = !lock_path.exists();
+        let event_created = !event_path.exists();
+        // Permission repair and the directory symlink check run when the
+        // handles are opened, including after a replaced path is reopened.
+        let slot = Arc::new(Mutex::new(OpenStream {
+            lock: open_private(&lock_path, false)?,
+            event: open_private(&event_path, true)?,
+            fresh: FreshPaths {
+                root: root_created,
+                owner: owner_created,
+                lock: lock_created,
+                event: event_created,
+            },
+            #[cfg(windows)]
+            owner_dir: open_owner_dir(&owner_root)?,
+        }));
+        while self.slots.len() >= MAX_OPEN_STREAMS {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.slots.remove(&old);
+        }
+        self.order.retain(|item| item != &key);
+        self.order.push_back(key.clone());
+        self.slots.insert(key, Arc::clone(&slot));
+        Ok(slot)
+    }
+}
+
+fn lock_cache<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+enum PrepareError {
+    /// In-place reopen could not settle, or the stream directory is gone. The
+    /// caller drops this slot and opens another pair, which recreates missing
+    /// directories.
+    Retry,
+    Fatal(EventLogError),
+}
+
+impl From<EventLogError> for PrepareError {
+    fn from(error: EventLogError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+enum WriteOutcome {
+    Done(Box<EventResult<EventRecord>>),
+    Retry,
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+impl WriteOutcome {
+    fn done(result: EventResult<EventRecord>) -> Self {
+        Self::Done(Box::new(result))
+    }
+
+    fn failed(error: EventLogError) -> Self {
+        Self::done(Err(error))
+    }
+}
+
+/// Holds the exclusive advisory lock until [`LockGuard::release`] or drop.
+/// Every early return, `?`, and panic in prepare and write goes through drop.
+struct LockGuard<'a> {
+    file: &'a mut File,
+    armed: bool,
+}
+
+impl<'a> LockGuard<'a> {
+    fn arm(file: &'a mut File) -> Self {
+        Self { file, armed: true }
+    }
+
+    fn file(&mut self) -> &mut File {
+        self.file
+    }
+
+    fn release(mut self) -> EventResult<()> {
+        self.unlock_if_armed()
+    }
+
+    fn unlock_if_armed(&mut self) -> EventResult<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        let result = fs4::fs_std::FileExt::unlock(&*self.file).map_err(EventLogError::Io);
+        if result.is_ok() {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.unlock_if_armed();
+    }
+}
+
+fn is_not_found(error: &EventLogError) -> bool {
+    matches!(error, EventLogError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A missing parent drops the cached slot so the next attempt recreates the
+/// directory. Any other reopen error is returned while the lock guard unlocks;
+/// the lock-file handle stays cached so a later append can lock it again.
+fn classify_reopen(error: EventLogError) -> PrepareError {
+    if is_not_found(&error) {
+        PrepareError::Retry
+    } else {
+        PrepareError::Fatal(error)
+    }
+}
+
+fn prepare_and_write(
+    stream: &mut OpenStream,
+    root: &Path,
+    owner: &str,
+    stream_id: &str,
+    event: &NewEvent,
+    durability: EventDurability,
+) -> WriteOutcome {
+    let request = AppendRequest {
+        root,
+        owner,
+        stream_id,
+        event,
+        durability,
+    };
+    #[cfg(windows)]
+    let OpenStream {
+        lock,
+        event: record_file,
+        fresh,
+        owner_dir,
+    } = stream;
+    #[cfg(not(windows))]
+    let OpenStream {
+        lock,
+        event: record_file,
+        fresh,
+    } = stream;
+    lock_and_write(
+        lock,
+        record_file,
+        fresh,
+        #[cfg(windows)]
+        owner_dir,
+        request,
+    )
+}
+
+struct AppendRequest<'a> {
+    root: &'a Path,
+    owner: &'a str,
+    stream_id: &'a str,
+    event: &'a NewEvent,
+    durability: EventDurability,
+}
+
+/// Take the advisory lock first, then decide whether the open handles still
+/// name the lock and jsonl paths. Size is not an identity: another writer
+/// truncates the lock file and appends to the jsonl while this process waits.
+/// The write runs before the guard drops, so a failed reopen cannot leave the
+/// lock held.
+fn lock_and_write(
+    lock: &mut File,
+    event: &mut File,
+    fresh: &mut FreshPaths,
+    #[cfg(windows)] owner_dir: &mut File,
+    request: AppendRequest<'_>,
+) -> WriteOutcome {
+    let owner_root = owner_directory(request.root, request.owner);
+    let lock_path = lock_path(request.root, request.owner, request.stream_id);
+    let event_path = event_path(request.root, request.owner, request.stream_id);
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No portable file identity. Reopen every append, matching the
+        // uncached writer, instead of failing closed after three mismatches.
+        let _ = (owner_root, fresh);
+        *lock = match open_private(&lock_path, false) {
+            Ok(file) => file,
+            Err(error) => return reopen_outcome(error),
+        };
+        *event = match open_private(&event_path, true) {
+            Ok(file) => file,
+            Err(error) => return reopen_outcome(error),
+        };
+        if let Err(error) = acquire_exclusive_lock(lock) {
+            return WriteOutcome::failed(error);
+        }
+        let held = LockGuard::arm(lock);
+        return write_under_guard(held, event, fresh, request);
+    }
+    #[cfg(any(unix, windows))]
+    {
+        for _attempt in 0..IDENTITY_ATTEMPTS {
+            if let Err(error) = acquire_exclusive_lock(lock) {
+                return WriteOutcome::failed(error);
+            }
+            let mut held = LockGuard::arm(&mut *lock);
+            let lock_ok = match file_is_current(
+                held.file(),
+                &lock_path,
+                #[cfg(windows)]
+                owner_dir,
+            ) {
+                Ok(same) => same,
+                Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                Err(error) => return WriteOutcome::failed(error),
+            };
+            if !lock_ok {
+                if let Err(error) = held.release() {
+                    return WriteOutcome::failed(error);
+                }
+                match reopen_lock_file(
+                    lock,
+                    fresh,
+                    &lock_path,
+                    &owner_root,
+                    #[cfg(windows)]
+                    owner_dir,
+                ) {
+                    Ok(()) => continue,
+                    Err(PrepareError::Retry) => return WriteOutcome::Retry,
+                    Err(PrepareError::Fatal(error)) => return WriteOutcome::failed(error),
+                }
+            }
+            let event_ok = match file_is_current(
+                event,
+                &event_path,
+                #[cfg(windows)]
+                owner_dir,
+            ) {
+                Ok(same) => same,
+                Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                Err(error) => return WriteOutcome::failed(error),
+            };
+            if !event_ok {
+                fresh.event = true;
+                *event = match open_private(&event_path, true) {
+                    Ok(file) => file,
+                    Err(error) => return reopen_outcome(error),
+                };
+                let reopened_ok = match file_is_current(
+                    event,
+                    &event_path,
+                    #[cfg(windows)]
+                    owner_dir,
+                ) {
+                    Ok(same) => same,
+                    Err(error) if is_not_found(&error) => return WriteOutcome::Retry,
+                    Err(error) => return WriteOutcome::failed(error),
+                };
+                if !reopened_ok {
+                    if let Err(error) = held.release() {
+                        return WriteOutcome::failed(error);
+                    }
+                    #[cfg(windows)]
+                    if let Err(error) = refresh_owner_dir(owner_dir, &owner_root) {
+                        return reopen_outcome(error);
+                    }
+                    continue;
+                }
+            }
+            return write_under_guard(held, event, fresh, request);
+        }
+        WriteOutcome::Retry
+    }
+}
+
+fn reopen_outcome(error: EventLogError) -> WriteOutcome {
+    match classify_reopen(error) {
+        PrepareError::Retry => WriteOutcome::Retry,
+        PrepareError::Fatal(error) => WriteOutcome::failed(error),
+    }
+}
+
+fn write_under_guard(
+    mut held: LockGuard<'_>,
+    event_file: &mut File,
+    fresh: &mut FreshPaths,
+    request: AppendRequest<'_>,
+) -> WriteOutcome {
+    let AppendRequest {
+        root,
+        owner,
+        stream_id,
+        event,
+        durability,
+    } = request;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        write_locked_record(
+            AppendTarget {
+                root,
+                owner,
+                stream_id,
+            },
+            event,
+            durability,
+            held.file(),
+            event_file,
+            fresh,
+        )
+    }));
+    match result {
+        Ok(result) => match held.release() {
+            Ok(()) => WriteOutcome::done(result),
+            Err(unlock_error) => WriteOutcome::done(match result {
+                Ok(_) => Err(unlock_error),
+                Err(error) => Err(error),
+            }),
+        },
+        Err(payload) => {
+            drop(held);
+            WriteOutcome::Panic(payload)
+        }
+    }
+}
+
+/// The previous lock handle is already unlocked. A missing directory asks the
+/// caller to drop the slot and create the tree again.
+fn reopen_lock_file(
+    lock: &mut File,
+    fresh: &mut FreshPaths,
+    lock_path: &Path,
+    owner_root: &Path,
+    #[cfg(windows)] owner_dir: &mut File,
+) -> Result<(), PrepareError> {
+    #[cfg(windows)]
+    refresh_owner_dir(owner_dir, owner_root).map_err(classify_reopen)?;
+    #[cfg(not(windows))]
+    let _ = owner_root;
+    fresh.lock = true;
+    *lock = match open_private(lock_path, false) {
+        Ok(file) => file,
+        Err(error) => return Err(classify_reopen(error)),
+    };
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn file_is_current(
+    file: &File,
+    path: &Path,
+    #[cfg(windows)] owner_dir: &File,
+) -> EventResult<bool> {
+    let path_meta = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !path_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let open_meta = file.metadata()?;
+        Ok(open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        let _ = path_meta;
+        windows_same_file(file, path, owner_dir)
+    }
+}
+
+#[cfg(windows)]
+fn refresh_owner_dir(owner_dir: &mut File, owner_root: &Path) -> EventResult<()> {
+    *owner_dir = open_owner_dir(owner_root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_owner_dir(path: &Path) -> EventResult<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` opens a directory handle.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    Ok(options.open(path)?)
+}
+
+#[cfg(windows)]
+fn windows_same_file(file: &File, path: &Path, owner_dir: &File) -> EventResult<bool> {
+    let Some(name) = path.file_name() else {
+        return Ok(false);
+    };
+    let open_id = win_file_id::handle_id(file)?;
+    let dir_id = win_file_id::handle_id(owner_dir)?;
+    if open_id.volume_serial != dir_id.volume_serial {
+        return Ok(false);
+    }
+    Ok(win_file_id::directory_index(owner_dir, name)? == Some(open_id.file_index))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_file_id {
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use super::EventLogError;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        _attributes: u32,
+        _creation_low: u32,
+        _creation_high: u32,
+        _access_low: u32,
+        _access_high: u32,
+        _write_low: u32,
+        _write_high: u32,
+        volume_serial: u32,
+        _size_high: u32,
+        _size_low: u32,
+        _links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    /// `FILE_ID_BOTH_DIR_INFORMATION` up through `FileId`. `FileId` is at byte 96.
+    #[repr(C)]
+    struct FileIdBothDirInfo {
+        _next_entry_offset: u32,
+        _file_index: u32,
+        _creation_time: i64,
+        _last_access_time: i64,
+        _last_write_time: i64,
+        _change_time: i64,
+        _end_of_file: i64,
+        _allocation_size: i64,
+        _file_attributes: u32,
+        _file_name_length: u32,
+        _ea_size: u32,
+        _short_name_length: i8,
+        _short_name: [u16; 12],
+        file_id: i64,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(FileIdBothDirInfo, file_id) == 96);
+    /// `FileIdBothDirectoryInformation` for `NtQueryDirectoryFile`.
+    const FILE_ID_BOTH_DIRECTORY_INFORMATION: i32 = 37;
+    const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+    const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: isize,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C, align(8))]
+    struct DirBuf([u8; 1024]);
+
+    pub(super) struct HandleId {
+        pub(super) volume_serial: u32,
+        pub(super) file_index: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryDirectoryFile(
+            file: *mut c_void,
+            event: *mut c_void,
+            apc_routine: *mut c_void,
+            apc_context: *mut c_void,
+            io_status: *mut IoStatusBlock,
+            file_information: *mut u8,
+            length: u32,
+            file_information_class: i32,
+            return_single_entry: u8,
+            file_name: *const UnicodeString,
+            restart_scan: u8,
+        ) -> i32;
+    }
+
+    pub(super) fn handle_id(file: &File) -> Result<HandleId, EventLogError> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+        // SAFETY: `file` is an open Windows handle. The buffer is writable and
+        // large enough for `BY_HANDLE_FILE_INFORMATION`. On success the API
+        // initializes every field.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: the call returned nonzero, so `info` is initialized.
+        let info = unsafe { info.assume_init() };
+        Ok(HandleId {
+            volume_serial: info.volume_serial,
+            file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+        })
+    }
+
+    pub(super) fn directory_index(dir: &File, name: &OsStr) -> Result<Option<u64>, EventLogError> {
+        let mut wide: Vec<u16> = name.encode_wide().collect();
+        let bytes = wide
+            .len()
+            .checked_mul(2)
+            .and_then(|len| u16::try_from(len).ok())
+            .ok_or_else(|| {
+                EventLogError::InvalidInput("event file name is too long to identify".into())
+            })?;
+        let unicode = UnicodeString {
+            length: bytes,
+            maximum_length: bytes,
+            buffer: wide.as_mut_ptr(),
+        };
+        let mut buffer = DirBuf([0; 1024]);
+        let mut io = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `dir` is an open directory handle (`FILE_FLAG_BACKUP_SEMANTICS`).
+        // `unicode` points at `wide` for this call. `buffer` is 8-byte aligned
+        // and large enough for one `FILE_ID_BOTH_DIR_INFORMATION` plus a short
+        // file name. `RestartScan` drops any previous search cursor.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                dir.as_raw_handle(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut io,
+                buffer.0.as_mut_ptr(),
+                buffer.0.len() as u32,
+                FILE_ID_BOTH_DIRECTORY_INFORMATION,
+                1,
+                &unicode,
+                1,
+            )
+        };
+        if status == STATUS_NO_SUCH_FILE
+            || status == STATUS_OBJECT_NAME_NOT_FOUND
+            || status == STATUS_NO_MORE_FILES
+        {
+            return Ok(None);
+        }
+        if status < 0 {
+            return Err(EventLogError::Io(std::io::Error::other(format!(
+                "event directory query failed with status {status:#x}"
+            ))));
+        }
+        // SAFETY: a successful query wrote one `FILE_ID_BOTH_DIR_INFORMATION`
+        // at the start of the aligned buffer. Only `file_id` is read.
+        let info = unsafe { &*buffer.0.as_ptr().cast::<FileIdBothDirInfo>() };
+        Ok(Some(info.file_id as u64))
     }
 }
 
@@ -1057,5 +1775,20 @@ mod tests {
             "lock_timeout"
         );
         assert_eq!(EventLogError::CorruptRecord.as_str(), "corrupt_record");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_directory_index_matches_open_handle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("stream.jsonl");
+        std::fs::write(&path, b"one\n").expect("seed");
+        let file = std::fs::File::open(&path).expect("open");
+        let owner = super::open_owner_dir(directory.path()).expect("dir");
+        let handle = super::win_file_id::handle_id(&file).expect("handle id");
+        let listed = super::win_file_id::directory_index(&owner, path.file_name().expect("name"))
+            .expect("directory id");
+        assert_eq!(listed, Some(handle.file_index));
+        assert_ne!(handle.file_index, 0);
     }
 }
