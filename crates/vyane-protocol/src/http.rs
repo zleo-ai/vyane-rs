@@ -11,7 +11,7 @@ use vyane_core::{
     Result, VyaneError,
 };
 
-use crate::retry::{RetryConfig, RetryDecision, retry_after};
+use crate::retry::{RetryConfig, RetryDecision};
 
 /// Reqwest's connect timeout. Request timeouts are caller supplied through
 /// [`ClientOptions::request_timeout`] or disabled when unset.
@@ -80,7 +80,10 @@ impl HttpClient {
                     StatusClass::Success => return parse_json(response).await,
                     StatusClass::Retryable(kind) => {
                         let status = response.status();
-                        let delay = retry_after(response.headers())
+                        let delay = self
+                            .options
+                            .retry
+                            .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(attempt));
                         last_error = Some(status_error(kind, status));
                         if self.options.retry.should_retry(attempt) {
@@ -207,7 +210,10 @@ impl HttpClient {
                     }
                     StatusClass::Retryable(kind) => {
                         let status = response.status();
-                        let delay = retry_after(response.headers())
+                        let delay = self
+                            .options
+                            .retry
+                            .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(wire_attempt));
                         last_error = Some(status_error(kind, status));
                         if self.options.retry.should_retry(wire_attempt) {
@@ -265,7 +271,10 @@ impl HttpClient {
                     StatusClass::Success => return Ok(response),
                     StatusClass::Retryable(kind) => {
                         let status = response.status();
-                        let delay = retry_after(response.headers())
+                        let delay = self
+                            .options
+                            .retry
+                            .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(attempt));
                         last_error = Some(status_error(kind, status));
                         if self.options.retry.should_retry(attempt) {

@@ -17,6 +17,7 @@ serde_json = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
@@ -25,6 +26,7 @@ url = { workspace = true }
 [dev-dependencies]
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+chrono = { workspace = true }
 
 [lints]
 workspace = true
