@@ -311,6 +311,22 @@ fn file_count(dir: &Path) -> usize {
     count
 }
 
+/// `.ledger.jsonl.vyane-lock` next to the live ledger file.
+///
+/// A directory lock is `<digest>.lock` and does not use this name. The sidecar
+/// counts only when `ledger.jsonl` is its sibling, so a lock file in the
+/// workdir or in a locks directory is still rejected.
+fn is_live_ledger_sidecar(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(".ledger.jsonl.vyane-lock") {
+        return false;
+    }
+    path.parent()
+        .is_some_and(|parent| parent.join("ledger.jsonl").is_file())
+}
+
 fn assert_no_lock_or_audit_files(root: &Path) {
     if !root.exists() {
         return;
@@ -326,7 +342,12 @@ fn assert_no_lock_or_audit_files(root: &Path) {
                 .to_string_lossy()
                 .to_ascii_lowercase();
             assert!(!name.contains("audit"), "{name}");
-            assert!(!name.contains("lock"), "{name}");
+            // Directory locks are `<digest>.lock` in a caller-supplied locks
+            // directory. The live ledger sidecar sits beside `ledger.jsonl`
+            // and is not that file. Any other name containing "lock" still fails.
+            if !is_live_ledger_sidecar(&path) {
+                assert!(!name.contains("lock"), "{name}");
+            }
             if path.is_dir() {
                 stack.push(path);
             }
@@ -383,6 +404,14 @@ async fn default_options_match_plain_dispatch_and_reject_explicit_harness() {
     assert_eq!(outcome.record.status, RunStatus::Success);
     assert_no_lock_or_audit_files(data.path());
     assert_no_lock_or_audit_files(workdir.path());
+    assert!(
+        data.path().join(".ledger.jsonl.vyane-lock").is_file(),
+        "default dispatch still takes the live ledger sidecar lock"
+    );
+    assert!(
+        !workdir.path().join(".ledger.jsonl.vyane-lock").exists(),
+        "the ledger sidecar stays beside the ledger, not in the workdir"
+    );
 
     let agy_data = tempfile::tempdir().unwrap();
     let agy_work = tempfile::tempdir().unwrap();

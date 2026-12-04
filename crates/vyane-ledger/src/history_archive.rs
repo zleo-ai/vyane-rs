@@ -32,8 +32,14 @@
 //! leaves `.pending` in place; the next [`maybe_rotate`] finishes it instead
 //! of appending the same segment again.
 //!
-//! This performs blocking file I/O. It does not take the ledger's append lock.
-//! Do not run it at the same time as a writer on the same live file.
+//! This performs blocking file I/O. The run ledger append and the monthly
+//! rotation share one lock beside the live file. When a call has to read the
+//! live file or finish `history-archive/.pending`, [`maybe_rotate_with_cap`]
+//! holds that lock for the whole call, including a `.pending` retry and the
+//! rename that replaces the live file, and it closes the live file's handle
+//! before that rename. A missing live file, or one that is not larger than
+//! the cap, returns before that lock file is created when no `.pending`
+//! directory is present.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -178,7 +184,68 @@ pub fn maybe_rotate(history_path: &Path) -> Result<()> {
 
 /// [`maybe_rotate`] with an explicit byte cap. The cap is exclusive: a file of
 /// `max_bytes` is left untouched, and a larger file can rotate.
+///
+/// The run ledger append and the monthly rotation share one lock beside the
+/// live file. A missing live file, and a file that is not larger than the
+/// cap, return immediately when `history-archive/.pending` is absent, so the
+/// call does not create `.<file>.vyane-lock`. Anything else holds that lock
+/// for the whole call, including a `.pending` retry, the live-file read, and
+/// the rename inside [`install_kept_suffix`]. The live file's own handle is
+/// closed before that rename. When the lock is already held, this waits at
+/// most 30 seconds and then returns [`ErrorKind::Io`] with the message
+/// `live ledger is busy`. An uncontended call does not wait.
 pub fn maybe_rotate_with_cap(history_path: &Path, max_bytes: u64) -> Result<()> {
+    if !rotation_needs_live_lock(history_path, max_bytes)? {
+        return Ok(());
+    }
+    crate::live_file::with_live_lock(
+        history_path,
+        crate::live_file::LiveLockWait::Timeout(crate::live_file::ROTATION_LOCK_WAIT),
+        || rotate_locked(history_path, max_bytes),
+    )
+}
+
+/// Try [`maybe_rotate_with_cap`] without waiting.
+///
+/// When this process already holds the sidecar lock and the call has to read
+/// or replace the live file, this returns [`ErrorKind::Io`] `live ledger is
+/// busy` before it reads or renames. A missing file or a file that is not
+/// larger than the cap, with no `.pending` directory, does not take the lock.
+#[cfg(test)]
+pub(crate) fn try_maybe_rotate_with_cap(history_path: &Path, max_bytes: u64) -> Result<()> {
+    if !rotation_needs_live_lock(history_path, max_bytes)? {
+        return Ok(());
+    }
+    crate::live_file::with_live_lock(history_path, crate::live_file::LiveLockWait::Try, || {
+        rotate_locked(history_path, max_bytes)
+    })
+}
+
+/// Whether this call must exclude appends before it touches the live file.
+///
+/// The size check is `metadata` only. It does not create the sidecar. A
+/// `.pending` directory still needs the lock even when the live file is
+/// missing or small, because recovery rewrites that file.
+fn rotation_needs_live_lock(history_path: &Path, max_bytes: u64) -> Result<bool> {
+    if pending_directory(history_path).exists() {
+        return Ok(true);
+    }
+    match fs::metadata(history_path) {
+        Ok(metadata) => Ok(metadata.len() > max_bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(metadata_error(history_path, err)),
+    }
+}
+
+fn metadata_error(history_path: &Path, err: std::io::Error) -> VyaneError {
+    VyaneError::with_source(
+        ErrorKind::Io,
+        format!("stat {}", history_path.display()),
+        err,
+    )
+}
+
+fn rotate_locked(history_path: &Path, max_bytes: u64) -> Result<()> {
     if let Some(pending) = load_complete_pending(history_path)? {
         return finish_pending(history_path, &pending);
     }
@@ -186,13 +253,7 @@ pub fn maybe_rotate_with_cap(history_path: &Path, max_bytes: u64) -> Result<()> 
     let metadata = match fs::metadata(history_path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(VyaneError::with_source(
-                ErrorKind::Io,
-                format!("stat {}", history_path.display()),
-                err,
-            ));
-        }
+        Err(err) => return Err(metadata_error(history_path, err)),
     };
     if metadata.len() <= max_bytes {
         return Ok(());
@@ -587,13 +648,29 @@ pub fn commit_pending(pending: &PendingRotation, mode: u32) -> Result<()> {
 /// is an error and the file is left unchanged.
 pub fn install_kept_suffix(history_path: &Path, pending: &PendingRotation) -> Result<()> {
     let prefix = pending.prefix_bytes()?;
-    let raw = fs::read(history_path).map_err(|err| {
-        VyaneError::with_source(
-            ErrorKind::Io,
-            "history rotation failed; history left as is",
-            err,
-        )
-    })?;
+    // Read through a handle that is dropped before any rename of the live
+    // file. `maybe_rotate_with_cap` keeps the sidecar lock until that rename
+    // returns. The run ledger append and the monthly rotation share one lock
+    // beside the live file.
+    let raw = {
+        let mut file = File::open(history_path).map_err(|err| {
+            VyaneError::with_source(
+                ErrorKind::Io,
+                "history rotation failed; history left as is",
+                err,
+            )
+        })?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw).map_err(|err| {
+            VyaneError::with_source(
+                ErrorKind::Io,
+                "history rotation failed; history left as is",
+                err,
+            )
+        })?;
+        drop(file);
+        raw
+    };
     let real = fs::canonicalize(history_path).map_err(|err| {
         VyaneError::with_source(
             ErrorKind::Io,
@@ -1325,11 +1402,134 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    fn four_october_lines() -> Vec<u8> {
+        let mut body = Vec::new();
+        for index in 0..4 {
+            body.extend_from_slice(
+                format!(
+                    "{{\"run_id\":\"r{index}\",\"started_at\":\"2026-10-02T00:00:0{index}Z\"}}\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body
+    }
 
     #[test]
     fn rotate_cap_matches_python_history() {
         assert_eq!(ROTATE_MAX_BYTES, 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn uncontended_rotation_does_not_wait_for_the_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let body = four_october_lines();
+        fs::write(&path, &body).unwrap();
+        let started = Instant::now();
+        maybe_rotate_with_cap(&path, u64::MAX).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "uncontended rotation waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(!archive_directory(&path).exists());
+    }
+
+    #[test]
+    fn try_rotate_renames_when_the_process_lock_is_free() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let body = four_october_lines();
+        fs::write(&path, &body).unwrap();
+        try_maybe_rotate_with_cap(&path, 1).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), body);
+        assert!(archive_directory(&path).join("2026-10.jsonl.gz").is_file());
+    }
+
+    #[test]
+    fn try_rotate_returns_busy_immediately_while_process_lock_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let body = four_october_lines();
+        fs::write(&path, &body).unwrap();
+        let _hold = crate::live_file::hold_process_lock(&path);
+        let started = Instant::now();
+        let err = try_maybe_rotate_with_cap(&path, 1).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "try path waited {elapsed:?}"
+        );
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(err.message, "live ledger is busy");
+        assert!(err.source.is_none());
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(
+            !archive_directory(&path).exists(),
+            "a busy try must not rename the live file"
+        );
+        assert!(!pending_directory(&path).exists());
+    }
+
+    #[test]
+    fn missing_ledger_does_not_create_the_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        maybe_rotate_with_cap(&path, 1).unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.is_empty());
+        assert!(!archive_directory(&path).exists());
+    }
+
+    #[test]
+    fn file_at_the_cap_does_not_create_the_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let body = b"one\ntwo\n";
+        fs::write(&path, body).unwrap();
+        maybe_rotate_with_cap(&path, body.len() as u64).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(!dir.path().join(".ledger.jsonl.vyane-lock").exists());
+        assert!(!archive_directory(&path).exists());
+        assert!(!pending_directory(&path).exists());
+    }
+
+    #[test]
+    fn single_record_over_the_cap_locks_without_rotating() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let body = b"only-one\n";
+        fs::write(&path, body).unwrap();
+        maybe_rotate_with_cap(&path, 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(dir.path().join(".ledger.jsonl.vyane-lock").is_file());
+        assert!(!archive_directory(&path).exists());
+        assert!(!pending_directory(&path).exists());
+    }
+
+    #[test]
+    fn pending_recovery_locks_when_the_live_file_is_under_the_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let body = four_october_lines();
+        fs::write(&path, &body).unwrap();
+        let plan = plan_archive(&body).unwrap();
+        let pending = create_pending(&path, &plan.prefix, &plan.segments).unwrap();
+        commit_pending(&pending, 0o644).unwrap();
+        maybe_rotate_with_cap(&path, u64::MAX).unwrap();
+        assert!(!pending_directory(&path).exists());
+        assert_eq!(fs::read(&path).unwrap(), body[plan.prefix.len()..]);
+        assert!(dir.path().join(".ledger.jsonl.vyane-lock").is_file());
+        assert!(archive_directory(&path).join("2026-10.jsonl.gz").is_file());
     }
 
     #[test]

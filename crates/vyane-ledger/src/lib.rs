@@ -42,6 +42,7 @@ pub mod event;
 pub mod feedback;
 pub mod history_archive;
 pub mod jsonl;
+mod live_file;
 pub mod pricing_source;
 pub mod session;
 

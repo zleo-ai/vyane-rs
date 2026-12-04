@@ -4,14 +4,21 @@
 //! append:
 //!
 //! 1. serializes the record to one line terminated by `\n`,
-//! 2. takes an **advisory exclusive file lock** (`fs4`) so concurrent writers —
-//!    including other processes — serialize, and
-//! 3. writes the whole line with a single `write_all` under that lock.
+//! 2. takes the shared in-process mutex and the exclusive `fs4` lock on the
+//!    sidecar file beside the live ledger,
+//! 3. takes an **advisory exclusive file lock** (`fs4`) on the data file so a
+//!    binary that has not upgraded yet still excludes this writer during the
+//!    single-version window,
+//! 4. writes one `\n` first when the file is non-empty and does not already
+//!    end in one, so a torn tail cannot stick to the new record, and
+//! 5. writes the whole line with a single `write_all`, closes the data file,
+//!    then releases the sidecar lock.
 //!
-//! The lock is the cross-process guarantee; opening the file in append mode
-//! makes the offset-plus-write atomic at the OS level too, so even a stray
-//! writer that bypassed the lock could not interleave a single line. The
-//! critical section is deliberately tight: lock → write → unlock.
+//! The run ledger append and the monthly rotation share one lock beside the
+//! live file. Opening the data file in append mode makes the offset-plus-write
+//! atomic at the OS level too, so even a stray writer that bypassed the lock
+//! could not interleave a single line. The critical section is deliberately
+//! tight: lock → repair the line boundary → write → close → unlock.
 //!
 //! Durability caveat: appends are **not** fsynced. The guarantee is
 //! consistency against concurrent readers and writers, not durability across
@@ -26,7 +33,7 @@
 //! a race with an in-flight append uses that same path.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -138,29 +145,50 @@ impl JsonlLedger {
             VyaneError::with_source(ErrorKind::Io, "serialize run record for ledger", e)
         })?;
         line.push(b'\n');
-
-        // `append(true)` implies write access and opens with O_APPEND, so every
-        // write lands at EOF atomically at the OS level.
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        // Windows LockFileEx needs generic read or write access. Append-only
-        // access alone cannot acquire the lock; keep append semantics and add
-        // read access only on Windows rather than widening Unix requirements.
-        #[cfg(windows)]
-        options.read(true);
-        let mut file = options.open(path)?;
-
-        // Advisory exclusive lock serializes concurrent writers across threads
-        // and processes. The lock is released when `file` is dropped — at the
-        // end of this scope on the Ok path, or by early `?` return on error —
-        // so the critical section (lock → write → drop) stays tight.
-        file.lock_exclusive()?;
-
-        // Write the entire line in one call so no two writers can interleave a
-        // single record's bytes.
-        file.write_all(&line).and_then(|()| file.flush())?;
-        Ok(())
+        crate::live_file::with_live_lock(path, crate::live_file::LiveLockWait::Block, || {
+            write_record_line(path, &line)
+        })
     }
+}
+
+/// Write one record under the sidecar lock and the data-file flock.
+///
+/// The data file is closed before this returns, which is before the sidecar
+/// lock is released.
+fn write_record_line(path: &Path, line: &[u8]) -> Result<()> {
+    // `append(true)` implies write access and opens with O_APPEND, so every
+    // write lands at EOF. Read access lets us see the last byte and, on
+    // Windows, satisfies LockFileEx (append-only access cannot take that lock).
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    let mut file = options.open(path)?;
+
+    // Keep the advisory exclusive flock on the data file so a binary that has
+    // not taken the sidecar lock yet still excludes this writer during the
+    // single-version window. The run ledger append and the monthly rotation
+    // share one lock beside the live file.
+    file.lock_exclusive()?;
+    if missing_trailing_newline(&mut file)? {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(line).and_then(|()| file.flush())?;
+    drop(file);
+    Ok(())
+}
+
+/// Whether a non-empty file does not end in `\n`.
+///
+/// An empty file is already on a line boundary, so the first record must not
+/// grow a leading blank line.
+fn missing_trailing_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 #[async_trait]
