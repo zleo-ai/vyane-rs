@@ -28,7 +28,8 @@
 //! probe that does not signal, and `SIGSTOP`. They also run the pure Windows
 //! decision tests (which signals can be delivered, how creation flags are
 //! merged, when a failed containment kills a suspended child, and when an
-//! exact kill must spare a reused pid). They do not open a Job Object.
+//! exact kill must spare a reused pid) and the pure post-exit orphan
+//! descendant classifier. They do not open a Job Object.
 //!
 //! The Win32 calls live in [`win`] and are `cfg(windows)`. Windows CI
 //! compiles and runs them. A green Linux run does not certify a live job.
@@ -546,6 +547,42 @@ impl JobObject {
 impl Drop for JobObject {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// What a job still holds after the direct child is observed.
+///
+/// A descendant still counted in the job after the direct child exited;
+/// pure classifier not yet wired into spawn/ACP.
+/// [`JobObject::active_processes`] is not called here and is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrphanDescendantState {
+    /// The direct child has not exited. The active-process count is ignored.
+    StillRunning,
+    /// The direct child has exited and the job still counts `count` processes.
+    OrphanDescendants { count: u32 },
+    /// The direct child has exited and the job counts no active processes.
+    Clear,
+}
+
+/// Classify a job from an already observed exit and an active-process count.
+///
+/// `active_job_processes` matches the count [`JobObject::active_processes`]
+/// returns. A descendant still counted in the job after the direct child
+/// exited; pure classifier not yet wired into spawn/ACP. This function does
+/// not query a job, spawn a process, or call Win32.
+pub fn classify_orphan_descendants(
+    direct_child_exited: bool,
+    active_job_processes: u32,
+) -> OrphanDescendantState {
+    if !direct_child_exited {
+        OrphanDescendantState::StillRunning
+    } else if active_job_processes > 0 {
+        OrphanDescendantState::OrphanDescendants {
+            count: active_job_processes,
+        }
+    } else {
+        OrphanDescendantState::Clear
     }
 }
 

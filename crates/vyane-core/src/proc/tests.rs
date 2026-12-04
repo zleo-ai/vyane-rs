@@ -9,15 +9,16 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::{
-    CTRL_BREAK_EVENT, CTRL_C_EVENT, ExactKill, JobObject, ProcError, SIGINT, SIGKILL, SIGTERM,
-    SpawnKwargs, StdioMode, TREE_KILLED_EXIT_CODE, TrackedProcess, UnsupportedOnWindows,
-    WINDOWS_COMPLETED_TURN_EXIT_CODE, WindowsSignalAction, add_loop_signal_handler,
-    available_signals, boot_id, checked_windows_pid, contain_process, contain_suspended,
-    contained_spawn_kwargs, create_subprocess_exec_contained, exact_kill_decision, filetime_ticks,
-    format_windows_boot_id, job_activity, kill_exact_process, kill_process_tree, pid_running,
-    popen_contained, probe_pid, process_job, remove_loop_signal_handler, running_from_probe,
-    signal_process_tree, terminate_completed_turn, terminate_process_tree, win32_error,
-    windows_process_start_time, windows_signal_action,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, ExactKill, JobObject, OrphanDescendantState, ProcError, SIGINT,
+    SIGKILL, SIGTERM, SpawnKwargs, StdioMode, TREE_KILLED_EXIT_CODE, TrackedProcess,
+    UnsupportedOnWindows, WINDOWS_COMPLETED_TURN_EXIT_CODE, WindowsSignalAction,
+    add_loop_signal_handler, available_signals, boot_id, checked_windows_pid,
+    classify_orphan_descendants, contain_process, contain_suspended, contained_spawn_kwargs,
+    create_subprocess_exec_contained, exact_kill_decision, filetime_ticks, format_windows_boot_id,
+    job_activity, kill_exact_process, kill_process_tree, pid_running, popen_contained, probe_pid,
+    process_job, remove_loop_signal_handler, running_from_probe, signal_process_tree,
+    terminate_completed_turn, terminate_process_tree, win32_error, windows_process_start_time,
+    windows_signal_action,
 };
 
 #[test]
@@ -60,6 +61,35 @@ fn available_signals_drops_unknown_names() {
             vec![SIGINT, 21, CTRL_BREAK_EVENT, CTRL_C_EVENT]
         );
     }
+}
+
+#[test]
+fn orphan_descendants_follow_exit_and_the_active_job_count() {
+    assert_eq!(
+        classify_orphan_descendants(false, 0),
+        OrphanDescendantState::StillRunning
+    );
+    assert_eq!(
+        classify_orphan_descendants(false, 1),
+        OrphanDescendantState::StillRunning
+    );
+    assert_eq!(
+        classify_orphan_descendants(false, 4),
+        OrphanDescendantState::StillRunning
+    );
+    assert_eq!(
+        classify_orphan_descendants(true, 0),
+        OrphanDescendantState::Clear
+    );
+    // One process still counted after the direct child exited is an orphan.
+    assert_eq!(
+        classify_orphan_descendants(true, 1),
+        OrphanDescendantState::OrphanDescendants { count: 1 }
+    );
+    assert_eq!(
+        classify_orphan_descendants(true, 3),
+        OrphanDescendantState::OrphanDescendants { count: 3 }
+    );
 }
 
 #[test]
