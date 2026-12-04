@@ -52,6 +52,127 @@ async fn default_stub_streams_plan_echo_and_tool_call_without_touching_the_workd
 }
 
 #[tokio::test]
+async fn unimplemented_session_methods_are_rejected_without_a_session_or_files()
+-> anyhow::Result<()> {
+    let root = common::private_tempdir();
+    let config = root.path().join("invalid-config.toml");
+    let config_contents = "this is not valid TOML\n";
+    fs::write(&config, config_contents)?;
+    let before = snapshot(root.path())?;
+
+    let mut command = acp_command(root.path(), &config, &[]);
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).await.map(|_| buf)
+    });
+
+    let dialogue = async {
+        let mut stdout = BufReader::new(stdout);
+        send(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": { "name": "acp-fixture", "version": "0" }
+                }
+            }),
+        )
+        .await?;
+        let init = read_message(&mut stdout).await?;
+        assert!(init.get("error").is_none(), "initialize failed: {init}");
+        assert_eq!(init["id"], 1);
+        assert_advertised_capabilities(&init);
+
+        let rejected = [
+            (10, "session/load"),
+            (11, "session/resume"),
+            (12, "session/fork"),
+            (13, "session/set_config_option"),
+        ];
+        for (id, method) in rejected {
+            send(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": {
+                        "sessionId": "not-created",
+                        "cwd": "/work",
+                        "mcpServers": []
+                    }
+                }),
+            )
+            .await?;
+            let response = read_message(&mut stdout).await?;
+            assert_eq!(response["id"], json!(id), "{method}: {response}");
+            assert!(
+                response.get("method").is_none(),
+                "{method} emitted a notification: {response}"
+            );
+            assert!(response.get("result").is_none(), "{method}: {response}");
+            assert!(
+                response.pointer("/result/sessionId").is_none(),
+                "{method} created a session: {response}"
+            );
+            assert_eq!(response["error"]["code"], -32601, "{method}: {response}");
+            assert_eq!(response["error"]["message"], "method not found");
+        }
+
+        send(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "not-created",
+                    "prompt": [{ "type": "text", "text": "no session" }]
+                }
+            }),
+        )
+        .await?;
+        let prompt = read_message(&mut stdout).await?;
+        assert_eq!(prompt["id"], 20);
+        assert_eq!(prompt["error"]["code"], -32602, "{prompt}");
+        assert_eq!(prompt["error"]["message"], "unknown session");
+
+        drop(stdin);
+        let mut extra = String::new();
+        stdout.read_to_string(&mut extra).await?;
+        assert!(
+            extra.trim().is_empty(),
+            "unexpected stdout after the rejections: {extra:?}"
+        );
+        anyhow::Ok(())
+    };
+
+    let dialogue = tokio::time::timeout(Duration::from_secs(10), dialogue).await;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let stderr = stderr_task.await.expect("stderr task")?;
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let status = status.expect("child wait timed out").expect("child wait");
+    dialogue
+        .expect("ACP dialogue timed out")
+        .expect("ACP dialogue");
+    assert!(status.success(), "exit {status}, stderr {stderr}");
+    assert_eq!(status.code(), Some(0));
+    assert!(stderr.is_empty(), "stderr {stderr}");
+    assert_eq!(fs::read_to_string(&config)?, config_contents);
+    let after = snapshot(root.path())?;
+    assert_eq!(before, after, "working directory gained or changed files");
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_stub_flag_streams_the_same_canned_turn() -> anyhow::Result<()> {
     let root = common::private_tempdir();
     let config = root.path().join("invalid-config.toml");
@@ -151,6 +272,27 @@ fn native_flag_is_rejected_before_the_shell_starts() {
     );
 }
 
+fn assert_advertised_capabilities(init: &Value) {
+    let caps = &init["result"]["agentCapabilities"];
+    assert_eq!(caps["loadSession"], false);
+    assert_eq!(
+        caps["promptCapabilities"],
+        json!({ "image": false, "audio": false, "embeddedContext": false })
+    );
+    let session = &caps["sessionCapabilities"];
+    assert_eq!(session, &json!({}));
+    for key in ["resume", "fork", "close", "delete"] {
+        assert!(
+            session.get(key).is_none_or(Value::is_null),
+            "{key} advertises support"
+        );
+    }
+    assert_eq!(
+        caps["mcpCapabilities"],
+        json!({ "http": false, "sse": false })
+    );
+}
+
 fn assert_canned_turn(updates: &[Value], done: &Value, prompt: &str) {
     assert_eq!(updates.len(), 7, "frames: {updates:?}");
     assert!(updates.iter().all(|frame| frame.get("id").is_none()));
@@ -215,17 +357,7 @@ fn assert_canned_turn(updates: &[Value], done: &Value, prompt: &str) {
     assert_eq!(done["result"]["stopReason"], "end_turn");
 }
 
-/// Run one initialize + session/new + prompt dialogue.
-///
-/// When `cancel` is set, its `sessionId` placeholder is replaced and the
-/// notification is written after the first streamed frame.
-async fn dialogue(
-    root: &Path,
-    config: &Path,
-    acp_args: &[&str],
-    prompt: &str,
-    cancel: Option<Value>,
-) -> anyhow::Result<(Vec<Value>, Value, String, std::process::ExitStatus)> {
+fn acp_command(root: &Path, config: &Path, acp_args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vyane"));
     command
         .env_clear()
@@ -248,7 +380,21 @@ async fn dialogue(
     if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile_file);
     }
-    let mut child = command.spawn()?;
+    command
+}
+
+/// Run one initialize + session/new + prompt dialogue.
+///
+/// When `cancel` is set, its `sessionId` placeholder is replaced and the
+/// notification is written after the first streamed frame.
+async fn dialogue(
+    root: &Path,
+    config: &Path,
+    acp_args: &[&str],
+    prompt: &str,
+    cancel: Option<Value>,
+) -> anyhow::Result<(Vec<Value>, Value, String, std::process::ExitStatus)> {
+    let mut child = acp_command(root, config, acp_args).spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -282,11 +428,7 @@ async fn dialogue(
             init["result"]["agentInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
-        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], false);
-        assert_eq!(
-            init["result"]["agentCapabilities"]["promptCapabilities"],
-            json!({ "image": false, "audio": false, "embeddedContext": false })
-        );
+        assert_advertised_capabilities(&init);
         assert_eq!(init["result"]["authMethods"], json!([]));
 
         let cwd = root.to_string_lossy().into_owned();

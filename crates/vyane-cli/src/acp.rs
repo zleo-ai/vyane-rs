@@ -4,7 +4,11 @@
 //! answers `initialize`, remembers `session/new` only in this process, and
 //! streams one canned `session/prompt` turn: a plan, framed echo chunks, and
 //! a demo tool call. `session/cancel` during that turn stops it. Closing
-//! stdin ends the process with status 0.
+//! stdin ends the process with status 0. `initialize` leaves
+//! `sessionCapabilities` empty: omitted fields do not advertise support.
+//! `session/load`, `session/resume`, `session/fork`, and
+//! `session/set_config_option` are not implemented. Each request is method
+//! not found and does not create a session.
 //!
 //! `--stub` selects this same stub and is the default. This module does not
 //! load configuration, read credentials, dispatch a target, call a model,
@@ -551,6 +555,8 @@ fn step(shell: &mut Shell, line: &str) -> Step {
             },
             Err(fail) => Step::Messages(vec![fail.response(id)]),
         },
+        // Includes session/load, session/resume, session/fork, and
+        // session/set_config_option. Do not create a session or start a turn.
         _ => Step::Messages(vec![Fail::not_found().response(id)]),
     }
 }
@@ -589,7 +595,12 @@ fn initialize_result() -> Value {
                 "image": false,
                 "audio": false,
                 "embeddedContext": false
-            }
+            },
+            "mcpCapabilities": {
+                "http": false,
+                "sse": false
+            },
+            "sessionCapabilities": {}
         },
         "authMethods": [],
         "agentInfo": {
@@ -918,6 +929,18 @@ mod tests {
             response[0]["result"]["agentCapabilities"]["loadSession"],
             false
         );
+        let session = &response[0]["result"]["agentCapabilities"]["sessionCapabilities"];
+        assert_eq!(session, &json!({}));
+        for key in ["resume", "fork", "close", "delete"] {
+            assert!(
+                session.get(key).is_none_or(serde_json::Value::is_null),
+                "{key} advertises support"
+            );
+        }
+        assert_eq!(
+            response[0]["result"]["agentCapabilities"]["mcpCapabilities"],
+            json!({ "http": false, "sse": false })
+        );
         assert_eq!(response[0]["result"]["authMethods"], json!([]));
         assert!(response[0].get("error").is_none());
 
@@ -1091,6 +1114,68 @@ mod tests {
         );
         assert_eq!(unknown[0]["error"]["code"], -32602);
         assert_eq!(unknown[0]["error"]["message"], "unknown session");
+    }
+
+    #[test]
+    fn unimplemented_session_methods_do_not_create_a_session() {
+        let mut shell = shell();
+        let early = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/resume",
+                "params": { "sessionId": "not-created" }
+            }),
+        );
+        assert_eq!(early[0]["error"]["code"], -32601);
+        assert_eq!(early[0]["error"]["message"], "method not found");
+        assert!(early[0].get("result").is_none());
+        assert!(!shell.initialized);
+        assert!(shell.sessions.is_empty());
+
+        initialize(&mut shell);
+        for (id, method) in [
+            (11, "session/load"),
+            (12, "session/resume"),
+            (13, "session/fork"),
+            (14, "session/set_config_option"),
+        ] {
+            let response = messages(
+                &mut shell,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": {
+                        "sessionId": "not-created",
+                        "cwd": "/work",
+                        "mcpServers": []
+                    }
+                }),
+            );
+            assert_eq!(response.len(), 1, "{method}: {response:?}");
+            assert_eq!(response[0]["id"], json!(id));
+            assert!(response[0].get("result").is_none(), "{method}");
+            assert_eq!(response[0]["error"]["code"], -32601, "{method}");
+            assert_eq!(response[0]["error"]["message"], "method not found");
+        }
+        assert!(shell.sessions.is_empty());
+
+        let prompt = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "not-created",
+                    "prompt": [{ "type": "text", "text": "no session" }]
+                }
+            }),
+        );
+        assert_eq!(prompt[0]["error"]["code"], -32602);
+        assert_eq!(prompt[0]["error"]["message"], "unknown session");
     }
 
     #[test]
