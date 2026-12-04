@@ -31,6 +31,13 @@
 //!   at process spawn would make argv and runtime behavior disagree.
 //! * `--ask-for-approval never` keeps non-interactive runs headless without
 //!   granting more filesystem access than the selected sandbox.
+//! * The prompt is one positional argument after `--`. When the working
+//!   directory has project instructions, that argument is a bounded
+//!   `AGENTS.md` preamble followed by the task text. Codex also reads
+//!   `AGENTS.md` up to the git root, so the instructions can appear twice,
+//!   and each resume turn includes the preamble again. On Windows an
+//!   unwrappable batch shim refuses the preamble because it contains
+//!   newlines.
 //! * Custom endpoint: defined **inline** via `-c model_providers.<name>.*`
 //!   config overrides (base URL / wire API / key-env name) plus
 //!   `-c model_provider=<name>` to select it — never by writing the user's
@@ -256,8 +263,13 @@ fn build_argv_scoped(
     }
 
     // `--` guards a prompt that begins with `-` from being parsed as a flag.
+    // The preamble stays in the same positional: `codex exec` rejects a
+    // second prompt argument.
     args.push("--".into());
-    args.push(job.prompt.clone());
+    args.push(crate::agents_md::compose_prompt_with_agents_md(
+        &job.prompt,
+        job.workdir.as_deref(),
+    ));
 
     Ok(args)
 }
