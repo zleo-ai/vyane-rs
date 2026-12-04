@@ -21,6 +21,7 @@ mod daemon_agent;
 mod daemon_client;
 mod daemon_goal;
 mod daemon_workflow;
+mod dispatch_events;
 mod export;
 mod factory;
 mod goal;

@@ -352,8 +352,17 @@ fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
     } else {
         return None;
     };
-    eprintln!("{}", crate::output::format_config_error_line(message));
+    report_input_error(args.events.is_some(), message);
     Some(ExitCode::from(2))
+}
+
+/// Report an input-phase failure on stderr and, in events mode, as the
+/// terminal `error` event on stdout. Callers exit 2.
+fn report_input_error(events: bool, message: &str) {
+    eprintln!("{}", crate::output::format_config_error_line(message));
+    if events {
+        crate::dispatch_events::emit_error(message, 2);
+    }
 }
 
 fn explicit_harness_failover_rejected(args: &DispatchArgs, chain: &[BoundTarget]) -> bool {
@@ -372,7 +381,7 @@ async fn run_explicit_harness_dispatch(
     loaded: LoadedConfig,
     task: TaskSpec,
     chain: Vec<BoundTarget>,
-    json: bool,
+    mode: DispatchOutputMode,
 ) -> Result<ExitCode> {
     let harness_sandbox_ceiling = loaded
         .config
@@ -392,21 +401,72 @@ async fn run_explicit_harness_dispatch(
     )
     .with_harness_sandbox_ceiling(harness_sandbox_ceiling)
     .with_model_rates(model_rates);
+    let prepared = explicit_dispatcher.prepare(&task, chain.clone())?;
+    if mode == DispatchOutputMode::Events {
+        emit_dispatch_start(&task, &prepared, &chain);
+    }
     let outcome = explicit_dispatcher
-        .dispatch(&task, chain, cancellation_token())
+        .dispatch_prepared(&task, prepared, cancellation_token())
         .await?;
-    finish_foreground_dispatch(json, outcome)
+    finish_foreground_dispatch(mode, outcome)
+}
+
+/// How a foreground dispatch reports its progress and result on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchOutputMode {
+    /// Answer text (and streamed deltas) as plain text.
+    Text,
+    /// One pretty JSON document at the end (`--json`).
+    Json,
+    /// One JSON event per line (`--events ndjson`).
+    Events,
+}
+
+impl DispatchOutputMode {
+    fn from_args(args: &DispatchArgs) -> Self {
+        if args.events.is_some() {
+            Self::Events
+        } else if args.json {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// Emit the `start` event for a prepared run. The first chain target is the
+/// one that runs first; later failover targets appear only in `result`.
+fn emit_dispatch_start(
+    task: &TaskSpec,
+    prepared: &vyane_kernel::PreparedDispatch,
+    chain: &[BoundTarget],
+) {
+    if let Some(first) = chain.first() {
+        crate::dispatch_events::emit_start(crate::dispatch_events::StartEvent {
+            run_id: prepared.execution_id(),
+            first,
+            sandbox: task.sandbox,
+            chain_length: chain.len(),
+        });
+    }
 }
 
 fn finish_foreground_dispatch(
-    json: bool,
+    mode: DispatchOutputMode,
     outcome: vyane_kernel::DispatchOutcome,
 ) -> Result<ExitCode> {
+    if mode == DispatchOutputMode::Events {
+        crate::dispatch_events::emit_outcome(&outcome);
+        return Ok(exit_for_completed_dispatch(
+            outcome.record.status,
+            &outcome.persistence,
+        ));
+    }
     let status = outcome.record.status;
     let persistence = outcome.persistence;
     let output = outcome.output;
 
-    if json {
+    if mode == DispatchOutputMode::Json {
         print_run_json(outcome.record, output, persistence)?;
     } else if let Some(text) = output.as_deref() {
         println!("{text}");
@@ -467,10 +527,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
     let (loaded, plan, task) = match phase {
         Ok(value) => value,
         Err(error) => {
-            eprintln!(
-                "{}",
-                crate::output::format_config_error_line(&format!("{error:#}"))
-            );
+            report_input_error(args.events.is_some(), &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
     };
@@ -518,11 +575,29 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         return spawn_detached_dispatch(config_path, frozen, target_snapshot, prepared);
     }
 
-    let json = args.json;
-    let want_stream = args.stream;
-    let chain = plan.chain;
+    let mode = DispatchOutputMode::from_args(&args);
+    let result = run_foreground_dispatch(loaded, plan.chain, task, &args, mode).await;
+    if mode == DispatchOutputMode::Events
+        && let Err(error) = &result
+    {
+        // No run record exists for this failure, so the terminal event is
+        // `error`. `main` still prints the error on stderr and exits 1.
+        crate::dispatch_events::emit_error(&format!("{error:#}"), 1);
+    }
+    result
+}
+
+async fn run_foreground_dispatch(
+    loaded: LoadedConfig,
+    chain: Vec<BoundTarget>,
+    task: TaskSpec,
+    args: &DispatchArgs,
+    mode: DispatchOutputMode,
+) -> Result<ExitCode> {
+    // Events mode streams whenever the target can, without needing --stream.
+    let want_stream = args.stream || mode == DispatchOutputMode::Events;
     if args.allow_explicit_harness {
-        return run_explicit_harness_dispatch(loaded, task, chain, json).await;
+        return run_explicit_harness_dispatch(loaded, task, chain, mode).await;
     }
     let runtime = Runtime::new(loaded.config, StoragePaths::resolve()?)?;
     // Built once and shared by both the streaming attempt and the
@@ -536,35 +611,50 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
             Some(bound) => {
                 let bound = bound.clone();
                 let prepared = runtime.dispatcher.prepare(&task, chain.clone())?;
-                match run_dispatch_streaming(&runtime, &task, &prepared, json, cancel.clone())
+                if mode == DispatchOutputMode::Events {
+                    emit_dispatch_start(&task, &prepared, &chain);
+                }
+                match run_dispatch_streaming(&runtime, &task, &prepared, mode, cancel.clone())
                     .await?
                 {
                     Some(code) => return Ok(code),
                     // `Unsupported` from the client itself: fall through to
                     // the non-streaming path with the same prepared identity.
                     None => {
-                        eprintln!(
-                            "{}",
-                            crate::output::format_stream_unsupported_fallback_line(&bound.target)
-                        );
+                        if args.stream {
+                            eprintln!(
+                                "{}",
+                                crate::output::format_stream_unsupported_fallback_line(
+                                    &bound.target
+                                )
+                            );
+                        }
                         stream_fallback = Some(prepared);
                     }
                 }
             }
-            None => eprintln!("{}", crate::output::format_stream_not_applicable_line()),
+            None if args.stream => {
+                eprintln!("{}", crate::output::format_stream_not_applicable_line());
+            }
+            None => {}
         }
     }
 
-    let outcome = match stream_fallback {
-        Some(prepared) => {
-            runtime
-                .dispatcher
-                .dispatch_prepared(&task, prepared, cancel)
-                .await?
+    let prepared = match stream_fallback {
+        Some(prepared) => prepared,
+        None => {
+            let prepared = runtime.dispatcher.prepare(&task, chain.clone())?;
+            if mode == DispatchOutputMode::Events {
+                emit_dispatch_start(&task, &prepared, &chain);
+            }
+            prepared
         }
-        None => runtime.dispatcher.dispatch(&task, chain, cancel).await?,
     };
-    finish_foreground_dispatch(json, outcome)
+    let outcome = runtime
+        .dispatcher
+        .dispatch_prepared(&task, prepared, cancel)
+        .await?;
+    finish_foreground_dispatch(mode, outcome)
 }
 
 /// The chain qualifies for `--stream` when it is one direct-HTTP or CLI-harness
@@ -601,36 +691,43 @@ async fn run_dispatch_streaming(
     runtime: &Runtime,
     task: &TaskSpec,
     prepared: &vyane_kernel::PreparedDispatch,
-    json: bool,
+    mode: DispatchOutputMode,
     cancel: CancellationToken,
 ) -> Result<Option<ExitCode>> {
+    let json = mode != DispatchOutputMode::Text;
     let outcome = runtime
         .dispatcher
-        .dispatch_stream_prepared(task, prepared, cancel, move |event| match event {
-            vyane_kernel::StreamDispatchEvent::Delta(delta) => {
-                if !json {
-                    print!("{delta}");
-                    let _ = std::io::stdout().flush();
+        .dispatch_stream_prepared(task, prepared, cancel, move |event| {
+            if mode == DispatchOutputMode::Events {
+                crate::dispatch_events::emit_stream_event(&event);
+                return;
+            }
+            match event {
+                vyane_kernel::StreamDispatchEvent::Delta(delta) => {
+                    if !json {
+                        print!("{delta}");
+                        let _ = std::io::stdout().flush();
+                    }
                 }
-            }
-            vyane_kernel::StreamDispatchEvent::ReasoningDelta(_) => {
-                // Reasoning deltas are not printed to stdout.
-            }
-            vyane_kernel::StreamDispatchEvent::ToolUse { name, summary } => {
-                if !json {
-                    eprintln!(
-                        "{}",
-                        crate::output::format_stream_tool_use_line(&name, &summary)
-                    );
-                    // Progress: tool has been admitted to the stream path.
-                    // Terminal ask/deny/error statuses use the same pure line
-                    // with other ToolInvocationStatus tokens (WP-266/WP-267).
-                    eprintln!(
-                        "{}",
-                        crate::output::format_tool_invocation_status_line(
-                            vyane_harness::native::ToolInvocationStatus::Executed
-                        )
-                    );
+                vyane_kernel::StreamDispatchEvent::ReasoningDelta(_) => {
+                    // Reasoning deltas are not printed to stdout.
+                }
+                vyane_kernel::StreamDispatchEvent::ToolUse { name, summary } => {
+                    if !json {
+                        eprintln!(
+                            "{}",
+                            crate::output::format_stream_tool_use_line(&name, &summary)
+                        );
+                        // Progress: tool has been admitted to the stream path.
+                        // Terminal ask/deny/error statuses use the same pure line
+                        // with other ToolInvocationStatus tokens (WP-266/WP-267).
+                        eprintln!(
+                            "{}",
+                            crate::output::format_tool_invocation_status_line(
+                                vyane_harness::native::ToolInvocationStatus::Executed
+                            )
+                        );
+                    }
                 }
             }
         })
@@ -640,6 +737,13 @@ async fn run_dispatch_streaming(
         None => {
             // Client declined streaming — caller falls back to non-streaming.
             Ok(None)
+        }
+        Some(outcome) if mode == DispatchOutputMode::Events => {
+            crate::dispatch_events::emit_outcome(&outcome);
+            Ok(Some(exit_for_completed_dispatch(
+                outcome.record.status,
+                &outcome.persistence,
+            )))
         }
         Some(outcome) => {
             if !json {
