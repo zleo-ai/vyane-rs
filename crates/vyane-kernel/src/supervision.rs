@@ -2,9 +2,11 @@
 //!
 //! This module ports the pure policy resolution, liveness state machine,
 //! termination verdict evaluation, progress formatting, and activity-floor
-//! checks for supervised worker runs. It keeps `vyane-kernel` pure and
-//! runtime-free: all time-dependent functions take explicit monotonic/wall
-//! clock timestamps, and no OS process inspection or sleeping happens here.
+//! checks for supervised worker runs. It also provides
+//! [`decide_warm_session_idle`], a pure warm-session idle recycle decision.
+//! It keeps `vyane-kernel` pure and runtime-free: all time-dependent functions
+//! take explicit monotonic/wall clock timestamps, and no OS process inspection
+//! or sleeping happens here.
 //!
 //! Reuses [`RULE_IDLE`], [`RULE_MAX_RUNTIME`], [`RULE_WALL`], [`RULE_FATAL`],
 //! [`crate::retry_policy::FATAL_ERROR_CLASSES`],
@@ -12,6 +14,8 @@
 //! [`crate::retry_policy::is_fatal_error_class`] from [`crate::retry_policy`].
 //!
 //! This module is unwired: [`crate::Dispatcher::dispatch`] does not call it.
+//! [`decide_warm_session_idle`] is not yet wired into the default
+//! [`crate::Dispatcher::dispatch`].
 
 use std::collections::BTreeMap;
 
@@ -845,6 +849,71 @@ pub fn is_activity_above_floor(
         window_s,
         io_available,
     )
+}
+
+/// Whether a warm session should stay, wait for an in-flight tool, or be recycled.
+///
+/// Produced by [`decide_warm_session_idle`]. This policy helper is not yet
+/// wired into the default [`crate::Dispatcher::dispatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmSessionIdleDecision {
+    /// Elapsed idle time is still inside the budget.
+    Keep,
+    /// The idle budget is exhausted and no tool call or turn is in flight.
+    Recycle,
+    /// The idle budget is exhausted, but a tool call or turn is still in flight.
+    HoldForTool,
+}
+
+/// Rejected warm-session idle budget.
+///
+/// Zero, negative, `NaN`, and infinite budgets are configuration errors.
+/// They are not decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum WarmSessionIdleBudgetError {
+    /// The budget was zero, negative, `NaN`, or infinite.
+    #[error("idle budget must be a finite number of milliseconds greater than zero")]
+    InvalidBudget,
+}
+
+/// Decide whether a warm session may be recycled after sitting idle.
+///
+/// `last_activity_ms` and `now_ms` are explicit monotonic timestamps in
+/// milliseconds. When `now_ms` is earlier than `last_activity_ms`, elapsed
+/// time saturates to zero, which decides [`WarmSessionIdleDecision::Keep`]
+/// for any valid budget.
+///
+/// `idle_budget_ms` must be finite and strictly greater than zero. Zero,
+/// negative, `NaN`, and infinite values return
+/// [`WarmSessionIdleBudgetError::InvalidBudget`] before any idle comparison.
+///
+/// For a valid budget the decision is:
+/// - elapsed < budget -> [`WarmSessionIdleDecision::Keep`]
+/// - elapsed >= budget and `has_pending_tool` -> [`WarmSessionIdleDecision::HoldForTool`]
+/// - elapsed >= budget and no pending tool -> [`WarmSessionIdleDecision::Recycle`]
+///
+/// This policy helper is not yet wired into the default
+/// [`crate::Dispatcher::dispatch`].
+pub fn decide_warm_session_idle(
+    last_activity_ms: u64,
+    now_ms: u64,
+    has_pending_tool: bool,
+    idle_budget_ms: f64,
+) -> Result<WarmSessionIdleDecision, WarmSessionIdleBudgetError> {
+    if !idle_budget_ms.is_finite() || idle_budget_ms <= 0.0 {
+        return Err(WarmSessionIdleBudgetError::InvalidBudget);
+    }
+    let elapsed = now_ms.saturating_sub(last_activity_ms) as f64;
+    let budget = idle_budget_ms;
+    if elapsed >= budget {
+        if has_pending_tool {
+            Ok(WarmSessionIdleDecision::HoldForTool)
+        } else {
+            Ok(WarmSessionIdleDecision::Recycle)
+        }
+    } else {
+        Ok(WarmSessionIdleDecision::Keep)
+    }
 }
 
 fn round_decimals(value: f64, decimals: u32) -> f64 {
