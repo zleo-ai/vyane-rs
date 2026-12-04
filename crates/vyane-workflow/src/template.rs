@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{WorkflowError, WorkflowResult};
 use crate::journal::JournalStep;
+use crate::plan::WORKFLOW_PLAN_MAX_PROMPT_BYTES;
 
 #[derive(Debug, Clone)]
 pub struct RenderedStepOutputs {
@@ -129,6 +130,12 @@ pub(crate) fn render_template_inner(
         rest = &rest[2 + end + 2..];
     }
     out.push_str(rest);
+    // a rendered workflow prompt cannot exceed the existing plan prompt budget
+    if out.len() > WORKFLOW_PLAN_MAX_PROMPT_BYTES {
+        return Err(WorkflowError::validation(vec![format!(
+            "rendered workflow prompt exceeds {WORKFLOW_PLAN_MAX_PROMPT_BYTES} bytes"
+        )]));
+    }
     Ok(out)
 }
 
