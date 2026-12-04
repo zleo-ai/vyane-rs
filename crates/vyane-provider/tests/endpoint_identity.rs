@@ -118,7 +118,15 @@ fn every_single_coordinate_can_trigger_endpoint_identity_changed() {
     let base = full_identity();
     for field in ENDPOINT_IDENTITY_FIELDS {
         let mut override_map = BTreeMap::new();
-        override_map.insert((*field).to_owned(), format!("changed-{field}"));
+        // `api_key_env` keeps only an environment-variable name. The shared
+        // `changed-{field}` placeholder contains `-` and normalizes to empty,
+        // which would not count as a change.
+        let value = if *field == "api_key_env" {
+            "CHANGED_API_KEY_ENV".to_owned()
+        } else {
+            format!("changed-{field}")
+        };
+        override_map.insert((*field).to_owned(), value);
         let override_id = EndpointIdentity::from_map(&override_map);
         assert!(
             endpoint_identity_changed(&base, &override_id),
