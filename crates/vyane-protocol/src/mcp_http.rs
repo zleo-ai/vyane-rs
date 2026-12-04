@@ -1,0 +1,645 @@
+//! Loopback HTTP client for the Model Context Protocol JSON-RPC methods
+//! `initialize`, `tools/list`, and `tools/call`.
+//!
+//! Construction rejects every non-loopback endpoint, `https`, embedded
+//! credentials, an empty bearer token, and a zero timeout before a socket is
+//! opened. The client disables proxies and redirects, does not send an
+//! `Origin` header, and stops reading a response body once it exceeds
+//! [`MAX_MCP_HTTP_RESPONSE_BYTES`].
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::{Value, json};
+use url::Url;
+use vyane_core::Secret;
+
+/// Largest response body this client will buffer, in bytes.
+pub const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 200_000;
+
+/// Protocol version offered in `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+const MAX_ENDPOINT_BYTES: usize = 2048;
+const MAX_BEARER_BYTES: usize = 4096;
+const MAX_TOOL_NAME_BYTES: usize = 1024;
+
+/// Failure from the loopback MCP HTTP client.
+///
+/// `Display` and `Debug` describe the failure class only. They do not include
+/// the bearer token, response bodies, or JSON-RPC error messages.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpHttpError {
+    #[error("invalid loopback MCP HTTP endpoint")]
+    InvalidEndpoint,
+    #[error("MCP HTTP endpoint is not a loopback HTTP URL")]
+    EndpointNotLoopback,
+    #[error("MCP HTTP bearer token is empty")]
+    EmptyBearerToken,
+    #[error("MCP HTTP bearer token is not usable")]
+    InvalidBearerToken,
+    #[error("MCP HTTP timeout must be non-zero")]
+    ZeroTimeout,
+    #[error("MCP HTTP request timed out")]
+    Timeout,
+    #[error("MCP HTTP transport failed")]
+    Transport,
+    #[error("MCP HTTP response exceeds the byte limit")]
+    ResponseTooLarge,
+    #[error("MCP HTTP server returned status {status}")]
+    HttpStatus { status: u16 },
+    #[error("MCP HTTP response was not a JSON-RPC result")]
+    Protocol,
+    #[error("MCP HTTP JSON-RPC error {code}")]
+    JsonRpc { code: i64 },
+    #[error("MCP HTTP client is not initialized")]
+    NotInitialized,
+    #[error("MCP HTTP tool arguments are invalid")]
+    InvalidArguments,
+}
+
+impl fmt::Debug for McpHttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_string())
+    }
+}
+
+/// Server identity returned by a successful `initialize`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpServerInfo {
+    pub protocol_version: String,
+    pub capabilities: Value,
+    pub server_name: String,
+    pub server_version: String,
+    pub instructions: Option<String>,
+}
+
+/// One tool from `tools/list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpTool {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+}
+
+/// Page returned by `tools/list`.
+///
+/// `next_cursor` is the server's cursor when another page exists. This client
+/// does not follow it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolList {
+    pub tools: Vec<McpTool>,
+    pub next_cursor: Option<String>,
+}
+
+/// Result payload from `tools/call`.
+///
+/// A tool-level failure is `is_error: true` and still returns `Ok`. Transport
+/// and protocol failures are [`McpHttpError`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolCallResult {
+    pub content: Vec<Value>,
+    pub is_error: bool,
+    pub structured_content: Option<Value>,
+}
+
+struct State {
+    next_id: u64,
+    session_id: Option<String>,
+    protocol_version: String,
+    initialized: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            session_id: None,
+            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            initialized: false,
+        }
+    }
+
+    fn allocate_id(&mut self) -> Result<u64, McpHttpError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or(McpHttpError::Protocol)?;
+        Ok(id)
+    }
+}
+
+struct RpcSuccess {
+    result: Value,
+    session_id: Option<String>,
+}
+
+/// JSON-RPC client for one loopback MCP HTTP endpoint.
+pub struct McpHttpClient {
+    endpoint: Url,
+    bearer: Secret,
+    timeout: Duration,
+    http: reqwest::Client,
+    state: tokio::sync::Mutex<State>,
+}
+
+impl fmt::Debug for McpHttpClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpHttpClient")
+            .field("endpoint", &endpoint_for_debug(&self.endpoint))
+            .field("timeout", &self.timeout)
+            .field("bearer_token", &"***")
+            .finish()
+    }
+}
+
+impl McpHttpClient {
+    /// Validate the endpoint, token, and timeout, then build a client.
+    ///
+    /// This function does not open a socket.
+    pub fn new(
+        endpoint: &str,
+        bearer_token: &str,
+        timeout: Duration,
+    ) -> Result<Self, McpHttpError> {
+        if timeout.is_zero() {
+            return Err(McpHttpError::ZeroTimeout);
+        }
+        validate_bearer(bearer_token)?;
+        let endpoint = validate_endpoint(endpoint)?;
+        let http = build_http_client(&endpoint, timeout)?;
+        Ok(Self {
+            endpoint,
+            bearer: Secret::new(bearer_token),
+            timeout,
+            http,
+            state: tokio::sync::Mutex::new(State::new()),
+        })
+    }
+
+    /// Perform MCP `initialize`, then send `notifications/initialized`.
+    pub async fn initialize(&self) -> Result<McpServerInfo, McpHttpError> {
+        let mut state = self.state.lock().await;
+        let params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "vyane-protocol",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        });
+        let rpc = self.post_request(&mut state, "initialize", &params).await?;
+        let info = parse_server_info(&rpc.result)?;
+        self.post_notification(
+            "notifications/initialized",
+            &json!({}),
+            rpc.session_id.as_deref(),
+            &info.protocol_version,
+        )
+        .await?;
+        state.session_id = rpc.session_id;
+        state.protocol_version = info.protocol_version.clone();
+        state.initialized = true;
+        Ok(info)
+    }
+
+    /// Perform MCP `tools/list` after a successful [`Self::initialize`].
+    pub async fn list_tools(&self) -> Result<McpToolList, McpHttpError> {
+        let mut state = self.state.lock().await;
+        if !state.initialized {
+            return Err(McpHttpError::NotInitialized);
+        }
+        let rpc = self
+            .post_request(&mut state, "tools/list", &json!({}))
+            .await?;
+        parse_tool_list(&rpc.result)
+    }
+
+    /// Perform MCP `tools/call` after a successful [`Self::initialize`].
+    ///
+    /// `arguments` must be a JSON object. An empty tool name is rejected
+    /// before a request is sent.
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolCallResult, McpHttpError> {
+        let mut state = self.state.lock().await;
+        if !state.initialized {
+            return Err(McpHttpError::NotInitialized);
+        }
+        if name.trim().is_empty() || name.len() > MAX_TOOL_NAME_BYTES || !arguments.is_object() {
+            return Err(McpHttpError::InvalidArguments);
+        }
+        let params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        let rpc = self.post_request(&mut state, "tools/call", &params).await?;
+        parse_tool_call(&rpc.result)
+    }
+
+    async fn post_request(
+        &self,
+        state: &mut State,
+        method: &str,
+        params: &Value,
+    ) -> Result<RpcSuccess, McpHttpError> {
+        let id = state.allocate_id()?;
+        let session_id = state.session_id.clone();
+        let protocol_version = state.protocol_version.clone();
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|_| McpHttpError::Protocol)?;
+        let response = self
+            .send(&body, session_id.as_deref(), &protocol_version)
+            .await?;
+        let session_from_response = session_id_from(&response)?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(McpHttpError::HttpStatus {
+                status: status.as_u16(),
+            });
+        }
+        let content_type = content_type_of(&response);
+        let bytes = read_capped_body(response).await?;
+        let payload = decode_payload(&content_type, &bytes)?;
+        let result = match_result(&payload, id)?;
+        Ok(RpcSuccess {
+            result,
+            session_id: session_from_response,
+        })
+    }
+
+    async fn post_notification(
+        &self,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+        protocol_version: &str,
+    ) -> Result<(), McpHttpError> {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|_| McpHttpError::Protocol)?;
+        let response = self.send(&body, session_id, protocol_version).await?;
+        let status = response.status();
+        if !matches!(
+            status,
+            StatusCode::OK | StatusCode::ACCEPTED | StatusCode::NO_CONTENT
+        ) {
+            return Err(McpHttpError::HttpStatus {
+                status: status.as_u16(),
+            });
+        }
+        let bytes = read_capped_body(response).await?;
+        if status == StatusCode::NO_CONTENT && !bytes.is_empty() {
+            return Err(McpHttpError::Protocol);
+        }
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        body: &[u8],
+        session_id: Option<&str>,
+        protocol_version: &str,
+    ) -> Result<reqwest::Response, McpHttpError> {
+        // Re-check the stored URL immediately before the socket is used.
+        validate_endpoint(self.endpoint.as_str())?;
+        if !safe_header_component(protocol_version) {
+            return Err(McpHttpError::Protocol);
+        }
+        let mut request = self
+            .http
+            .post(self.endpoint.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(AUTHORIZATION, authorization_header(&self.bearer)?)
+            .header("MCP-Protocol-Version", protocol_version)
+            .body(body.to_vec());
+        if let Some(session_id) = session_id {
+            if !safe_header_component(session_id) {
+                return Err(McpHttpError::Protocol);
+            }
+            request = request.header("Mcp-Session-Id", session_id);
+        }
+        request.send().await.map_err(map_transport)
+    }
+}
+
+fn authorization_header(secret: &Secret) -> Result<HeaderValue, McpHttpError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+        .map_err(|_| McpHttpError::InvalidBearerToken)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn build_http_client(endpoint: &Url, timeout: Duration) -> Result<reqwest::Client, McpHttpError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        // A proxy would forward the bearer token off the loopback host.
+        .no_proxy()
+        .http1_only()
+        .gzip(false)
+        .retry(reqwest::retry::never());
+    if endpoint.host_str() == Some("localhost") {
+        let port = endpoint
+            .port_or_known_default()
+            .ok_or(McpHttpError::InvalidEndpoint)?;
+        // Pin DNS so `localhost` cannot resolve to a non-loopback address.
+        builder = builder.resolve(
+            "localhost",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        );
+    }
+    builder.build().map_err(|_| McpHttpError::Transport)
+}
+
+fn validate_bearer(token: &str) -> Result<(), McpHttpError> {
+    if token.trim().is_empty() {
+        return Err(McpHttpError::EmptyBearerToken);
+    }
+    let bytes = token.as_bytes();
+    if bytes.len() > MAX_BEARER_BYTES || bytes.iter().any(|byte| !matches!(byte, 0x21..=0x7e)) {
+        return Err(McpHttpError::InvalidBearerToken);
+    }
+    Ok(())
+}
+
+fn validate_endpoint(input: &str) -> Result<Url, McpHttpError> {
+    if input.is_empty() || input.len() > MAX_ENDPOINT_BYTES {
+        return Err(McpHttpError::InvalidEndpoint);
+    }
+    let url = Url::parse(input).map_err(|_| McpHttpError::InvalidEndpoint)?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+        || authority_has_userinfo(input)
+    {
+        return Err(McpHttpError::InvalidEndpoint);
+    }
+    let host = url.host().ok_or(McpHttpError::InvalidEndpoint)?;
+    if !host_is_loopback(host) {
+        return Err(McpHttpError::EndpointNotLoopback);
+    }
+    Ok(url)
+}
+
+/// True only for the loopback hosts this client may dial.
+fn host_is_loopback(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => domain == "localhost",
+        url::Host::Ipv4(ip) => ip == Ipv4Addr::LOCALHOST,
+        url::Host::Ipv6(ip) => ip == Ipv6Addr::LOCALHOST,
+    }
+}
+
+fn authority_has_userinfo(input: &str) -> bool {
+    let Some((_, rest)) = input.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+fn endpoint_for_debug(url: &Url) -> String {
+    let host = match url.host() {
+        Some(url::Host::Ipv6(ip)) => format!("[{ip}]"),
+        Some(host) => host.to_string(),
+        None => String::new(),
+    };
+    match url.port_or_known_default() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
+fn safe_header_component(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=256).contains(&bytes.len())
+        && bytes.iter().all(|byte| {
+            matches!(byte, 0x21..=0x7e) && !matches!(byte, b',' | b';' | b'"' | b'\\' | b'(' | b')')
+        })
+}
+
+fn map_transport(error: reqwest::Error) -> McpHttpError {
+    if error.is_timeout() {
+        McpHttpError::Timeout
+    } else {
+        McpHttpError::Transport
+    }
+}
+
+fn content_type_of(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn session_id_from(response: &reqwest::Response) -> Result<Option<String>, McpHttpError> {
+    let Some(value) = response.headers().get("mcp-session-id") else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|_| McpHttpError::Protocol)?;
+    if !safe_header_component(text) {
+        return Err(McpHttpError::Protocol);
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn response_cap_u64() -> u64 {
+    u64::try_from(MAX_MCP_HTTP_RESPONSE_BYTES).unwrap_or(0)
+}
+
+async fn read_capped_body(response: reqwest::Response) -> Result<Vec<u8>, McpHttpError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > response_cap_u64())
+    {
+        return Err(McpHttpError::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(next) = stream.next().await {
+        let chunk = next.map_err(map_transport)?;
+        if chunk.len() > MAX_MCP_HTTP_RESPONSE_BYTES.saturating_sub(body.len()) {
+            return Err(McpHttpError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn decode_payload(content_type: &str, body: &[u8]) -> Result<Value, McpHttpError> {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json") {
+        return serde_json::from_slice(body).map_err(|_| McpHttpError::Protocol);
+    }
+    if media_type.eq_ignore_ascii_case("text/event-stream") {
+        return first_sse_json(body);
+    }
+    Err(McpHttpError::Protocol)
+}
+
+fn first_sse_json(body: &[u8]) -> Result<Value, McpHttpError> {
+    let text = std::str::from_utf8(body).map_err(|_| McpHttpError::Protocol)?;
+    let mut data_lines: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(value) = take_sse_json(&mut data_lines)? {
+                return Ok(value);
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    take_sse_json(&mut data_lines)?.ok_or(McpHttpError::Protocol)
+}
+
+fn take_sse_json(data_lines: &mut Vec<&str>) -> Result<Option<Value>, McpHttpError> {
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+    let data = data_lines.join("\n");
+    data_lines.clear();
+    if data == "[DONE]" {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&data).map_err(|_| McpHttpError::Protocol)?;
+    if value.get("jsonrpc").is_some() {
+        Ok(Some(value))
+    } else {
+        Ok(None)
+    }
+}
+
+fn match_result(payload: &Value, id: u64) -> Result<Value, McpHttpError> {
+    if payload.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(McpHttpError::Protocol);
+    }
+    if payload.get("id").and_then(Value::as_u64) != Some(id) {
+        return Err(McpHttpError::Protocol);
+    }
+    match (payload.get("result"), payload.get("error")) {
+        (Some(result), None) => Ok(result.clone()),
+        (None, Some(error)) => {
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .ok_or(McpHttpError::Protocol)?;
+            Err(McpHttpError::JsonRpc { code })
+        }
+        _ => Err(McpHttpError::Protocol),
+    }
+}
+
+fn parse_server_info(result: &Value) -> Result<McpServerInfo, McpHttpError> {
+    let protocol_version = required_string(result, "protocolVersion")?;
+    if !safe_header_component(protocol_version) {
+        return Err(McpHttpError::Protocol);
+    }
+    let capabilities = match result.get("capabilities") {
+        Some(value) if value.is_object() => value.clone(),
+        _ => return Err(McpHttpError::Protocol),
+    };
+    let server = result.get("serverInfo").ok_or(McpHttpError::Protocol)?;
+    let server_name = required_string(server, "name")?;
+    let server_version = required_string(server, "version")?;
+    if server_name.is_empty() || server_version.is_empty() {
+        return Err(McpHttpError::Protocol);
+    }
+    let instructions = optional_string(result, "instructions")?;
+    Ok(McpServerInfo {
+        protocol_version: protocol_version.to_string(),
+        capabilities,
+        server_name: server_name.to_string(),
+        server_version: server_version.to_string(),
+        instructions,
+    })
+}
+
+fn parse_tool_list(result: &Value) -> Result<McpToolList, McpHttpError> {
+    let Some(tools) = result.get("tools").and_then(Value::as_array) else {
+        return Err(McpHttpError::Protocol);
+    };
+    let mut parsed = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let name = required_string(tool, "name")?;
+        if name.is_empty() {
+            return Err(McpHttpError::Protocol);
+        }
+        let input_schema = match tool.get("inputSchema") {
+            Some(value) if value.is_object() => value.clone(),
+            _ => return Err(McpHttpError::Protocol),
+        };
+        parsed.push(McpTool {
+            name: name.to_string(),
+            description: optional_string(tool, "description")?,
+            input_schema,
+        });
+    }
+    Ok(McpToolList {
+        tools: parsed,
+        next_cursor: optional_string(result, "nextCursor")?,
+    })
+}
+
+fn parse_tool_call(result: &Value) -> Result<McpToolCallResult, McpHttpError> {
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return Err(McpHttpError::Protocol);
+    };
+    let is_error = match result.get("isError") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(McpHttpError::Protocol),
+    };
+    let structured_content = match result.get("structuredContent") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.clone()),
+    };
+    Ok(McpToolCallResult {
+        content: content.clone(),
+        is_error,
+        structured_content,
+    })
+}
+
+fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str, McpHttpError> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(McpHttpError::Protocol)
+}
+
+fn optional_string(value: &Value, key: &str) -> Result<Option<String>, McpHttpError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        Some(Value::String(_)) => Ok(None),
+        Some(_) => Err(McpHttpError::Protocol),
+    }
+}
