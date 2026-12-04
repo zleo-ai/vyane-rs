@@ -1,9 +1,10 @@
 //! Consecutive quota-refresh failures and recoveries, per owner and path.
 //!
-//! This is an unwired library module. It does not talk to a provider. The CLI,
-//! the daemon, the quota snapshot runner, and the notification store do not
-//! call it. Counters live on [`QuotaRefreshFailureTracker`]. There is no
-//! process-global map.
+//! [`crate::QuotaSnapshotRunner::refresh`] passes each connector outcome to
+//! [`QuotaRefreshFailureTracker::observe`]. Counters live on the tracker the
+//! caller owns. There is no process-global map. This module does not talk to
+//! a provider and does not write a notification store. The CLI and the daemon
+//! do not call it.
 
 use std::collections::BTreeMap;
 
@@ -186,9 +187,10 @@ impl QuotaRefreshFailureTracker {
     /// treated as 1.
     ///
     /// An empty or whitespace-only path is skipped. Any other path is trimmed.
-    /// `error` increments that path. The first time the counter reaches the
-    /// threshold, one failure event is emitted. Later errors in the same
-    /// episode do not emit again. `ok` on an existing row resets the counter.
+    /// `error` increments that path. The first time the counter is greater
+    /// than or equal to the threshold, one failure event is emitted. Later
+    /// errors in the same episode do not emit again. `ok` on an existing row
+    /// resets the counter.
     /// If a failure was emitted, `ok` also emits one recovery for the
     /// pre-reset consecutive count and the pre-increment episode, then
     /// advances the episode. `ok` on an unseen path does nothing. [`RefreshCardStatus::Hold`]
@@ -250,20 +252,20 @@ impl QuotaRefreshFailureTracker {
     ) -> Option<QuotaAnomalyEvent> {
         let state = self.states.entry(key).or_default();
         state.consecutive_errors = state.consecutive_errors.saturating_add(1);
-        if state.consecutive_errors < limit || state.failure_emitted {
-            return None;
+        if state.consecutive_errors >= limit && !state.failure_emitted {
+            state.failure_emitted = true;
+            let consecutive = state.consecutive_errors;
+            let episode = state.episode;
+            return Some(anomaly_event(
+                format!("Gateway quota refresh failed consecutively for {path}"),
+                format!("quota-refresh:failure:{path}:{episode}"),
+                "failure",
+                path,
+                consecutive,
+                episode,
+            ));
         }
-        state.failure_emitted = true;
-        let consecutive = state.consecutive_errors;
-        let episode = state.episode;
-        Some(anomaly_event(
-            format!("Gateway quota refresh failed consecutively for {path}"),
-            format!("quota-refresh:failure:{path}:{episode}"),
-            "failure",
-            path,
-            consecutive,
-            episode,
-        ))
+        None
     }
 
     fn note_ok(&mut self, key: (String, String), path: &str) -> Option<QuotaAnomalyEvent> {
