@@ -4,6 +4,9 @@
 //! appends an immutable event in the same transaction. Acceptance criteria are
 //! persisted as descriptors; independent verification artifacts gate
 //! `completed` (or an explicit auditable waiver).
+//!
+//! [`RoundtableSession`] is a separate in-memory consensus machine. It records
+//! bounded stances and does not dispatch, call a model, or store a prompt.
 
 mod acceptance;
 mod approval;
@@ -12,6 +15,7 @@ mod error;
 mod model;
 mod projection;
 mod pursuit;
+mod roundtable;
 mod sqlite;
 mod store;
 #[cfg(test)]
@@ -46,6 +50,11 @@ pub use pursuit::{
     PURSUIT_LEASE_SETTLEMENT_MARGIN_SECONDS, PursuitCheckpointStatus, PursuitConfig,
     PursuitOutcome, PursuitSegmentRequest, PursuitSegmentResult, PursuitSegmentStatus,
     PursuitStatus, pursuit_lease_seconds,
+};
+pub use roundtable::{
+    Ballot, Dissent, MAX_OPINION_BYTES, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANTS, MAX_ROUNDS,
+    MIN_PARTICIPANTS, REDACTED_REASON, RoundtableConfig, RoundtableError, RoundtableSession,
+    RoundtableVerdict, Stance,
 };
 pub use sqlite::{SCHEMA_VERSION, SqliteGoalStore};
 pub use store::GoalStore;
