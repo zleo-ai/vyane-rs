@@ -2585,6 +2585,140 @@ fn signal_group(pgid: i32, sig: i32) {
     let _ = rustix::process::kill_process_group(pgid, signal);
 }
 
+/// A long-lived harness child with piped stdio.
+///
+/// The child is spawned through the same isolation path as one-shot runs: a
+/// scrubbed environment, its own process group on Unix, and a Windows Job
+/// Object that owns the whole process tree. Dropping the value kills that
+/// tree synchronously. [`Self::shutdown`] is the graceful path.
+pub(crate) struct ResidentChild {
+    child: Child,
+    guard: ProcessGroupDropGuard,
+    program: String,
+}
+
+impl ResidentChild {
+    /// Spawn `program` with piped stdin, stdout, and stderr.
+    pub(crate) async fn spawn(
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &BTreeMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let mut cmd = harness_command(program, args, false)?;
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        cmd.env_clear();
+        cmd.envs(env);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let (child, _sentinel, job) = spawn_with_job(
+            &mut cmd,
+            program,
+            ControlledSpawn {
+                reporter: None,
+                spawn_authority: None,
+                native_spawn_gate: None,
+                cancel,
+                deadline: None,
+                pinned_workdir_fd: None,
+                target_env_fd: None,
+                seccomp_filter_fd: None,
+                network_channel_fd: None,
+                native_mount_fds: Vec::new(),
+            },
+        )
+        .await?;
+        let mut guard = ProcessGroupDropGuard::new(child.id(), None);
+        guard.set_job(job);
+        Ok(Self {
+            child,
+            guard,
+            program: program.to_owned(),
+        })
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Process id of the direct child, while it is known.
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Whether the direct child has already exited. An error checking the
+    /// status counts as exited so the caller never reuses an unknown child.
+    pub(crate) fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Wait up to `grace` for the child to exit on its own (the caller closes
+    /// stdin first), then kill the whole tree and reap the direct child.
+    /// Returns whether the tree was observed empty afterwards.
+    pub(crate) async fn shutdown(mut self, grace: Duration) -> Result<bool> {
+        let exited = match tokio::time::timeout(grace, self.child.wait()).await {
+            Ok(result) => self.guard.leader_wait_returned(result).is_ok(),
+            Err(_) => false,
+        };
+        let reaped = if exited {
+            Ok(())
+        } else {
+            let outcome = terminate_and_reap(
+                &mut self.child,
+                self.guard.pgid(),
+                &self.program,
+                false,
+                &mut self.guard,
+            )
+            .await;
+            outcome.result.map(|_| ())
+        };
+        #[cfg(unix)]
+        let empty = match self.guard.pgid().filter(|pgid| *pgid > 0) {
+            Some(pgid) => terminate_residual_group(pgid).await,
+            None => true,
+        };
+        #[cfg(windows)]
+        let empty = match self.guard.job() {
+            Some(job) => {
+                if !job_is_empty(job) {
+                    let _ = job.terminate();
+                }
+                wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await
+            }
+            None => true,
+        };
+        #[cfg(not(any(unix, windows)))]
+        let empty = true;
+        if reaped.is_ok() {
+            self.guard.disarm(empty);
+        }
+        reaped.map(|()| empty)
+    }
+}
+
+impl std::fmt::Debug for ResidentChild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentChild")
+            .field("pid", &self.child.id())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod launch_argv_tests {
