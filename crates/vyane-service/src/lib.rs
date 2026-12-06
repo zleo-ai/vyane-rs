@@ -23,9 +23,19 @@
 //! 6. **Safe diagnostics** — [`VyaneService::route_preview`] and
 //!    [`VyaneService::check_config`], which expose bounded, static-only DTOs
 //!    without serializing paths, endpoints, credentials, prompts, or raw errors.
+//!    [`VyaneService::self_check`] adds a path-free host sandbox report from
+//!    [`vyane_harness::detect_sandbox_capabilities`]. The static check itself
+//!    stays unchanged.
 //! 7. **Opt-in rules manifest** — [`VyaneService::with_rules_manifest`] loads a
 //!    caller-supplied rules manifest and prepends the selected sections to each
 //!    task's system prompt. Without it, dispatch leaves the system prompt alone.
+//! 8. **Explicit Codex app-server assembly** —
+//!    [`AssemblerFactory::make_codex_app_server`] builds that resident adapter
+//!    after the same endpoint-identity and capability checks as the other
+//!    constructors. Automatic routing still uses the built-in pool.
+//! 9. **Opt-in secret-broker leases** — [`VyaneService::with_secret_broker`]
+//!    attaches a single-use credential lease. Without it, credential lookup
+//!    for a run is not performed by this hook.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -63,6 +73,7 @@ mod quota_snapshot_view;
 mod retry;
 mod routing;
 mod rules;
+mod secret_hook;
 mod selector;
 mod service;
 mod task;
@@ -119,7 +130,9 @@ pub use diagnostics::{
     NativePermissionAxisStatus, NativePermissionCheck, PermissionCheck, ProfileCheck,
     ProfileCheckStatus, ProviderCheck, ROUTE_PREVIEW_MAX_LIST_ITEMS, ROUTE_PREVIEW_MAX_SIGNAL,
     ROUTE_PREVIEW_MAX_TASK_BYTES, ROUTE_PREVIEW_MAX_VALUE_BYTES, RoutePreview, RoutePreviewParams,
-    RouteSelectionBasis, check_config, check_permissions,
+    RouteSelectionBasis, SANDBOX_CAPABILITY_SCOPE, SandboxCapabilityCheck, SandboxCapabilityReport,
+    ServiceSelfCheck, check_config, check_permissions, sandbox_capability_report,
+    sandbox_capability_report_with, service_self_check,
 };
 pub use dogfood::{
     CrashFence, DOGFOOD_TASK_TYPE, DogfoodConfig, DogfoodError, DogfoodPath, ExternalEffectLog,
@@ -202,6 +215,7 @@ pub use routing::{
     validate_auto_route_candidates,
 };
 pub use rules::ServiceRulesConfig;
+pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
 pub use selector::{resolve_target_chain, split_targets};
 pub use service::{
     BroadcastParams, DispatchParams, HistoryFilter, OwnerScopedService, PreparedHarnessDispatch,
@@ -213,7 +227,7 @@ pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
-pub use vyane_config::{Policy, SecurityPolicyConfig};
+pub use vyane_config::{BrokerError, Policy, SecretBroker, SecretMaterial, SecurityPolicyConfig};
 pub use vyane_kernel::DispatchExecutionOptions;
 pub use vyane_kernel::retry_policy::{RetryDisposition, SupervisionTermination};
 pub use waiting::{

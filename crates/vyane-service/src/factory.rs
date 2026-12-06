@@ -17,6 +17,11 @@
 //!
 //! [`AssemblerFactory::endpoint_identity`] gives logs and status objects the
 //! credential-free [`EndpointIdentity`] of a target.
+//!
+//! [`AssemblerFactory::make_codex_app_server`] is a separate explicit
+//! constructor for the resident Codex app-server adapter. It runs the same
+//! endpoint-identity and capability checks. The default [`ExecutorFactory`]
+//! pool does not call it.
 
 use std::sync::Arc;
 
@@ -30,8 +35,8 @@ use vyane_core::{
     Result, VyaneError,
 };
 use vyane_harness::{
-    AgyHarness, ClaudeCodeHarness, CodebuddyHarness, CodexCliHarness, CursorCliHarness,
-    GrokBuildHarness, KimiCodeHarness, OpencodeHarness,
+    AgyHarness, ClaudeCodeHarness, CodebuddyHarness, CodexAppServerHarness, CodexCliHarness,
+    CursorCliHarness, GrokBuildHarness, KimiCodeHarness, OpencodeHarness,
 };
 use vyane_kernel::{CapabilityManifest, Executor, ExecutorFactory, IsolationStrength};
 use vyane_protocol::{
@@ -41,6 +46,9 @@ use vyane_protocol::{
 use vyane_provider::{
     EndpointIdentity, adapter_can_handle_chat_transport, normalize_chat_transport,
 };
+
+/// Harness token for the resident Codex app-server adapter.
+const CODEX_APP_SERVER_KIND: &str = "codex-app-server";
 
 /// Provider `extra` key that names the adapter a provider runs through.
 ///
@@ -281,6 +289,41 @@ impl AssemblerFactory {
             )),
         }
     }
+
+    /// Assemble the resident Codex app-server adapter for one explicit target.
+    ///
+    /// The target must use CLI transport, harness `codex-app-server`, and an
+    /// OpenAI Chat or Responses protocol. [`Self::check_target_capability`]
+    /// and [`Self::endpoint_identity`] run before the adapter is built, so a
+    /// credential in the endpoint URL is rejected and logs receive only the
+    /// normalized identity.
+    ///
+    /// [`ExecutorFactory::make`] and [`Self::make_explicit`] do not call this
+    /// method. Automatic routing, failover, and broadcast keep the built-in
+    /// pool.
+    pub fn make_codex_app_server(&self, bound: &BoundTarget) -> Result<Executor> {
+        validate_codex_app_server_target(bound).map_err(assembler_support_error)?;
+        self.check_target_capability(bound)?;
+        trace_assembly(&self.endpoint_identity(bound));
+        let env = self.codex_app_server_env(bound)?;
+        let harness = Arc::new(CodexAppServerHarness::new());
+        Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
+            harness, env,
+        ))))
+    }
+
+    fn codex_app_server_env(&self, bound: &BoundTarget) -> Result<EnvPolicy> {
+        if bound.endpoint.is_none()
+            || self
+                .config
+                .providers
+                .get(bound.target.provider.as_str())
+                .is_err()
+        {
+            return Ok(EnvPolicy::default());
+        }
+        Ok(self.config.env_policy_for(bound)?.unwrap_or_default())
+    }
 }
 
 /// Closed rejection taxonomy for the assembler's pure support matrix.
@@ -367,6 +410,31 @@ pub(crate) fn validate_explicit_assembler_combo(
             Ok(())
         }
         Err(error) => Err(error),
+    }
+}
+
+fn is_codex_app_server(kind: &HarnessKind) -> bool {
+    matches!(kind, HarnessKind::Other(name) if name == CODEX_APP_SERVER_KIND)
+}
+
+/// Support check for [`AssemblerFactory::make_codex_app_server`] only.
+///
+/// Failure stays on [`AssemblerSupportError`] so the message is a static
+/// token and never repeats provider, URL, or credential text.
+fn validate_codex_app_server_target(
+    bound: &BoundTarget,
+) -> std::result::Result<(), AssemblerSupportError> {
+    match (bound.transport, bound.target.harness.as_ref()) {
+        (AdapterTransport::CliWrap, Some(kind)) if is_codex_app_server(kind) => {
+            match bound.target.protocol {
+                Protocol::OpenaiChat | Protocol::OpenaiResponses => Ok(()),
+                _ => Err(AssemblerSupportError::UnsupportedProtocol),
+            }
+        }
+        (AdapterTransport::CliWrap, Some(_)) => Err(AssemblerSupportError::UnsupportedHarness),
+        (AdapterTransport::CliWrap, None) => Err(AssemblerSupportError::HarnessRequired),
+        (AdapterTransport::DirectHttp, Some(_)) => Err(AssemblerSupportError::HarnessNotAllowed),
+        _ => Err(AssemblerSupportError::UnsupportedTransport),
     }
 }
 
@@ -1847,5 +1915,184 @@ mod tests {
             let bound = bound_target(AdapterTransport::CliWrap, Some(harness), protocol);
             assert!(factory.check_target_capability(&bound).is_ok());
         }
+    }
+
+    fn codex_app_server_kind() -> HarnessKind {
+        HarnessKind::Other("codex-app-server".into())
+    }
+
+    #[test]
+    fn make_codex_app_server_is_explicit_and_leaves_the_default_pools_unchanged() {
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiResponses,
+            Some("TEST_API_KEY_ENV"),
+            &[],
+        ));
+        let app = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiResponses,
+            "https://provider.example.invalid/v1?token=TEST_URL_QUERY_TOKEN_CANARY",
+        );
+        assert!(
+            validate_assembler_combo(
+                AdapterTransport::CliWrap,
+                Protocol::OpenaiResponses,
+                Some(&HarnessKind::CodexCli),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_assembler_combo(
+                AdapterTransport::CliWrap,
+                Protocol::OpenaiResponses,
+                Some(&codex_app_server_kind()),
+            )
+            .is_err()
+        );
+        assert!(!AssemblerFactory::supports_explicit_target(&app));
+        assert_eq!(
+            factory.capability_manifest(&app),
+            CapabilityManifest::chat_only()
+        );
+        for error in [
+            factory.make(&app).err().expect("default pool must reject"),
+            factory
+                .make_explicit(&app)
+                .err()
+                .expect("explicit pool must reject"),
+        ] {
+            assert_eq!(error.kind, ErrorKind::Unsupported);
+            assert_eq!(
+                error.message,
+                "CLI harness is not supported by this assembler"
+            );
+            assert_no_canary(&format!("{error} {error:?}"));
+        }
+
+        let codex = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::CodexCli),
+            Protocol::OpenaiResponses,
+            "https://provider.example.invalid/v1",
+        );
+        let Executor::Agent(codex_agent) = factory.make(&codex).unwrap() else {
+            panic!("built-in codex cli must stay constructable");
+        };
+        assert_eq!(codex_agent.kind().as_str(), "codex-cli");
+
+        let logs = crate::test_support::capture_tracing(|| {
+            let Executor::Agent(agent) = factory.make_codex_app_server(&app).unwrap() else {
+                panic!("explicit codex app-server target must build an agent");
+            };
+            assert_eq!(agent.kind().as_str(), "codex-app-server");
+        });
+        let identity = factory.endpoint_identity(&app);
+        assert_eq!(identity.harness, "codex-app-server");
+        assert_eq!(identity.runtime, "cli_wrap");
+        assert_eq!(identity.chat_transport, "cli_wrap");
+        assert_eq!(identity.wire_api, "openai_responses");
+        assert_eq!(identity.base_url, "https://provider.example.invalid/v1");
+        assert_eq!(identity.api_key_env, "TEST_API_KEY_ENV");
+        assert_no_canary(&format!("{identity:?}"));
+        assert_no_canary(&serde_json::to_string(&identity).unwrap());
+        assert_no_canary(&logs);
+        assert!(!logs.contains("TEST_FACTORY_SECRET_CANARY"));
+    }
+
+    #[test]
+    fn make_codex_app_server_reuses_capability_checks_without_echoing_secrets() {
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("mimo"))],
+        ));
+        let bound = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiChat,
+            credential_url(),
+        );
+        let logs = crate::test_support::capture_tracing(|| {
+            let error = factory
+                .make_codex_app_server(&bound)
+                .err()
+                .expect("userinfo endpoint must be rejected");
+            assert_eq!(error.kind, ErrorKind::Config);
+            assert_eq!(
+                error.message,
+                "endpoint base URL must not embed user credentials"
+            );
+            assert_no_canary(&format!("{error} {error:?}"));
+        });
+        assert_no_canary(&logs);
+
+        let clean = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiChat,
+            "https://provider.example.invalid/v1",
+        );
+        let mismatch = factory
+            .make_codex_app_server(&clean)
+            .err()
+            .expect("declared adapter must be checked");
+        assert_eq!(mismatch.kind, ErrorKind::Unsupported);
+        assert_eq!(
+            mismatch.message,
+            "adapter `mimo` cannot execute chat transport `cli_wrap` for provider `test`"
+        );
+        assert_no_canary(&format!("{mismatch} {mismatch:?}"));
+
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(CHAT_TRANSPORT_EXTRA_KEY, serde_json::json!("responses"))],
+        ));
+        let declared = factory
+            .make_codex_app_server(&clean)
+            .err()
+            .expect("declared transport must be checked");
+        assert_eq!(declared.kind, ErrorKind::Config);
+        assert!(declared.message.contains("openai_responses"));
+        assert!(declared.message.contains("cli_wrap"));
+
+        let wrong_protocol = bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::AnthropicMessages,
+        );
+        assert_eq!(
+            factory
+                .make_codex_app_server(&wrong_protocol)
+                .err()
+                .expect("wrong protocol must be rejected")
+                .message,
+            "transport, protocol, and harness combination is not supported"
+        );
+        let direct = bound_target(
+            AdapterTransport::DirectHttp,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiChat,
+        );
+        assert_eq!(
+            factory
+                .make_codex_app_server(&direct)
+                .err()
+                .expect("direct http must be rejected")
+                .message,
+            "direct HTTP transport cannot use a harness"
+        );
+
+        let bare = AssemblerFactory::new(ResolvedConfig::default());
+        let no_endpoint = bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiChat,
+        );
+        let Executor::Agent(agent) = bare.make_codex_app_server(&no_endpoint).unwrap() else {
+            panic!("app-server assembly does not require a provider entry");
+        };
+        assert_eq!(agent.kind().as_str(), "codex-app-server");
     }
 }
