@@ -5,12 +5,16 @@
 //! Anthropic Messages also implement non-streaming typed tool turns and a
 //! separate [`vyane_core::AuthorizedToolChatClient`] path.
 //!
+//! [`gemini`] speaks Gemini `generateContent` and `streamGenerateContent`.
+//! `Protocol` has no Gemini variant, so those operations are inherent methods.
+//!
 //! [`mcp_http`] is a separate loopback HTTP client for MCP JSON-RPC, and
 //! [`acp_mcp_bridge`] enforces ACP `session/new` `mcpServers` preflight
 //! validation and the default-off `VYANE_ACP_MCP_HTTP` gate on top of it.
 
 pub mod acp_mcp_bridge;
 pub mod anthropic_messages;
+pub mod gemini;
 pub mod mcp_http;
 pub mod openai_chat;
 pub mod openai_responses;
@@ -27,6 +31,7 @@ pub use acp_mcp_bridge::{
     mcp_http_enabled_from_env_value, parse_acp_mcp_servers, validate_acp_mcp_servers,
 };
 pub use anthropic_messages::AnthropicMessagesClient;
+pub use gemini::GeminiClient;
 pub use http::{ClientOptions, endpoint_routing_digest, validate_http_base_url};
 pub use mcp_http::{
     MAX_MCP_HTTP_RESPONSE_BYTES, MCP_PROTOCOL_VERSION, McpHttpClient, McpHttpError, McpServerInfo,
