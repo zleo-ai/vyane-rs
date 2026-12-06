@@ -26,6 +26,14 @@
 //! `max_runtime`, `idle_timeout`, `wall_timeout`). It is unwired:
 //! [`Dispatcher::dispatch`] does not call it.
 //!
+//! [`warm_session`] is an opt-in manager for one long-lived child process per
+//! session key. It queues prompts behind the active turn and, only when
+//! `VYANE_ACP_WARM_IDLE` is a positive number of milliseconds, recycles an idle
+//! child through [`supervision::decide_warm_session_idle`]. An unset variable
+//! keeps the child until the caller closes it. Zero, negative, non-numeric,
+//! `NaN`, and infinite budgets are rejected and are not treated as off.
+//! [`Dispatcher::dispatch`] does not call [`warm_session`].
+//!
 //! See `docs/plan/WP-04.md` for the work-package plan.
 
 mod broadcast;
@@ -36,6 +44,7 @@ mod dispatch;
 mod executor;
 pub mod retry_policy;
 pub mod supervision;
+pub mod warm_session;
 
 pub use broadcast::DEFAULT_BROADCAST_CONCURRENCY;
 pub use capability::{
