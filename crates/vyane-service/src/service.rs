@@ -41,6 +41,7 @@ use crate::outcomes::{
 };
 use crate::owner::OwnerContext;
 use crate::routing::{DispatchPlan, plan_dispatch};
+use crate::rules::{ServiceRules, ServiceRulesConfig};
 use crate::selector::{resolve_target_chain, split_targets};
 use crate::task::{build_task_spec, validate_user_routing_labels};
 
@@ -394,6 +395,8 @@ pub struct VyaneService {
     loaded: Arc<LoadedConfig>,
     runtime: Arc<Runtime>,
     storage_paths: Arc<StoragePaths>,
+    /// Opt-in rules manifest. `None` leaves task system prompts unchanged.
+    rules: Option<Arc<ServiceRules>>,
 }
 
 /// Clone-cheap service facade with a durable owner frozen by value.
@@ -433,6 +436,7 @@ impl VyaneService {
             loaded: Arc::new(loaded),
             runtime: Arc::new(runtime),
             storage_paths: Arc::new(paths),
+            rules: None,
         })
     }
 
@@ -474,6 +478,44 @@ impl VyaneService {
             loaded: Arc::clone(&self.loaded),
             runtime: Arc::new(runtime),
             storage_paths: Arc::clone(&self.storage_paths),
+            rules: self.rules.clone(),
+        }
+    }
+
+    /// Clone this service with a rules manifest loaded from `config`.
+    ///
+    /// The manifest is loaded and validated now and fails closed: a missing,
+    /// invalid, or unsafe manifest is an error and the service is not
+    /// returned. Every later dispatch and broadcast task gets the selected
+    /// sections placed before its system prompt. Services built without this
+    /// call never read a manifest. Later [`Self::scope`] calls inherit it.
+    pub fn with_rules_manifest(&self, config: &ServiceRulesConfig) -> Result<Self> {
+        let rules = ServiceRules::load(config)?;
+        Ok(Self {
+            loaded: Arc::clone(&self.loaded),
+            runtime: Arc::clone(&self.runtime),
+            storage_paths: Arc::clone(&self.storage_paths),
+            rules: Some(Arc::new(rules)),
+        })
+    }
+
+    /// Rules the configured manifest selects against `existing_system`.
+    ///
+    /// `Ok(None)` when no manifest was configured.
+    pub fn resolved_rules(
+        &self,
+        existing_system: Option<&str>,
+    ) -> Result<Option<vyane_config::ResolvedRules>> {
+        self.rules
+            .as_deref()
+            .map(|rules| rules.resolve(existing_system))
+            .transpose()
+    }
+
+    fn apply_rules(&self, task: &mut TaskSpec) -> Result<()> {
+        match self.rules.as_deref() {
+            Some(rules) => rules.apply(task),
+            None => Ok(()),
         }
     }
 
@@ -818,7 +860,7 @@ impl VyaneService {
         cancel: CancellationToken,
     ) -> Result<Vec<(String, anyhow::Result<DispatchOutcome>)>> {
         let targets = split_targets(&params.targets)?;
-        let task = build_task_spec(
+        let mut task = build_task_spec(
             params.task,
             params.workdir,
             params.sandbox,
@@ -827,6 +869,7 @@ impl VyaneService {
             params.labels,
         )?;
         validate_user_routing_labels(&task.labels)?;
+        self.apply_rules(&mut task)?;
 
         // Resolve each target independently: a resolution failure on one
         // target is a per-target error, not a broadcast-wide abort.
@@ -1074,6 +1117,7 @@ impl VyaneService {
         if let Some(session) = params.session {
             task.session = Some(SessionRef::try_new(session)?);
         }
+        self.apply_rules(&mut task)?;
         Ok(task)
     }
 
@@ -1897,6 +1941,7 @@ mod tests {
                 sessions,
             }),
             storage_paths: Arc::new(paths),
+            rules: None,
         }
     }
 
