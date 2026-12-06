@@ -136,7 +136,9 @@
 //! validator that makes no system call ([`sandbox::landlock`]), and
 //! [`sandbox::detect_sandbox_capabilities`], which reports the backends this
 //! host really offers. Windows reports Job Object process containment, not a
-//! filesystem or network sandbox.
+//! filesystem or network sandbox. [`sandbox::prepare_sandboxed_command`] is the
+//! opt-in wrapping point: disabled by default, `sandbox-exec` on macOS, and a
+//! typed fail-closed error everywhere it cannot enforce the policy.
 //!
 //! When the endpoint is `None`, Claude Code and the Codex CLI authenticate
 //! natively and inject nothing for auth — the scrubbed baseline is all the
