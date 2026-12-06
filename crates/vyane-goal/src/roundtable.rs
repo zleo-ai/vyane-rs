@@ -502,8 +502,9 @@ impl RoundtableSession {
 
     /// Record one stance for the current round.
     ///
-    /// `reason` is redacted and then truncated to the configured UTF-8 byte
-    /// cap before it is stored. The preimage is not kept. A registered
+    /// `reason` is redacted and truncated to the configured UTF-8 byte cap,
+    /// repeating until those bytes no longer change. The preimage is not kept.
+    /// A registered
     /// participant may submit once per round. Strangers and duplicates leave
     /// the session unchanged.
     ///
@@ -717,8 +718,20 @@ fn participant_looks_secret(id: &str) -> bool {
 }
 
 fn bound_reason(raw: &str, limit: usize) -> String {
-    let redacted = redact_secrets(raw);
-    truncate_utf8(&redacted, limit).to_string()
+    let mut current = raw.to_string();
+    // A cut can create a new secret shape: a dotted name sliced before the dot,
+    // or a scheme word sliced in half. Repeat until the stored text is a fixed
+    // point. At most `limit + 2` steps run, and each stored step is at most
+    // `limit` bytes, so this cannot spin.
+    let cap = limit.saturating_add(1);
+    for _ in 0..=cap {
+        let next = truncate_utf8(&redact_secrets(&current), limit).to_string();
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    current
 }
 
 /// Longest prefix of `text` whose UTF-8 length is at most `max_bytes`.
@@ -984,6 +997,18 @@ mod tests {
         assert_eq!(bounded, "[red");
         assert!(!bounded.contains("sk-"));
         assert_eq!(bound_reason(&bounded, 4), bounded);
+        let samples = [
+            (32usize, "check release-2026-12-07-build12345.rs"),
+            (
+                18usize,
+                "Authorization: Bearer sk-live-4f9a8b7c6d5e4f3a2b1c",
+            ),
+        ];
+        for (limit, sample) in samples {
+            let once = bound_reason(sample, limit);
+            assert!(once.len() <= limit, "{once}");
+            assert_eq!(bound_reason(&once, limit), once);
+        }
     }
 
     #[test]

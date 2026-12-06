@@ -331,6 +331,25 @@ fn reasons_truncate_on_utf8_boundaries_and_drop_secrets_and_prompt_tails() {
 }
 
 #[test]
+fn truncated_reasons_round_trip_when_the_cut_creates_a_new_secret_shape() {
+    let samples = [
+        (32usize, "check release-2026-12-07-build12345.rs"),
+        (18, "Authorization: Bearer sk-live-4f9a8b7c6d5e4f3a2b1c"),
+    ];
+    for (limit, reason) in samples {
+        let mut session = RoundtableSession::start(config(&["ada", "grace"], 1, 1, limit));
+        submit(&mut session, "ada", Stance::Support, reason);
+        let stored = &session.ballots()[0].reason;
+        assert!(stored.len() <= limit, "{stored}");
+        assert_ne!(stored, reason);
+        let json = session.to_json().expect("snapshot");
+        let restored = RoundtableSession::from_json(&json).expect("replay truncated reason");
+        assert_eq!(restored, session);
+        assert_eq!(restored.to_json().expect("re-encode"), json);
+    }
+}
+
+#[test]
 fn snapshot_json_is_deterministic_and_replays_including_an_open_round() {
     let mut live = RoundtableSession::start(config(&["ada", "grace"], 2, 2, 64));
     submit(&mut live, "ada", Stance::Support, "first");
