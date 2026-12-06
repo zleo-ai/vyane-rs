@@ -38,6 +38,7 @@ mod agent_execution;
 mod agent_recovery;
 mod agent_supervisor;
 mod approval_fsm;
+mod broadcast_compare;
 mod codex_sandbox_orphans;
 mod config;
 mod diagnostics;
@@ -97,6 +98,11 @@ pub use agent_supervisor::{
 };
 pub use approval_fsm::{
     DeliveryEvent, DeliveryPhase, DeliveryTransitionError, transition as transition_delivery,
+};
+pub use broadcast_compare::{
+    BROADCAST_COMPARE_INSUFFICIENT_TEXT, BroadcastCompareInput, BroadcastCompareLimit,
+    BroadcastComparison, BroadcastPairSimilarity, BroadcastTargetComparison,
+    MAX_BROADCAST_COMPARE_TARGETS, compare_broadcast_results,
 };
 pub use codex_sandbox_orphans::{
     CodexSandboxOrphan, CodexSandboxOrphanQuery, CodexSandboxOrphanReport,
