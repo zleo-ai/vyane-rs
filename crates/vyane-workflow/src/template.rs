@@ -132,11 +132,19 @@ pub(crate) fn render_template_inner(
     out.push_str(rest);
     // a rendered workflow prompt cannot exceed the existing plan prompt budget
     if out.len() > WORKFLOW_PLAN_MAX_PROMPT_BYTES {
-        return Err(WorkflowError::validation(vec![format!(
-            "rendered workflow prompt exceeds {WORKFLOW_PLAN_MAX_PROMPT_BYTES} bytes"
-        )]));
+        return Err(WorkflowError::validation(vec![
+            rendered_prompt_budget_exceeded_message(),
+        ]));
     }
     Ok(out)
+}
+
+/// Fixed journal sentence for a rendered prompt that is over the plan budget.
+///
+/// The sentence names only the byte limit. It does not include the template
+/// or the rendered body.
+pub(crate) fn rendered_prompt_budget_exceeded_message() -> String {
+    format!("rendered workflow prompt exceeds {WORKFLOW_PLAN_MAX_PROMPT_BYTES} bytes")
 }
 
 fn render_fan_out(step: &JournalStep) -> String {

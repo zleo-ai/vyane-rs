@@ -19,7 +19,7 @@ use crate::journal::{
 };
 use crate::model::{OnError, Workflow, WorkflowOutcome, WorkflowRouteHints, WorkflowRunStatus};
 use crate::plan::{WorkflowPlan, WorkflowPlanStep};
-use crate::template::render_template_inner;
+use crate::template::{render_template_inner, rendered_prompt_budget_exceeded_message};
 use crate::validate::{ResolvedStepTargets, TargetResolver, ValidatedWorkflow, validate_plan};
 use crate::worktree::{
     JournalWorktree, ProvisionedWorktree, WORKTREE_DEFAULT_BASE, WorkflowIsolation, WorktreeError,
@@ -1077,8 +1077,9 @@ const PROMPT_RENDER_FAILURE: &str = "workflow step prompt could not be rendered"
 ///
 /// Unknown placeholders quote the raw template span, so that text can carry
 /// the prompt body. Only a locator sentence whose quoted token is a short
-/// step id or variable name is kept. Every other problem, including a mixed
-/// report, falls back to `PROMPT_RENDER_FAILURE`.
+/// step id or variable name is kept, plus the fixed over-budget sentence from
+/// [`rendered_prompt_budget_exceeded_message`]. Every other problem, including
+/// a mixed report, falls back to `PROMPT_RENDER_FAILURE`.
 fn prompt_render_failure_error(error: &WorkflowError) -> String {
     let WorkflowError::Validation(report) = error else {
         return PROMPT_RENDER_FAILURE.to_string();
@@ -1098,7 +1099,8 @@ fn render_locator_is_safe(problem: &str) -> bool {
     if problem.contains('\n') || problem.contains('\r') || problem.len() > 256 {
         return false;
     }
-    locator_token(problem, "workflow step `", "` has no recorded output").is_some()
+    problem == rendered_prompt_budget_exceeded_message()
+        || locator_token(problem, "workflow step `", "` has no recorded output").is_some()
         || locator_token(problem, "unknown workflow step `", "`").is_some()
         || locator_token(problem, "unknown workflow variable `", "`").is_some()
         || problem == "template has an unclosed placeholder"
@@ -1608,6 +1610,7 @@ fn skip_dependents(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::template::rendered_prompt_budget_exceeded_message;
 
     fn workflow(v1: &str, legacy: Option<&str>) -> Workflow {
         Workflow {
@@ -1654,5 +1657,27 @@ mod tests {
             assert!(matches!(error, WorkflowError::WorkflowHashChanged { .. }));
             assert_eq!(journal.file_sha256, "old-journal-hash");
         }
+    }
+
+    #[test]
+    fn prompt_budget_failure_keeps_the_structured_reason() {
+        let reason = rendered_prompt_budget_exceeded_message();
+        let error = WorkflowError::validation(vec![reason.clone()]);
+        assert_eq!(prompt_render_failure_error(&error), reason);
+    }
+
+    #[test]
+    fn prompt_budget_failure_drops_a_sentence_that_is_not_exact() {
+        let error = WorkflowError::validation(vec![format!(
+            "{}\nsecret-body",
+            rendered_prompt_budget_exceeded_message()
+        )]);
+        assert_eq!(prompt_render_failure_error(&error), PROMPT_RENDER_FAILURE);
+
+        let mixed = WorkflowError::validation(vec![
+            rendered_prompt_budget_exceeded_message(),
+            "template has an unclosed placeholder and also secret-body".into(),
+        ]);
+        assert_eq!(prompt_render_failure_error(&mixed), PROMPT_RENDER_FAILURE);
     }
 }

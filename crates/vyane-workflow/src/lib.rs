@@ -4,7 +4,12 @@
 //! workflow file format, validation, templating, scheduling, journal, and
 //! resume logic. It deliberately does not depend on `vyane-config`: target
 //! resolution is injected by the CLI or tests through [`TargetResolver`].
+//!
+//! [`workflow_plan_from_decomposition`] compiles a checked decomposition into
+//! the same plan the engine already runs. Existing TOML workflows do not pass
+//! through that compiler.
 
+mod decompose_plan;
 mod engine;
 mod error;
 mod journal;
@@ -15,6 +20,11 @@ mod template;
 mod validate;
 pub mod worktree;
 
+pub use decompose_plan::{
+    DECOMPOSITION_JOURNAL_BINDING_KEY, DecompositionStepBinding, DecompositionWorkflow,
+    DecompositionWorkflowRequest, decomposition_bindings_from_journal,
+    workflow_plan_from_decomposition,
+};
 pub use engine::{StepEvent, WorkflowEngine, WorkflowObserver};
 pub use error::{ValidationReport, WorkflowError, WorkflowResult};
 pub use journal::{

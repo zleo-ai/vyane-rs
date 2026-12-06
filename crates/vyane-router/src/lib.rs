@@ -23,11 +23,12 @@
 //! and tier to use. The decision's provider/model can then be resolved into a
 //! target by the existing config/service layer.
 //!
-//! ## Unwired decomposition
+//! ## Decomposition
 //!
 //! [`dag`] and [`decompose`] group node ids into dependency waves and parse a
-//! decomposition response into subtasks. They are a library only. [`route_task`],
-//! the CLI, workflow execution, and the daemon do not call them.
+//! decomposition response into subtasks. [`route_task`] does not call them.
+//! `vyane-workflow` can compile a checked [`DecompositionPlan`] into a workflow
+//! plan. The CLI and the daemon do not call these modules.
 
 mod decision;
 mod feedback;
