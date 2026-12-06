@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use vyane_broker::ResidentBrokerSupervisor;
-use vyane_config::ResolvedConfig;
+use vyane_config::{ResolvedConfig, SecretBroker, SecretMaterial};
 use vyane_core::{
     AdapterTransport, AttemptOutcome, BoundTarget, CancellationToken, ErrorKind, HarnessKind,
     HarnessLifecycleReporter, HarnessSpawnAuthority, NativeSessionState, NativeSessionTransition,
@@ -31,9 +31,11 @@ use crate::HistoryStats;
 use crate::agent::AgentProjectionComponents;
 use crate::config::{LoadedConfig, Runtime, StoragePaths, load_config};
 use crate::diagnostics::{
-    ConfigCheckReport, RoutePreview, RoutePreviewParams, check_config, route_preview,
+    ConfigCheckReport, RoutePreview, RoutePreviewParams, SandboxCapabilityReport, ServiceSelfCheck,
+    check_config, route_preview, sandbox_capability_report, service_self_check,
 };
 use crate::dispatch_event::read_terminal_dispatch_events;
+use crate::factory::AssemblerFactory;
 use crate::message::MessageComponents;
 use crate::outcomes::{
     FeedbackList, FeedbackView, OutcomeDimension, OutcomeReport, summarize_outcomes,
@@ -42,6 +44,7 @@ use crate::outcomes::{
 use crate::owner::OwnerContext;
 use crate::routing::{DispatchPlan, plan_dispatch};
 use crate::rules::{ServiceRules, ServiceRulesConfig};
+use crate::secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease, SecretBrokerHook};
 use crate::selector::{resolve_target_chain, split_targets};
 use crate::task::{build_task_spec, validate_user_routing_labels};
 
@@ -397,6 +400,10 @@ pub struct VyaneService {
     storage_paths: Arc<StoragePaths>,
     /// Opt-in rules manifest. `None` leaves task system prompts unchanged.
     rules: Option<Arc<ServiceRules>>,
+    /// Opt-in single-use credential broker. Absent until
+    /// [`Self::with_secret_broker`]. Dispatch and static diagnostics do not
+    /// read it.
+    secret_broker: Option<Arc<SecretBrokerHook>>,
 }
 
 /// Clone-cheap service facade with a durable owner frozen by value.
@@ -437,6 +444,7 @@ impl VyaneService {
             runtime: Arc::new(runtime),
             storage_paths: Arc::new(paths),
             rules: None,
+            secret_broker: None,
         })
     }
 
@@ -479,6 +487,7 @@ impl VyaneService {
             runtime: Arc::new(runtime),
             storage_paths: Arc::clone(&self.storage_paths),
             rules: self.rules.clone(),
+            secret_broker: self.secret_broker.clone(),
         }
     }
 
@@ -496,7 +505,81 @@ impl VyaneService {
             runtime: Arc::clone(&self.runtime),
             storage_paths: Arc::clone(&self.storage_paths),
             rules: Some(Arc::new(rules)),
+            secret_broker: self.secret_broker.clone(),
         })
+    }
+
+    /// Attach a single-use credential broker.
+    ///
+    /// Services that never call this keep `secret_broker` empty. Dispatch does
+    /// not read the broker. [`Self::open_run_credential`] returns
+    /// [`RunCredentialOffer::Disabled`] without copying secret bytes until a
+    /// broker is attached. A later call replaces the previous broker; leases
+    /// from the old one no longer resolve.
+    #[must_use]
+    pub fn with_secret_broker(&self, broker: SecretBroker) -> Self {
+        Self {
+            loaded: Arc::clone(&self.loaded),
+            runtime: Arc::clone(&self.runtime),
+            storage_paths: Arc::clone(&self.storage_paths),
+            rules: self.rules.clone(),
+            secret_broker: Some(Arc::new(SecretBrokerHook::new(broker))),
+        }
+    }
+
+    /// Open one lease for the credential this target would use.
+    ///
+    /// With no broker attached, this returns [`RunCredentialOffer::Disabled`]
+    /// and does not read secret bytes. With a broker, a provider
+    /// `api_key_env` value is copied from the loaded secrets table (then the
+    /// process environment). Endpoint auth is used only when the provider
+    /// declares no key. The returned lease holds no secret bytes.
+    pub fn open_run_credential(
+        &self,
+        bound: &BoundTarget,
+        caller: &str,
+    ) -> std::result::Result<RunCredentialOffer, RunSecretError> {
+        let Some(hook) = &self.secret_broker else {
+            return Ok(RunCredentialOffer::Disabled);
+        };
+        hook.open(&self.loaded, bound, caller)
+    }
+
+    /// Release a lease opened by [`Self::open_run_credential`].
+    ///
+    /// The broker returns the bytes once. A second call fails closed. Error
+    /// text and tracing fields are fixed and do not include the secret.
+    pub fn consume_run_credential(
+        &self,
+        lease: &RunSecretLease,
+    ) -> std::result::Result<SecretMaterial, RunSecretError> {
+        let Some(hook) = &self.secret_broker else {
+            return Err(RunSecretError::Disabled);
+        };
+        hook.consume(lease)
+    }
+
+    /// Build the resident Codex app-server adapter for `bound`.
+    ///
+    /// This is the explicit constructor. The runtime's default factory does
+    /// not select this adapter for automatic routing.
+    pub fn make_codex_app_server(
+        &self,
+        bound: &BoundTarget,
+    ) -> vyane_core::Result<vyane_kernel::Executor> {
+        AssemblerFactory::new(self.loaded.config.clone()).make_codex_app_server(bound)
+    }
+
+    /// Static configuration check plus the host sandbox capability report.
+    pub fn self_check(&self) -> Result<ServiceSelfCheck> {
+        service_self_check(&self.loaded)
+    }
+
+    /// Path-free host sandbox backends from
+    /// [`vyane_harness::detect_sandbox_capabilities`].
+    #[must_use]
+    pub fn sandbox_capabilities(&self) -> SandboxCapabilityReport {
+        sandbox_capability_report()
     }
 
     /// Rules the configured manifest selects against `existing_system`.
@@ -1450,6 +1533,42 @@ impl OwnerScopedService {
         self.service.check_config()
     }
 
+    /// Static configuration check plus the host sandbox capability report.
+    pub fn self_check(&self) -> Result<ServiceSelfCheck> {
+        self.service.self_check()
+    }
+
+    /// Path-free host sandbox backends.
+    #[must_use]
+    pub fn sandbox_capabilities(&self) -> SandboxCapabilityReport {
+        self.service.sandbox_capabilities()
+    }
+
+    /// Open a run-credential lease on the shared broker, if one is attached.
+    pub fn open_run_credential(
+        &self,
+        bound: &BoundTarget,
+        caller: &str,
+    ) -> std::result::Result<RunCredentialOffer, RunSecretError> {
+        self.service.open_run_credential(bound, caller)
+    }
+
+    /// Consume a lease opened on this service.
+    pub fn consume_run_credential(
+        &self,
+        lease: &RunSecretLease,
+    ) -> std::result::Result<SecretMaterial, RunSecretError> {
+        self.service.consume_run_credential(lease)
+    }
+
+    /// Build the resident Codex app-server adapter for `bound`.
+    pub fn make_codex_app_server(
+        &self,
+        bound: &BoundTarget,
+    ) -> vyane_core::Result<vyane_kernel::Executor> {
+        self.service.make_codex_app_server(bound)
+    }
+
     /// Plan a dispatch while retaining this facade's frozen owner authority.
     pub fn plan_dispatch(&self, selector: &str, task: &mut TaskSpec) -> Result<DispatchPlan> {
         self.service.plan_dispatch(selector, task)
@@ -1943,6 +2062,7 @@ mod tests {
             }),
             storage_paths: Arc::new(paths),
             rules: None,
+            secret_broker: None,
         }
     }
 

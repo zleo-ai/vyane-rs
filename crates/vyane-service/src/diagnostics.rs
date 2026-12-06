@@ -8,6 +8,11 @@
 //! spawn a process. Route preview follows automatic routing, so it may read
 //! the default local quota snapshot. It does not copy that file into the
 //! report.
+//!
+//! [`sandbox_capability_report`] is a separate host observation. It copies
+//! [`vyane_harness::detect_sandbox_capabilities`] and drops the path-bearing
+//! detail string. It does not spawn a process, and [`check_config`] does not
+//! include it.
 
 use std::fmt;
 
@@ -15,6 +20,8 @@ use anyhow::Result;
 use serde::Serialize;
 use vyane_config::{NativePermissionCeiling, ProfilePatch, RawFailoverElement, ResolvedConfig};
 use vyane_core::{AdapterTransport, HarnessKind, Sandbox};
+use vyane_harness::sandbox::{SandboxProbe, detect_sandbox_capabilities_with};
+use vyane_harness::{SandboxCapability, detect_sandbox_capabilities};
 use vyane_protocol::validate_http_base_url;
 
 use crate::config::LoadedConfig;
@@ -386,6 +393,42 @@ pub struct ConfigCheckReport {
     pub issues: Vec<ConfigIssue>,
 }
 
+/// Stable scope token for [`SandboxCapabilityReport`].
+pub const SANDBOX_CAPABILITY_SCOPE: &str = "host_sandbox_capabilities";
+
+/// One host sandbox backend, without the detector's path-bearing detail.
+///
+/// Flags are copied from [`vyane_harness::detect_sandbox_capabilities`]. This
+/// crate does not add a backend the detector omitted, and it does not claim
+/// filesystem or network confinement for Windows Job Objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SandboxCapabilityCheck {
+    pub backend: &'static str,
+    pub filesystem: bool,
+    pub network: bool,
+    pub process_tree: bool,
+}
+
+/// Host sandbox backends this process can actually use.
+///
+/// `backends` is empty when the detector found no evidence. Order matches
+/// the detector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SandboxCapabilityReport {
+    pub scope: &'static str,
+    pub backends: Vec<SandboxCapabilityCheck>,
+}
+
+/// Static config check plus the host sandbox report.
+///
+/// The config half stays on the static diagnostic contract. The sandbox half
+/// is the path-free view of [`detect_sandbox_capabilities`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceSelfCheck {
+    pub config: ConfigCheckReport,
+    pub sandbox: SandboxCapabilityReport,
+}
+
 pub(crate) fn route_preview(
     loaded: &LoadedConfig,
     params: RoutePreviewParams,
@@ -588,6 +631,44 @@ pub fn check_permissions(config: &ResolvedConfig) -> PermissionCheck {
                 .map(|policy| policy.rules.len())
                 .fold(0_usize, usize::saturating_add),
         },
+    }
+}
+
+/// Path-free copy of [`detect_sandbox_capabilities`] for this host.
+#[must_use]
+pub fn sandbox_capability_report() -> SandboxCapabilityReport {
+    map_sandbox_capabilities(&detect_sandbox_capabilities())
+}
+
+/// Path-free copy of the backends described by `probe`.
+///
+/// Absent evidence stays absent. A Windows probe does not report Linux or
+/// macOS backends, even when the probe carries their evidence fields.
+#[must_use]
+pub fn sandbox_capability_report_with(probe: &SandboxProbe) -> SandboxCapabilityReport {
+    map_sandbox_capabilities(&detect_sandbox_capabilities_with(probe))
+}
+
+/// Static config check plus [`sandbox_capability_report`].
+pub fn service_self_check(loaded: &LoadedConfig) -> Result<ServiceSelfCheck> {
+    Ok(ServiceSelfCheck {
+        config: check_config(loaded)?,
+        sandbox: sandbox_capability_report(),
+    })
+}
+
+fn map_sandbox_capabilities(found: &[SandboxCapability]) -> SandboxCapabilityReport {
+    SandboxCapabilityReport {
+        scope: SANDBOX_CAPABILITY_SCOPE,
+        backends: found
+            .iter()
+            .map(|capability| SandboxCapabilityCheck {
+                backend: capability.backend.as_str(),
+                filesystem: capability.filesystem,
+                network: capability.network,
+                process_tree: capability.process_tree,
+            })
+            .collect(),
     }
 }
 
@@ -1515,5 +1596,205 @@ mod tests {
     fn route_selection_basis_tokens_match_serde_snake_case() {
         assert_eq!(RouteSelectionBasis::Preference.as_str(), "preference");
         assert_eq!(RouteSelectionBasis::Default.to_string(), "default");
+    }
+
+    #[test]
+    fn check_config_keeps_its_static_shape_and_codex_app_server_stays_unsupported() {
+        let report = check_config(&loaded_config(true)).unwrap();
+        let value = serde_json::to_value(&report).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "issues",
+                "permissions",
+                "profile_count",
+                "profiles",
+                "provider_count",
+                "providers",
+                "scope",
+                "status",
+            ]
+        );
+        assert_eq!(report.scope, "static_config_only");
+        let wire = serde_json::to_string(&report).unwrap();
+        assert!(!wire.contains(SANDBOX_CAPABILITY_SCOPE));
+        assert!(!wire.contains("windows_job_object"));
+        assert!(!wire.contains("bubblewrap"));
+
+        let loaded = loaded_from_json(
+            json!({
+                "providers": {
+                    "openai": {
+                        "base_url": "https://example.invalid/v1",
+                        "auth_style": "bearer",
+                        "protocol": "openai_chat",
+                        "default_model": "model"
+                    }
+                },
+                "profiles": {
+                    "codex": { "provider": "openai", "harness": "codex-cli" },
+                    "app-server": { "provider": "openai", "harness": "codex-app-server" }
+                }
+            }),
+            false,
+        );
+        let report = check_config(&loaded).unwrap();
+        let codex = report
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "codex")
+            .unwrap();
+        let app_server = report
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "app-server")
+            .unwrap();
+        assert_eq!(codex.status, ProfileCheckStatus::Resolvable);
+        assert_eq!(app_server.status, ProfileCheckStatus::Unresolvable);
+        assert_eq!(
+            app_server.issue.as_ref().unwrap().code,
+            ConfigIssueCode::TargetUnsupported
+        );
+    }
+
+    #[test]
+    fn sandbox_report_copies_detector_results_without_paths_or_invented_backends() {
+        use std::ffi::OsString;
+        use std::fs;
+
+        use vyane_harness::sandbox::HostOs;
+
+        let linux = SandboxProbe {
+            os: HostOs::Linux,
+            search_path: None,
+            lsm_list: None,
+            sandbox_exec_present: false,
+        };
+        assert!(sandbox_capability_report_with(&linux).backends.is_empty());
+
+        let mut listed = linux.clone();
+        listed.lsm_list = Some("lockdown,capability,yama\n".to_owned());
+        assert!(sandbox_capability_report_with(&listed).backends.is_empty());
+        listed.lsm_list = Some("lockdown,landlock,yama\n".to_owned());
+        let landlock = sandbox_capability_report_with(&listed);
+        assert_eq!(landlock.backends.len(), 1);
+        assert_eq!(landlock.backends[0].backend, "landlock");
+        assert!(landlock.backends[0].filesystem);
+        assert!(!landlock.backends[0].network);
+        assert!(!landlock.backends[0].process_tree);
+
+        let directory = tempfile::tempdir().unwrap();
+        let bwrap = directory.path().join("bwrap");
+        fs::write(&bwrap, b"#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut with_bwrap = listed.clone();
+        with_bwrap.search_path = Some(directory.path().as_os_str().to_owned());
+        let both = sandbox_capability_report_with(&with_bwrap);
+        assert_eq!(both.backends.len(), 2);
+        assert_eq!(both.backends[0].backend, "bubblewrap");
+        assert!(both.backends[0].filesystem && both.backends[0].process_tree);
+        assert!(!both.backends[0].network);
+        assert_eq!(both.backends[1].backend, "landlock");
+        let wire = serde_json::to_string(&both).unwrap();
+        let bwrap_path = bwrap.display().to_string();
+        assert!(!wire.contains(&bwrap_path), "{wire}");
+        assert!(!wire.contains("bwrap at"));
+        assert!(!wire.contains("landlock listed"));
+
+        let windows = SandboxProbe {
+            os: HostOs::Windows,
+            search_path: Some(directory.path().as_os_str().to_owned()),
+            lsm_list: Some("landlock".to_owned()),
+            sandbox_exec_present: true,
+        };
+        let job = sandbox_capability_report_with(&windows);
+        assert_eq!(job.scope, SANDBOX_CAPABILITY_SCOPE);
+        assert_eq!(job.backends.len(), 1);
+        assert_eq!(job.backends[0].backend, "windows_job_object");
+        assert!(!job.backends[0].filesystem);
+        assert!(!job.backends[0].network);
+        assert!(job.backends[0].process_tree);
+        let wire = serde_json::to_string(&job).unwrap();
+        assert!(!wire.contains("landlock"));
+        assert!(!wire.contains("bubblewrap"));
+        assert!(!wire.contains("seatbelt"));
+        assert!(!wire.contains("Job Object"));
+        assert!(!wire.contains("CANARY"));
+
+        let macos_absent = SandboxProbe {
+            os: HostOs::MacOs,
+            search_path: Some(OsString::from("/CANARY/bin")),
+            lsm_list: Some("landlock".to_owned()),
+            sandbox_exec_present: false,
+        };
+        let absent = sandbox_capability_report_with(&macos_absent);
+        assert!(absent.backends.is_empty());
+        assert!(!serde_json::to_string(&absent).unwrap().contains("CANARY"));
+        let macos = SandboxProbe {
+            os: HostOs::MacOs,
+            search_path: None,
+            lsm_list: None,
+            sandbox_exec_present: true,
+        };
+        let seatbelt = sandbox_capability_report_with(&macos);
+        assert_eq!(seatbelt.backends.len(), 1);
+        assert_eq!(seatbelt.backends[0].backend, "seatbelt");
+        assert!(seatbelt.backends[0].filesystem && seatbelt.backends[0].network);
+        assert!(!seatbelt.backends[0].process_tree);
+        let wire = serde_json::to_string(&seatbelt).unwrap();
+        assert!(!wire.contains("sandbox-exec"));
+        assert!(!wire.contains("/usr/bin"));
+
+        let other = SandboxProbe {
+            os: HostOs::Other,
+            search_path: Some(directory.path().as_os_str().to_owned()),
+            lsm_list: Some("landlock".to_owned()),
+            sandbox_exec_present: true,
+        };
+        assert!(sandbox_capability_report_with(&other).backends.is_empty());
+    }
+
+    #[test]
+    fn self_check_adds_the_host_sandbox_report_without_config_secrets() {
+        let report = service_self_check(&loaded_config(true)).unwrap();
+        let host = sandbox_capability_report();
+        assert_eq!(report.sandbox, host);
+        assert_eq!(report.config.scope, "static_config_only");
+        assert_eq!(report.sandbox.scope, SANDBOX_CAPABILITY_SCOPE);
+        let wire = serde_json::to_string(&report).unwrap();
+        for canary in [PATH_CANARY, URL_CANARY, ENV_CANARY, SECRET_CANARY] {
+            assert!(!wire.contains(canary), "leaked {canary}");
+        }
+        assert!(!wire.contains("bwrap at"));
+        assert!(!wire.contains("sandbox-exec"));
+        assert!(!wire.contains("Job Object"));
+        match std::env::consts::OS {
+            "windows" => {
+                assert_eq!(host.backends.len(), 1);
+                assert_eq!(host.backends[0].backend, "windows_job_object");
+                assert!(!host.backends[0].filesystem);
+                assert!(!host.backends[0].network);
+                assert!(host.backends[0].process_tree);
+            }
+            "linux" => {
+                assert!(host.backends.iter().all(|backend| {
+                    matches!(backend.backend, "bubblewrap" | "landlock") && !backend.network
+                }));
+            }
+            "macos" => {
+                assert!(
+                    host.backends
+                        .iter()
+                        .all(|backend| backend.backend == "seatbelt")
+                );
+            }
+            _ => assert!(host.backends.is_empty()),
+        }
     }
 }
