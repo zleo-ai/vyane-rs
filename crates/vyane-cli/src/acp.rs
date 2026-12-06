@@ -10,6 +10,11 @@
 //! `session/set_config_option` are not implemented. Each request is method
 //! not found and does not create a session.
 //!
+//! With `VYANE_ACP_PERMISSION=ask` the turn first sends the client a
+//! `session/request_permission` request and runs the demo tool call only on an
+//! explicit allow. Unset, `deny`, or any other value never asks and leaves the
+//! stream above unchanged. See `acp_permission` for the fail-closed rules.
+//!
 //! `--stub` selects this same stub and is the default. This module does not
 //! load configuration, read credentials, dispatch a target, call a model,
 //! connect MCP servers, or create a state database. It does not import the
@@ -28,6 +33,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+#[path = "acp_permission.rs"]
+mod acp_permission;
+
+use acp_permission::{Decision, PendingPermission, PermissionRequest, Policy, ToolCall};
 
 const JSONRPC: &str = "2.0";
 const PROTOCOL_VERSION: u64 = 1;
@@ -49,6 +59,7 @@ const ECHO_SAID: &str = "You said: ";
 const EMPTY_PROMPT: &str = "(empty prompt)";
 const TOOL_CALL_ID: &str = "tc-stub-echo";
 const TOOL_TITLE: &str = "stub.echo";
+const TOOL_KIND: &str = "other";
 const TOOL_RESULT: &str = "stub tool ok";
 
 const PLAN_RECEIVE: &str = "Receive the prompt";
@@ -59,6 +70,8 @@ struct Shell {
     initialized: bool,
     sessions: HashSet<String>,
     inflight: Option<Inflight>,
+    permission: Policy,
+    pending_permission: Option<PendingPermission>,
 }
 
 struct Inflight {
@@ -160,6 +173,14 @@ enum TurnMsg {
         id: Value,
         stop_reason: &'static str,
     },
+    Permission(PermissionRequest),
+}
+
+/// Where a turn sends its `session/request_permission` request, and how long
+/// it waits for the answer.
+struct Ask<'a> {
+    timeout: Duration,
+    tx: &'a mpsc::UnboundedSender<TurnMsg>,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -176,11 +197,20 @@ pub async fn run(explicit_stub: bool) -> Result<ExitCode> {
     let _explicit_stub = explicit_stub;
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    serve(stdin, stdout).await?;
+    serve_with(stdin, stdout, Policy::from_env()).await?;
     Ok(ExitCode::SUCCESS)
 }
 
-async fn serve<R, W>(mut reader: R, mut writer: W) -> io::Result<()>
+#[cfg(test)]
+async fn serve<R, W>(reader: R, writer: W) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    serve_with(reader, writer, Policy::deny()).await
+}
+
+async fn serve_with<R, W>(mut reader: R, mut writer: W, permission: Policy) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
@@ -209,6 +239,8 @@ where
         initialized: false,
         sessions: HashSet::new(),
         inflight: None,
+        permission,
+        pending_permission: None,
     };
     let mut turn_task: Option<AbortOnDrop> = None;
     let outcome = loop {
@@ -224,13 +256,19 @@ where
                             .is_some_and(|inflight| inflight.request_id == id) =>
                     {
                         shell.inflight = None;
+                        shell.pending_permission = None;
                         write_message(
                             &mut writer,
                             &success(id, json!({ "stopReason": stop_reason })),
                         )
                         .await?;
                     }
-                    Some(TurnMsg::Finished { .. }) | None => {}
+                    Some(TurnMsg::Permission(request)) if shell.inflight.is_some() => {
+                        let (frame, pending) = request.into_parts();
+                        shell.pending_permission = Some(pending);
+                        write_message(&mut writer, &frame).await?;
+                    }
+                    Some(TurnMsg::Permission(_) | TurnMsg::Finished { .. }) | None => {}
                 }
             }
             incoming = in_rx.recv() => {
@@ -266,6 +304,9 @@ async fn handle_line<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    if acp_permission::route_response(&mut shell.pending_permission, line) {
+        return Ok(());
+    }
     match step(shell, line) {
         Step::Messages(messages) => write_messages(writer, &messages).await,
         Step::Cancel {
@@ -309,8 +350,10 @@ fn start_turn(
         gate: gate.clone(),
     });
     let tx = frame_tx.clone();
+    let ask_timeout = shell.permission.asks().then(|| shell.permission.timeout());
     *turn_task = Some(AbortOnDrop(tokio::spawn(async move {
-        let stop_reason = drive_stub_turn(&session_id, &text, &gate, |frame| {
+        let ask = ask_timeout.map(|timeout| Ask { timeout, tx: &tx });
+        let stop_reason = drive_stub_turn(&session_id, &text, &gate, ask, |frame| {
             tx.send(TurnMsg::Frame(frame)).is_ok()
         })
         .await;
@@ -322,6 +365,7 @@ async fn drive_stub_turn(
     session_id: &str,
     text: &str,
     gate: &CancelGate,
+    ask: Option<Ask<'_>>,
     mut emit: impl FnMut(Value) -> bool,
 ) -> &'static str {
     if gate.is_cancelled() {
@@ -339,6 +383,30 @@ async fn drive_stub_turn(
         }
         if gate.pause(STREAM_STEP).await {
             return "cancelled";
+        }
+    }
+    if let Some(ask) = ask {
+        let tool = ToolCall {
+            id: TOOL_CALL_ID,
+            title: TOOL_TITLE,
+            kind: TOOL_KIND,
+            prompt: text,
+        };
+        let decision = acp_permission::request(session_id, &tool, ask.timeout, gate, |request| {
+            ask.tx.send(TurnMsg::Permission(request)).is_ok()
+        })
+        .await;
+        match decision {
+            Decision::Allow => {}
+            Decision::Cancelled => return "cancelled",
+            Decision::Deny(reason) => {
+                let denied = acp_permission::denied_update(session_id, &tool, reason);
+                return if emit(denied) {
+                    "end_turn"
+                } else {
+                    "cancelled"
+                };
+            }
         }
     }
     if gate.is_cancelled() || !emit(session_update(session_id, tool_start(text))) {
@@ -406,7 +474,7 @@ fn tool_start(text: &str) -> Value {
         "sessionUpdate": "tool_call",
         "toolCallId": TOOL_CALL_ID,
         "title": TOOL_TITLE,
-        "kind": "other",
+        "kind": TOOL_KIND,
         "status": "in_progress",
         "rawInput": { "prompt": raw_prompt(text) }
     })
@@ -758,6 +826,8 @@ mod tests {
             initialized: false,
             sessions: Default::default(),
             inflight: None,
+            permission: super::Policy::deny(),
+            pending_permission: None,
         }
     }
 
@@ -1247,7 +1317,7 @@ mod tests {
         let gate = CancelGate::new();
         let cancel_after = gate.clone();
         let mut frames = Vec::new();
-        let stop = drive_stub_turn("sess", "cancel me", &gate, |frame| {
+        let stop = drive_stub_turn("sess", "cancel me", &gate, None, |frame| {
             frames.push(frame);
             if frames.len() == 2 {
                 cancel_after.cancel();
@@ -1265,7 +1335,7 @@ mod tests {
         let gate = CancelGate::new();
         gate.cancel();
         let mut frames = Vec::new();
-        let stop = drive_stub_turn("sess", "hi", &gate, |frame| {
+        let stop = drive_stub_turn("sess", "hi", &gate, None, |frame| {
             frames.push(frame);
             true
         })
