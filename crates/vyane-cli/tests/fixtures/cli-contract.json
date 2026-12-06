@@ -270,7 +270,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Start the bearer-authenticated loopback HTTP API server\n\nUsage: vyane serve [OPTIONS]\n\nOptions:\n      --addr <ADDR>            Loopback listen address. Non-loopback addresses are rejected [default: 127.0.0.1:9721]\n      --config <PATH>          Config file to load instead of the default user + project files\n      --rules-manifest <PATH>  Optional rules manifest YAML file to prepend to each task's system prompt; falls back to `VYANE_RULES_MANIFEST`. Omitted or empty means no manifest is read\n      --rules-target <TARGET>  Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to `default`\n  -h, --help                   Print help\n",
+    "stdout": "Start the bearer-authenticated loopback HTTP API server\n\nUsage: vyane serve [OPTIONS]\n\nOptions:\n      --addr <ADDR>                   Loopback listen address. Non-loopback addresses are rejected [default: 127.0.0.1:9721]\n      --config <PATH>                 Config file to load instead of the default user + project files\n      --rules-manifest <PATH>         Optional rules manifest YAML file to prepend to each task's system prompt; falls back to `VYANE_RULES_MANIFEST`. Omitted or empty means no manifest is read\n      --rules-target <TARGET>         Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to `default`\n      --webhook-secret-env <ENV_VAR>  Enable signed webhook intake at `POST /v1/webhooks/{source}`, reading the shared HMAC secret (at least 32 bytes) from the named environment variable. The secret itself is never passed on the command line\n  -h, --help                          Print help\n",
     "stderr": ""
   },
   {

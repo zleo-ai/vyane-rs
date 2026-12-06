@@ -1389,6 +1389,234 @@ fn remove_control_if_matches(paths: &DaemonPaths, instance_id: &str) {
     let _ = sync_directory(&paths.data_dir);
 }
 
+/// Most schedules one [`tick_due_schedules`] call advances.
+pub(crate) const SCHEDULE_TICK_BATCH: usize = 64;
+
+/// Result of one scheduler tick.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleTick {
+    /// Schedules this tick triggered, after their atomic advance. Each one has
+    /// one more run in flight; the runner must call
+    /// [`vyane_task::SqliteDispatchStore::finish_run`] when that run ends.
+    pub triggered: Vec<vyane_task::ScheduleRecord>,
+    /// Due schedules another scheduler advanced first, or that reached their
+    /// in-flight limit between the read and the write.
+    pub skipped: Vec<String>,
+}
+
+/// Advance every due schedule of the local owner at `now`.
+///
+/// This is a polling hook, not a loop: callers decide the cadence and what a
+/// trigger runs. It changes nothing in the default workflow or goal daemon.
+#[allow(dead_code)] // Embedding hook; the bundled daemon does not run schedules yet.
+pub(crate) fn tick_due_schedules(
+    store: &vyane_task::SqliteDispatchStore,
+    now: DateTime<Utc>,
+) -> vyane_task::Result<ScheduleTick> {
+    tick_due_schedules_for(store, LOCAL_TASK_OWNER, now, SCHEDULE_TICK_BATCH)
+}
+
+/// [`tick_due_schedules`] for an explicit owner and batch size.
+///
+/// Each trigger goes through [`vyane_task::SqliteDispatchStore::mark_triggered`]
+/// with the revision read in the same tick, so two schedulers racing on one
+/// database trigger a schedule at most once per due slot, and a schedule never
+/// exceeds its `max_concurrency` runs in flight. Losing such a race is a skip,
+/// not an error; any other store error stops the tick.
+pub(crate) fn tick_due_schedules_for(
+    store: &vyane_task::SqliteDispatchStore,
+    owner: &str,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> vyane_task::Result<ScheduleTick> {
+    let due = store.due_schedules(owner, now, limit)?;
+    trigger_due_snapshot(store, owner, due, now)
+}
+
+/// Trigger each schedule of a due list read earlier, skipping any that another
+/// scheduler advanced (or that filled up) since that read.
+fn trigger_due_snapshot(
+    store: &vyane_task::SqliteDispatchStore,
+    owner: &str,
+    due: Vec<vyane_task::ScheduleRecord>,
+    now: DateTime<Utc>,
+) -> vyane_task::Result<ScheduleTick> {
+    let mut tick = ScheduleTick::default();
+    for schedule in due {
+        match store.mark_triggered(owner, &schedule.id, schedule.revision, now) {
+            Ok(record) => tick.triggered.push(record),
+            Err(
+                vyane_task::TaskStoreError::Conflict { .. }
+                | vyane_task::TaskStoreError::InvalidInput(_)
+                | vyane_task::TaskStoreError::NotFound { .. },
+            ) => tick.skipped.push(schedule.id),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(tick)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod schedule_tick_tests {
+    use super::*;
+    use vyane_task::{ScheduleSpec, SqliteDispatchStore};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn store() -> (tempfile::TempDir, SqliteDispatchStore) {
+        let dir = crate::test_support::private_tempdir();
+        let store = SqliteDispatchStore::open(dir.path().join("dispatch.db")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn tick_advances_only_due_schedules() {
+        let (_dir, store) = store();
+        store
+            .create_schedule(
+                LOCAL_TASK_OWNER,
+                ScheduleSpec::new("due", 60, at(100)),
+                at(0),
+            )
+            .unwrap();
+        store
+            .create_schedule(
+                LOCAL_TASK_OWNER,
+                ScheduleSpec::new("later", 60, at(500)),
+                at(0),
+            )
+            .unwrap();
+        let mut disabled = ScheduleSpec::new("off", 60, at(50));
+        disabled.enabled = false;
+        store
+            .create_schedule(LOCAL_TASK_OWNER, disabled, at(0))
+            .unwrap();
+        store
+            .create_schedule("someone-else", ScheduleSpec::new("due", 60, at(50)), at(0))
+            .unwrap();
+
+        let tick = tick_due_schedules(&store, at(130)).unwrap();
+        assert_eq!(tick.skipped, Vec::<String>::new());
+        assert_eq!(tick.triggered.len(), 1);
+        let record = &tick.triggered[0];
+        assert_eq!(record.id, "due");
+        assert_eq!(record.in_flight, 1);
+        assert_eq!(record.trigger_count, 1);
+        assert_eq!(record.next_due_at, at(160));
+        assert_eq!(record.last_triggered_at, Some(at(130)));
+        let other = store.get_schedule("someone-else", "due").unwrap().unwrap();
+        assert_eq!(other.trigger_count, 0);
+    }
+
+    #[test]
+    fn tick_respects_the_reentrancy_limit_until_the_run_finishes() {
+        let (_dir, store) = store();
+        store
+            .create_schedule(LOCAL_TASK_OWNER, ScheduleSpec::new("job", 10, at(0)), at(0))
+            .unwrap();
+        assert_eq!(
+            tick_due_schedules(&store, at(0)).unwrap().triggered.len(),
+            1
+        );
+        // Due again, but the single allowed run is still in flight.
+        let blocked = tick_due_schedules(&store, at(25)).unwrap();
+        assert!(blocked.triggered.is_empty());
+        assert!(blocked.skipped.is_empty());
+        store.finish_run(LOCAL_TASK_OWNER, "job", at(26)).unwrap();
+        let resumed = tick_due_schedules(&store, at(27)).unwrap();
+        assert_eq!(resumed.triggered.len(), 1);
+        // Missed slots are skipped, not replayed.
+        assert_eq!(resumed.triggered[0].trigger_count, 2);
+        assert_eq!(resumed.triggered[0].next_due_at, at(30));
+    }
+
+    #[test]
+    fn tick_allows_bounded_concurrency() {
+        let (_dir, store) = store();
+        let mut spec = ScheduleSpec::new("fan", 10, at(0));
+        spec.max_concurrency = 2;
+        store
+            .create_schedule(LOCAL_TASK_OWNER, spec, at(0))
+            .unwrap();
+        assert_eq!(
+            tick_due_schedules(&store, at(0)).unwrap().triggered.len(),
+            1
+        );
+        assert_eq!(
+            tick_due_schedules(&store, at(10)).unwrap().triggered.len(),
+            1
+        );
+        assert!(
+            tick_due_schedules(&store, at(20))
+                .unwrap()
+                .triggered
+                .is_empty()
+        );
+        let record = store
+            .get_schedule(LOCAL_TASK_OWNER, "fan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.in_flight, 2);
+    }
+
+    #[test]
+    fn competing_ticks_trigger_each_slot_once() {
+        let (_dir, store) = store();
+        store
+            .create_schedule(
+                LOCAL_TASK_OWNER,
+                ScheduleSpec::new("race", 60, at(0)),
+                at(0),
+            )
+            .unwrap();
+        // Two schedulers read the same due list before either writes.
+        let first_read = store.due_schedules(LOCAL_TASK_OWNER, at(5), 10).unwrap();
+        let second_read = store.due_schedules(LOCAL_TASK_OWNER, at(5), 10).unwrap();
+        let first = trigger_due_snapshot(&store, LOCAL_TASK_OWNER, first_read, at(5)).unwrap();
+        let second = trigger_due_snapshot(&store, LOCAL_TASK_OWNER, second_read, at(5)).unwrap();
+        assert_eq!(first.triggered.len(), 1);
+        assert!(first.skipped.is_empty());
+        assert!(second.triggered.is_empty());
+        assert_eq!(second.skipped, ["race"]);
+        let record = store
+            .get_schedule(LOCAL_TASK_OWNER, "race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.trigger_count, 1);
+        assert_eq!(record.in_flight, 1);
+    }
+
+    #[test]
+    fn tick_batch_is_bounded_and_reports_store_errors() {
+        let (_dir, store) = store();
+        for index in 0..5 {
+            store
+                .create_schedule(
+                    LOCAL_TASK_OWNER,
+                    ScheduleSpec::new(format!("s{index}"), 60, at(index)),
+                    at(0),
+                )
+                .unwrap();
+        }
+        let tick = tick_due_schedules_for(&store, LOCAL_TASK_OWNER, at(10), 3).unwrap();
+        assert_eq!(
+            tick.triggered
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s0", "s1", "s2"]
+        );
+        assert_eq!(
+            tick_due_schedules(&store, at(10)).unwrap().triggered.len(),
+            2
+        );
+        assert!(tick_due_schedules_for(&store, LOCAL_TASK_OWNER, at(10), 0).is_err());
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

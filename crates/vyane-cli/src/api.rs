@@ -1923,10 +1923,20 @@ async fn no_store_goal_read_responses(request: Request, next: Next) -> Response 
     }
 }
 
+#[cfg(test)]
 fn router_from_parts(
     service: VyaneService,
     tasks: TaskSupervisor,
     bearer_token: &str,
+) -> Result<Router> {
+    router_from_parts_with_webhooks(service, tasks, bearer_token, None)
+}
+
+fn router_from_parts_with_webhooks(
+    service: VyaneService,
+    tasks: TaskSupervisor,
+    bearer_token: &str,
+    webhooks: Option<crate::webhook::WebhookConfig>,
 ) -> Result<Router> {
     let goals = service.goal_reader(OwnerContext::single_user_local())?;
     let state = ApiState {
@@ -1935,7 +1945,8 @@ fn router_from_parts(
         goals: Arc::new(goals),
     };
 
-    Ok(Router::new()
+    let webhook_inbox = webhooks.map(crate::webhook::WebhookInbox::new);
+    let mut authenticated = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/dispatch", post(dispatch))
         .route("/v1/dispatch/stream", post(dispatch_stream))
@@ -1958,12 +1969,28 @@ fn router_from_parts(
         )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+        .merge(crate::approval::router(crate::approval::ApprovalBook::new(
+            crate::approval::DEFAULT_CAPACITY,
+        )));
+    if let Some(inbox) = &webhook_inbox {
+        authenticated = authenticated.merge(crate::webhook::listing_router(inbox.clone()));
+    }
+    let mut router = authenticated
         .layer(middleware::from_fn(require_loopback_authority))
         .layer(middleware::from_fn_with_state(
             ApiBearerToken(Arc::from(bearer_token)),
             require_api_bearer,
-        ))
-        .layer(middleware::from_fn(no_store_goal_read_responses)))
+        ));
+    if let Some(inbox) = webhook_inbox {
+        // Webhook senders authenticate with an HMAC signature instead of the
+        // bearer capability, so intake sits outside the bearer layer. It still
+        // requires a loopback authority, like every other route.
+        router = router.merge(
+            crate::webhook::intake_router(inbox)
+                .layer(middleware::from_fn(require_loopback_authority)),
+        );
+    }
+    Ok(router.layer(middleware::from_fn(no_store_goal_read_responses)))
 }
 
 /// Build the bearer-authenticated axum router against this service's durable
@@ -1986,16 +2013,36 @@ pub async fn build_router_with_task_db(
     task_db_path: impl AsRef<FsPath>,
     bearer_token: &str,
 ) -> Result<Router> {
+    build_router_with_options(service, task_db_path, bearer_token, None).await
+}
+
+/// [`build_router_with_task_db`] plus the opt-in signed webhook intake.
+pub(crate) async fn build_router_with_options(
+    service: VyaneService,
+    task_db_path: impl AsRef<FsPath>,
+    bearer_token: &str,
+    webhooks: Option<crate::webhook::WebhookConfig>,
+) -> Result<Router> {
     crate::daemon::validate_bearer_token(bearer_token)?;
     let tasks = TaskSupervisor::open(task_db_path)
         .await
         .map_err(|error| anyhow::anyhow!("open task metadata database: {error}"))?;
-    router_from_parts(service, tasks, bearer_token)
+    router_from_parts_with_webhooks(service, tasks, bearer_token, webhooks)
 }
 
 /// Run the API server until interrupted. The caller loads the service and hands
 /// it in; this function owns the listener and graceful shutdown.
+#[allow(dead_code)] // Public embedding entrypoint; the CLI passes its webhook option.
 pub async fn run_server(service: VyaneService, addr: SocketAddr) -> Result<()> {
+    run_server_with_webhooks(service, addr, None).await
+}
+
+/// [`run_server`] with an optional signed webhook intake route.
+pub(crate) async fn run_server_with_webhooks(
+    service: VyaneService,
+    addr: SocketAddr,
+    webhooks: Option<crate::webhook::WebhookConfig>,
+) -> Result<()> {
     if !addr.ip().is_loopback() {
         anyhow::bail!("vyane serve only accepts loopback listen addresses");
     }
@@ -2033,7 +2080,7 @@ pub async fn run_server(service: VyaneService, addr: SocketAddr) -> Result<()> {
     if recovered > 0 {
         tracing::warn!(recovered, "marked abandoned REST tasks interrupted");
     }
-    let router = router_from_parts(service, tasks.clone(), &token)?;
+    let router = router_from_parts_with_webhooks(service, tasks.clone(), &token, webhooks)?;
     eprintln!(
         "{}",
         crate::output::format_serve_listening_line(addr, token_path.display())
@@ -6299,3 +6346,8 @@ mod tests {
         assert!(!is_caller_fault("internal panic"));
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "api_webhook_tests.rs"]
+mod webhook_tests;
