@@ -1,7 +1,7 @@
 //! Operating-system sandbox policies and backend detection.
 //!
 //! This module is opt-in. No adapter calls it, and building a policy never
-//! starts a process. It holds three pieces:
+//! starts a process. It holds four pieces:
 //!
 //! - [`seatbelt`]: a macOS Seatbelt (SBPL) profile generator and a
 //!   `sandbox-exec` argv builder with a read-only and a restricted-writable
@@ -11,6 +11,10 @@
 //! - [`SandboxBackend`] and [`detect_sandbox_capabilities`]: an honest report
 //!   of which OS mechanism this host offers. Windows reports Job Object process
 //!   containment, which is not a filesystem or network sandbox.
+//! - [`wrap`]: [`prepare_sandboxed_command`], an opt-in argv transform that
+//!   wraps a subprocess with a policy. Disabled by default; when enabled it
+//!   wraps with `sandbox-exec` on macOS and otherwise fails closed with
+//!   [`SandboxError::UnsupportedBackend`] instead of running unconfined.
 //!
 //! Every path that reaches a policy goes through the same checks: it must be
 //! non-empty valid UTF-8, absolute, free of control characters (NUL, newline,
@@ -21,6 +25,12 @@
 
 pub mod landlock;
 pub mod seatbelt;
+pub mod wrap;
+
+pub use wrap::{
+    CommandProblem, SandboxError, SandboxPolicy, SandboxWrapConfig, SandboxedCommand,
+    prepare_sandboxed_command,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
