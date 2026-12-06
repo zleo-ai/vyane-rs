@@ -21,8 +21,14 @@
 //! ```
 //!
 //! * `-p` / `--print` with `--output-format json` emits one JSON object and
-//!   exits. This adapter reads that object only. It does not pass
-//!   `stream-json`, and it does not invoke the `acp` subcommand.
+//!   exits. [`Harness::run`] reads that object only. It does not invoke the
+//!   `acp` subcommand.
+//! * [`Harness::run_stream`] passes `--output-format stream-json` instead
+//!   (without `--stream-partial-output`) and maps each line through
+//!   `agent_stream`: thinking deltas, assistant text, tool starts and tool
+//!   results. The final answer and session id come from the last `result`
+//!   line, read with the same rules as the one-round document; its `usage`
+//!   object is kept. The CLI has no permission-request event in print mode.
 //! * The prompt is one positional argument after `--`, so task text that
 //!   starts with `-` cannot be parsed as a CLI flag.
 //! * [`Sandbox::ReadOnly`] passes `--mode ask` and does not pass `--force`,
@@ -68,11 +74,11 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::target::{Endpoint, HarnessKind, Sandbox};
-use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome};
+use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
 
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, materialize_env, parent_env_snapshot,
-    run_capture_with_pinned,
+    run_capture_with_pinned, run_stream_capture_with_pinned,
 };
 
 /// Metered key. Removed from the child so the local subscription login is used.
@@ -140,6 +146,12 @@ impl CursorCliHarness {
     }
 
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
+        self.classify(result, false)
+    }
+
+    /// Classify a run. In stream mode stdout holds many event lines; only the
+    /// last `result` line is the one-round document, and its usage is kept.
+    fn classify(&self, result: RunResult, stream: bool) -> Result<HarnessOutcome> {
         match result.termination {
             Termination::Cancelled => Err(VyaneError::cancelled()),
             Termination::TimedOut => Err(VyaneError::new(
@@ -148,7 +160,15 @@ impl CursorCliHarness {
             )),
             Termination::Exited(code) => {
                 if code == 0 {
-                    let parsed = parse_cursor_json(&result.stdout);
+                    let (document, usage) = if stream {
+                        match crate::agent_stream::last_result_line(&result.stdout) {
+                            Some(line) => (line, crate::agent_stream::result_usage(line)),
+                            None => ("", None),
+                        }
+                    } else {
+                        (result.stdout.as_str(), None)
+                    };
+                    let parsed = parse_cursor_json(document);
                     if parsed.is_error {
                         let subtype = match parsed.subtype.as_deref() {
                             Some(subtype) => format!(" ({subtype})"),
@@ -165,7 +185,7 @@ impl CursorCliHarness {
                     Ok(HarnessOutcome {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
-                        usage: None,
+                        usage,
                         exit_code: code,
                         duration: result.duration,
                     })
@@ -242,13 +262,23 @@ fn strip_subscription_overrides(env: &mut BTreeMap<String, String>) {
 /// endpoint. Callers must not spawn after that error. The program name is
 /// [`BIN`], not an `agent` subcommand in this vector.
 fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
+    build_argv_with_format(job, "json")
+}
+
+/// [`build_argv`] for [`Harness::run_stream`]: the same flags with
+/// `--output-format stream-json`.
+fn build_stream_argv(job: &HarnessJob) -> Result<Vec<String>> {
+    build_argv_with_format(job, "stream-json")
+}
+
+fn build_argv_with_format(job: &HarnessJob, format: &str) -> Result<Vec<String>> {
     let mode_args = sandbox_args(job.sandbox)?;
     reject_custom_endpoint(job.endpoint.as_ref())?;
 
     let mut args = vec![
         "-p".to_string(),
         "--output-format".to_string(),
-        "json".to_string(),
+        format.to_string(),
     ];
 
     if !job.model.as_str().is_empty() {
@@ -410,6 +440,42 @@ impl Harness for CursorCliHarness {
         .await?;
 
         self.classify_result(result)
+    }
+
+    async fn run_stream(
+        &self,
+        job: HarnessJob,
+        cancel: CancellationToken,
+        on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
+    ) -> Result<HarnessOutcome> {
+        let argv = build_stream_argv(&job)?;
+        let env = self.build_env(&job);
+
+        tracing::debug!(
+            harness = KIND,
+            mode = "stream",
+            argc = argv.len(),
+            env_keys = %env_key_list(&env),
+            "spawning cursor-cli harness (streaming)"
+        );
+
+        let mut on_event = on_event;
+        let result = run_stream_capture_with_pinned(
+            &self.bin,
+            &argv,
+            job.workdir.as_deref(),
+            None,
+            &env,
+            RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone()),
+            Box::new(move |line: &str| {
+                for event in crate::agent_stream::parse_line(line) {
+                    on_event(event);
+                }
+            }),
+        )
+        .await?;
+
+        self.classify(result, true)
     }
 }
 

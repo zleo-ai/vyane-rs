@@ -3897,7 +3897,8 @@ async fn dispatch_stream_harness_success_delivers_all_deltas_and_records() {
                 vyane_kernel::StreamDispatchEvent::ToolUse { name, summary } => {
                     collected.push(format!("tool:{name}:{summary}"));
                 }
-                vyane_kernel::StreamDispatchEvent::ReasoningDelta(_) => {}
+                vyane_kernel::StreamDispatchEvent::ReasoningDelta(_)
+                | vyane_kernel::StreamDispatchEvent::ToolResult { .. } => {}
             },
         )
         .await

@@ -695,6 +695,8 @@ data: {"type":"delta","text":"Here is "}
 
 data: {"type":"tool_use","name":"Read","summary":"{\"path\":\"src/lib.rs\"}"}
 
+data: {"type":"tool_result","name":"Read","summary":"ok","is_error":false}
+
 data: {"type":"delta","text":"a function..."}
 
 data: {"type":"finished","record":{...},"output":"Here is a function..."}

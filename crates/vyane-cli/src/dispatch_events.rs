@@ -6,7 +6,8 @@
 //!
 //! 1. exactly one `start` once the run has an id, or no `start` when the
 //!    invocation is rejected before a run exists;
-//! 2. zero or more `text_delta`, `reasoning_delta` and `tool_use` events
+//! 2. zero or more `text_delta`, `reasoning_delta`, `tool_use` and
+//!    `tool_result` events
 //!    while the target runs (only on the streaming path);
 //! 3. at most one `usage` event when the run reported token usage;
 //! 4. exactly one terminal event: `result` when a run record exists (any
@@ -104,7 +105,26 @@ pub(crate) fn emit_stream_event(event: &StreamDispatchEvent) {
         StreamDispatchEvent::ToolUse { name, summary } => {
             emit("tool_use", ToolUseBody { name, summary });
         }
+        StreamDispatchEvent::ToolResult {
+            name,
+            summary,
+            is_error,
+        } => emit(
+            "tool_result",
+            ToolResultBody {
+                name,
+                summary,
+                is_error: *is_error,
+            },
+        ),
     }
+}
+
+#[derive(Serialize)]
+struct ToolResultBody<'a> {
+    name: &'a str,
+    summary: &'a str,
+    is_error: bool,
 }
 
 #[derive(Serialize)]

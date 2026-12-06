@@ -136,6 +136,7 @@
 //! [`native::NativePresence`] updates that table in this process. It does not
 //! spawn a helper, and it does not change the Claude Code or Codex adapters.
 
+mod agent_stream;
 pub mod agents_md;
 pub mod agy;
 mod claude_code;
