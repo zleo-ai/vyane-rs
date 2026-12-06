@@ -23,8 +23,10 @@ POSIX process groups, `waitid`, Linux pinned workdirs, and the bubblewrap
 native sandbox are still absent. Windows does implement Job Object containment,
 orphan-descendant reaping on job close, birth-fingerprint daemon termination,
 loopback datagram daemon stop, sibling-lock ledger/audit concurrency, and
-`securefile` privacy checks. Those controls are not an OS sandbox. See the
-boundary below.
+`securefile` privacy checks. `vyane_harness::sandbox::detect_sandbox_capabilities`
+reports `SandboxBackend::WindowsJobObject` (`process_tree: true`,
+`filesystem: false`, `network: false`): those controls are process-tree
+containment, not an OS sandbox. See the boundary below.
 
 ## Offline checks and platform coverage
 
@@ -76,10 +78,12 @@ CLI contracts. The platform split in source is:
   detach acceptance tests remain `cfg(unix)` and do not certify those Unix
   lifecycle cases on Windows.
 - Harness children take the same kind of job from
-  `vyane-harness` `spawn_with_job` / `attach_child_to_job`. After the direct
-  child exits, `cleanup_residual_job` polls `JobObject::active_processes` and
-  can call `TerminateJobObject`. This is tree containment for that spawn. It
-  is not a Linux pid-namespace or bubblewrap sandbox.
+  `vyane-harness` `spawn_with_job` / `attach_child_to_job` (including
+  `ResidentChild::spawn` used by the explicitly constructed resident
+  `CodexAppServerHarness`). After the direct child exits,
+  `cleanup_residual_job` polls `JobObject::active_processes` and can call
+  `TerminateJobObject`. This is tree containment for that spawn. It is not a
+  Linux pid-namespace, bubblewrap, Landlock, or Seatbelt sandbox.
 - Orphan-descendant classification and reaping live in `vyane_core::proc`
   (`classify_orphan_descendants`, `reap_orphan_descendants`,
   `OrphanReapPolicy`, `VYANE_ACP_JOB`). Closing a kill-on-close `JobObject`
@@ -111,9 +115,13 @@ CLI contracts. The platform split in source is:
 - `securefile` treats a symlink or a mount-point junction at the leaf as a
   link and rejects it. Privacy on Windows is the owner plus a DACL whose allow
   entries are the current user, SYSTEM, Administrators, or OWNER RIGHTS. SQLite
-  openers in `vyane-task`, `vyane-message`, `vyane-agent`, and `vyane-goal`,
-  and `FsSessionStore`, use these helpers. That is not a claim that every
-  reparse point or every inherited ACE has been given a Unix-mode equivalent.
+  openers in `vyane-task` (both `tasks.sqlite3` via `SqliteTaskStore` and
+  `dispatch.db` via `SqliteDispatchStore`), `vyane-message`, `vyane-agent`, and
+  `vyane-goal`, and `FsSessionStore`, use these helpers. Read-only inspection
+  through `SessionStore::inspect_snapshot` (`GET /v1/sessions/:id` and
+  `vyane_session_inspect`) is strictly non-mutating and does not repair
+  permissions or create locks. That is not a claim that every reparse point or
+  every inherited ACE has been given a Unix-mode equivalent.
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
   rotations, and `vyane-ledger::audit` appends lock on sibling
   `.{file}.vyane-lock` files so Windows mandatory `LockFileEx` locking does
@@ -127,19 +135,26 @@ CLI contracts. The platform split in source is:
   `proc_unavailable`. It does not list or stop Windows job descendants.
 - `vyane acp` is a canned stdio stub by default and spawns no process when all
   `VYANE_ACP_*` variables are unset. When `VYANE_ACP_WARM_IDLE` is set to a
-  positive millisecond count, it keeps one warm sleeper child per session via
-  `WarmSessionManager`, assigns that child to a `JobObject` on Windows, and
-  invokes `reap_orphan_descendants` on `session/cancel` (closing the job tree
-  unless `VYANE_ACP_JOB=0`). Even with opt-in gates enabled, `vyane acp` does
-  not dispatch a target or call a model.
+  positive millisecond count, it keeps up to `VYANE_ACP_WARM_MAX` (default 32)
+  warm sleeper children via `WarmSessionManager`, assigns each child to a
+  `JobObject` on Windows, and invokes `reap_orphan_descendants` on
+  `session/cancel` (closing the job tree unless `VYANE_ACP_JOB=0`). Opting into
+  `VYANE_ACP_REAL=1` or `VYANE_ACP_BACKEND=service` (with optional
+  `VYANE_ACP_TARGET` and `VYANE_ACP_SESSION_STORE=1`) streams real dispatch
+  events via `project_session_update` and enables `session/load`, following the
+  same Windows harness and direct-HTTP boundaries as `vyane dispatch`.
 - The resident AgentRun host is Linux-only: `daemon_agent` is
   `cfg(target_os = "linux")`. A Windows `vyane daemon` still runs the workflow
   supervisor, `resident_broker`, and an optional goal supervisor.
 - Native command tools and `AgyHarness` require Linux bubblewrap. The non-Unix
   harness spawn path drops the pinned workdir descriptor, the seccomp filter,
-  and the command file descriptors used by the Linux native lane. There is no
-  Windows AppContainer, restricted token, Landlock, or Seatbelt equivalent in
-  this tree.
+  and the command file descriptors used by the Linux native lane. The opt-in
+  `vyane_harness::sandbox` module adds macOS Seatbelt SBPL generation and
+  plain-data Linux Landlock ruleset validation (neither is wired into default
+  harness spawns yet), and `detect_sandbox_capabilities` reports
+  `SandboxBackend::WindowsJobObject` on Windows (`process_tree: true`,
+  `filesystem: false`, `network: false`). There is still no Windows
+  AppContainer or restricted-token OS sandbox in this tree.
 
 The Windows CI lane is a hard failure gate. Linux and macOS retain their
 existing test process splits and Linux sandbox prerequisites.
