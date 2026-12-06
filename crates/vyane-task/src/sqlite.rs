@@ -20,7 +20,7 @@ use crate::{
 
 pub const SCHEMA_VERSION: u32 = 3;
 const RECORD_SCHEMA: u32 = 1;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(unix, windows))]
 const DATABASE_CREATE_ATTEMPTS: usize = 128;
 #[cfg(any(unix, windows))]
@@ -648,13 +648,13 @@ impl TaskStore for SqliteTaskStore {
     }
 }
 
-fn configure_connection(connection: &Connection) -> Result<()> {
+pub(crate) fn configure_connection(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     Ok(())
 }
 
-fn enable_wal(connection: &Connection) -> Result<()> {
+pub(crate) fn enable_wal(connection: &Connection) -> Result<()> {
     let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
     loop {
         match connection.pragma_update(None, "journal_mode", "WAL") {
@@ -1152,7 +1152,7 @@ fn normalize_schema_sql(sql: &str) -> String {
     normalized
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
+pub(crate) fn open_database(path: &Path) -> Result<Connection> {
     #[cfg(unix)]
     {
         reject_symlink_components(path)?;
@@ -1174,7 +1174,7 @@ fn open_database(path: &Path) -> Result<Connection> {
 }
 
 #[cfg(unix)]
-fn prepare_database_path(path: &Path) -> Result<()> {
+pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let parent = path
@@ -1327,7 +1327,7 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn prepare_database_path(path: &Path) -> Result<()> {
+pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .filter(|value| !value.as_os_str().is_empty())
@@ -1460,7 +1460,7 @@ fn validate_database_files_strict(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn validate_database_files(path: &Path) -> Result<()> {
+pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
     use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
 
     validate_database_file(path, true, false)?;
@@ -1552,7 +1552,7 @@ fn validate_database_file(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn prepare_database_path(path: &Path) -> Result<()> {
+pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -1566,7 +1566,7 @@ fn prepare_database_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn validate_database_files(path: &Path) -> Result<()> {
+pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
     // Keep this metadata-only. SQLite owns the descriptors for these files;
     // opening and dropping a second descriptor can silently destroy its
     // process-wide POSIX locks while a connection or transaction is live.
@@ -1576,7 +1576,7 @@ fn validate_database_files(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn validate_database_files(_path: &Path) -> Result<()> {
+pub(crate) fn validate_database_files(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -1664,7 +1664,7 @@ fn validate_database_file(path: &Path, required: bool) -> Result<()> {
     }
 }
 
-fn normalize_timestamp(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
+pub(crate) fn normalize_timestamp(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_millis(value.timestamp_millis()).ok_or_else(|| {
         TaskStoreError::InvalidInput("timestamp is outside SQLite millisecond range".into())
     })
@@ -1694,7 +1694,7 @@ fn normalize_lease(lease: Lease) -> Result<Lease> {
     })
 }
 
-fn user_version(connection: &Connection) -> Result<u32> {
+pub(crate) fn user_version(connection: &Connection) -> Result<u32> {
     let value: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(value).map_err(|_| {
         TaskStoreError::CorruptData(format!(
