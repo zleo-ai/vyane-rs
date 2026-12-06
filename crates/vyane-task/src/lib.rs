@@ -7,7 +7,12 @@
 //! identifiers and digests instead of relabelling private content as metadata.
 //! The SQLite backend provides transactional lifecycle transitions that are
 //! safe across processes and survive a process restart.
+//!
+//! [`SqliteDispatchStore`] adds generic work leases (claim, heartbeat,
+//! handoff, release, expiry) and fixed-interval schedules in a separate
+//! database file, leaving the task schema unchanged.
 
+mod dispatch;
 mod error;
 mod model;
 mod sqlite;
@@ -15,6 +20,11 @@ mod store;
 #[cfg(test)]
 mod test_support;
 
+pub use dispatch::{
+    DISPATCH_SCHEMA_VERSION, LeaseHandoff, MAX_HANDOFF_SUMMARY_CHARS, MAX_LEASE_TTL,
+    MAX_SCHEDULE_CONCURRENCY, MAX_SCHEDULE_INTERVAL_SECS, ScheduleRecord, ScheduleSpec,
+    SqliteDispatchStore, WorkLease, sanitize_handoff_summary,
+};
 pub use error::{Result, TaskStoreError};
 pub use model::{
     ControllerRef, FailureCode, Lease, NewTask, TaskCursor, TaskDispatchPersistence, TaskEvent,
