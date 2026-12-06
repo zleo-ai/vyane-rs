@@ -36,6 +36,11 @@
 //! 9. **Opt-in secret-broker leases** — [`VyaneService::with_secret_broker`]
 //!    attaches a single-use credential lease. Without it, credential lookup
 //!    for a run is not performed by this hook.
+//! 10. **Opt-in roundtable** — [`RoundtableRunner`] collects ballots through
+//!     [`RoundtableTurnExecutor`] and records them on the goal crate's
+//!     consensus machine. [`ServiceRoundtableExecutor`] sends one turn through
+//!     [`VyaneService::dispatch`]. Ordinary dispatch and broadcast do not start
+//!     a roundtable.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -71,6 +76,7 @@ mod owner;
 mod quota_route;
 mod quota_snapshot_view;
 mod retry;
+mod roundtable;
 mod routing;
 mod rules;
 mod secret_hook;
@@ -207,6 +213,17 @@ pub use quota_snapshot_view::{
 pub use retry::{
     classify_attempt_error_class, classify_attempt_failover_reason, classify_attempt_retry,
     is_attempt_fatal_error, retry_reason_detail,
+};
+pub use roundtable::{
+    DEFAULT_ROUNDTABLE_OPINION_BYTES, DEFAULT_ROUNDTABLE_TURN_TIMEOUT_SECS,
+    MAX_ROUNDTABLE_ROLE_BYTES, MAX_ROUNDTABLE_TARGET_PART_BYTES, MAX_ROUNDTABLE_TOPIC_BYTES,
+    MAX_ROUNDTABLE_TURN_TIMEOUT_SECS, MAX_SERVICE_ROUNDTABLE_PARTICIPANTS,
+    MAX_SERVICE_ROUNDTABLE_ROUNDS, PARTICIPANT_UNAVAILABLE_REASON, ParticipantRunStatus,
+    ParticipantStatus, RoundTranscript, RoundtableConsensusState, RoundtableError,
+    RoundtableOutcome, RoundtableParticipant, RoundtablePriorBallot, RoundtableRequest,
+    RoundtableRequestError, RoundtableRunError, RoundtableRunner, RoundtableStance,
+    RoundtableTurnContext, RoundtableTurnExecutor, RoundtableTurnFault, RoundtableTurnProposal,
+    ServiceRoundtableExecutor, TurnRecord, UNUSABLE_OUTPUT_REASON,
 };
 pub use routing::{
     CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, effective_caller_exclusions,
