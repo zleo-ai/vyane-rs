@@ -729,6 +729,197 @@ printf '%s' '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens"
     assert!(matches!(&events[3], HarnessStreamEvent::Delta(text) if text == "codex final"));
 }
 
+async fn collect_stream(binary_name: &str, script: &str) -> (String, Vec<HarnessStreamEvent>) {
+    let dir = TempDir::new().unwrap();
+    let bin = write_script(&dir, binary_name, script);
+    let events = Arc::new(Mutex::new(Vec::<HarnessStreamEvent>::new()));
+    let callback_events = Arc::clone(&events);
+    let harness: Box<dyn Harness> = if binary_name.contains("claude") {
+        Box::new(ClaudeCodeHarness::with_binary(bin.to_string_lossy()))
+    } else {
+        Box::new(CodexCliHarness::with_binary(bin.to_string_lossy()))
+    };
+    let outcome = harness
+        .run_stream(
+            base_job("stream this"),
+            CancellationToken::new(),
+            Box::new(move |event| callback_events.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    (outcome.text, events.lock().unwrap().clone())
+}
+
+#[tokio::test]
+async fn claude_stream_fake_cli_resolves_tool_names_and_unknown_ids() {
+    let (text, events) = collect_stream(
+        "fake-claude-tool-name",
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"working "},{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"listed","is_error":false}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_missing","content":"nope","is_error":false}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"claude final","session_id":"claude-session","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )
+    .await;
+
+    assert_eq!(text, "claude final");
+    assert_eq!(events.len(), 6, "{events:?}");
+    assert!(matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "plan"));
+    assert!(matches!(&events[1], HarnessStreamEvent::Delta(text) if text == "working "));
+    assert!(matches!(
+        &events[2],
+        HarnessStreamEvent::ToolUse { name, summary }
+            if name == "Bash" && summary == r#"{"command":"ls"}"#
+    ));
+    assert!(matches!(
+        &events[3],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "Bash" && summary == "listed"
+    ));
+    assert!(matches!(
+        &events[4],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "toolu_missing" && summary == "nope"
+    ));
+    assert!(matches!(&events[5], HarnessStreamEvent::Delta(text) if text == "done"));
+}
+
+#[tokio::test]
+async fn claude_stream_fake_cli_evicts_old_tool_names_without_panic() {
+    let (text, events) = collect_stream(
+        "fake-claude-tool-cap",
+        r#"#!/bin/sh
+set -eu
+i=0
+while [ "$i" -le 1024 ]; do
+  printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"id-$i\",\"name\":\"tool-$i\",\"input\":{}}]}}"
+  i=$((i+1))
+done
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"id-0","content":"stale"}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"id-1024","content":"fresh"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"claude final","session_id":"claude-session","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )
+    .await;
+
+    assert_eq!(text, "claude final");
+    assert_eq!(events.len(), 1027, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        HarnessStreamEvent::ToolUse { name, .. } if name == "tool-0"
+    ));
+    assert!(matches!(
+        &events[1024],
+        HarnessStreamEvent::ToolUse { name, .. } if name == "tool-1024"
+    ));
+    assert!(matches!(
+        &events[1025],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "id-0" && summary == "stale"
+    ));
+    assert!(matches!(
+        &events[1026],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "tool-1024" && summary == "fresh"
+    ));
+}
+
+#[tokio::test]
+async fn codex_stream_fake_cli_resolves_tool_names_and_unknown_ids() {
+    let (text, events) = collect_stream(
+        "fake-codex-tool-name",
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' 'codex final' > "$out"
+printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"plan the edit"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"function_call","name":"read_file","call_id":"call_1","arguments":"{\"path\":\"a.rs\"}"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"function_call_output","call_id":"call_1","output":"fn main"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"function_call_output","call_id":"call_missing","output":"nope"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex final"}}'
+printf '%s' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )
+    .await;
+
+    assert_eq!(text, "codex final");
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert!(
+        matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "plan the edit")
+    );
+    assert!(matches!(
+        &events[1],
+        HarnessStreamEvent::ToolUse { name, summary }
+            if name == "read_file" && summary == r#"{"path":"a.rs"}"#
+    ));
+    assert!(matches!(
+        &events[2],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "read_file" && summary == "fn main"
+    ));
+    assert!(matches!(
+        &events[3],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "call_missing" && summary == "nope"
+    ));
+    assert!(matches!(&events[4], HarnessStreamEvent::Delta(text) if text == "codex final"));
+}
+
+#[tokio::test]
+async fn codex_stream_fake_cli_evicts_old_tool_names_without_panic() {
+    let (text, events) = collect_stream(
+        "fake-codex-tool-cap",
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' 'codex final' > "$out"
+i=0
+while [ "$i" -le 1024 ]; do
+  printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"function_call\",\"name\":\"tool-$i\",\"call_id\":\"call-$i\",\"arguments\":\"{}\"}}"
+  i=$((i+1))
+done
+printf '%s\n' '{"type":"item.completed","item":{"type":"function_call_output","call_id":"call-0","output":"stale"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"function_call_output","call_id":"call-1024","output":"fresh"}}'
+printf '%s' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )
+    .await;
+
+    assert_eq!(text, "codex final");
+    assert_eq!(events.len(), 1027, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        HarnessStreamEvent::ToolUse { name, .. } if name == "tool-0"
+    ));
+    assert!(matches!(
+        &events[1024],
+        HarnessStreamEvent::ToolUse { name, .. } if name == "tool-1024"
+    ));
+    assert!(matches!(
+        &events[1025],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "call-0" && summary == "stale"
+    ));
+    assert!(matches!(
+        &events[1026],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "tool-1024" && summary == "fresh"
+    ));
+}
+
 #[tokio::test]
 async fn codex_anthropic_messages_protocol_is_unsupported_before_spawn() {
     let dir = TempDir::new().unwrap();
