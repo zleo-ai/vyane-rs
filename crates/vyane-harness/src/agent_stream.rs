@@ -28,12 +28,20 @@
 //! summarized as `ok`, and a failure as a bounded error message, because the
 //! output of a file read can be large or sensitive.
 
+use std::collections::{HashMap, VecDeque};
+
 use serde_json::Value;
 use vyane_core::run::Usage;
 use vyane_core::traits::HarnessStreamEvent;
 
 /// Longest summary carried on a tool event, in characters.
 const SUMMARY_LIMIT: usize = 200;
+
+/// Most tool-call ids remembered for one live stream.
+///
+/// Each entry stores one id and one tool name. Dropping the oldest id keeps a
+/// long run from retaining every call until the process exits.
+pub(crate) const TOOL_NAME_INDEX_LIMIT: usize = 1024;
 
 /// Convert one stdout line into live events. Lines that are not JSON or not
 /// a known event produce nothing.
@@ -233,6 +241,90 @@ pub(crate) fn tool_result_event(
         summary,
         is_error: tool_result_is_error(value),
     })
+}
+
+/// Bounded `call id -> tool name` memory for one streaming run.
+///
+/// Insertion order is FIFO. Remembering an id that is already present updates
+/// the name and does not grow the index. Empty or whitespace-only ids and
+/// names are ignored. Past [`TOOL_NAME_INDEX_LIMIT`], the oldest id is removed
+/// before the new one is stored. If the index cannot shrink, the new id is
+/// skipped instead of panicking.
+#[derive(Debug, Default)]
+pub(crate) struct ToolNameIndex {
+    order: VecDeque<String>,
+    names: HashMap<String, String>,
+}
+
+impl ToolNameIndex {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn remember(&mut self, id: &str, name: &str) {
+        if id.trim().is_empty() || name.trim().is_empty() {
+            return;
+        }
+        if let Some(existing) = self.names.get_mut(id) {
+            if existing != name {
+                *existing = name.to_string();
+            }
+            return;
+        }
+        while self.names.len() >= TOOL_NAME_INDEX_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                return;
+            };
+            self.names.remove(&oldest);
+        }
+        if self.names.len() >= TOOL_NAME_INDEX_LIMIT {
+            return;
+        }
+        self.order.push_back(id.to_string());
+        self.names.insert(id.to_string(), name.to_string());
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, id: &str) -> Option<&str> {
+        self.names.get(id).map(String::as_str)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+}
+
+/// Tool-result event, preferring a recorded tool name when the caller has no
+/// explicit name and this object cites a known call id.
+///
+/// Claude results correlate on `tool_use_id`. Codex function-call output
+/// correlates on `call_id`. An explicit name, such as `exec_command`, stays as
+/// given. An unknown id falls through to [`tool_result_event`], which uses
+/// that id when the object has no tool name of its own.
+#[must_use]
+pub(crate) fn tool_result_event_named(
+    value: &Value,
+    explicit: Option<&str>,
+    names: &ToolNameIndex,
+) -> Option<HarnessStreamEvent> {
+    let resolved = explicit
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            first_nonempty_str(value, &["tool_use_id", "call_id"])
+                .and_then(|id| names.get(id))
+                .map(str::to_string)
+        });
+    tool_result_event(value, resolved.as_deref())
 }
 
 fn reasoning_text(value: &Value) -> Option<String> {
@@ -500,5 +592,91 @@ mod tests {
             parse_line(r#"{"type":"user","message":{"content":[{"type":"text","text":"x"}]}}"#)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn tool_name_index_updates_in_place_and_evicts_the_oldest_without_panic() {
+        let mut index = ToolNameIndex::new();
+        assert!(index.is_empty());
+        index.remember("  ", "Bash");
+        index.remember("id-blank", "   ");
+        assert!(index.is_empty());
+
+        for i in 0..TOOL_NAME_INDEX_LIMIT {
+            index.remember(&format!("id-{i}"), "Bash");
+        }
+        assert_eq!(index.len(), TOOL_NAME_INDEX_LIMIT);
+        index.remember("id-0", "read_file");
+        assert_eq!(index.len(), TOOL_NAME_INDEX_LIMIT);
+        assert_eq!(index.get("id-0"), Some("read_file"));
+        assert_eq!(index.get("id-1"), Some("Bash"));
+
+        index.remember("id-new", "Bash");
+        assert_eq!(index.len(), TOOL_NAME_INDEX_LIMIT);
+        assert!(index.get("id-0").is_none());
+        assert_eq!(index.get("id-1"), Some("Bash"));
+        assert_eq!(index.get("id-new"), Some("Bash"));
+
+        for i in 0..8 {
+            index.remember(&format!("extra-{i}"), &format!("tool-{i}"));
+        }
+        assert_eq!(index.len(), TOOL_NAME_INDEX_LIMIT);
+        assert_eq!(index.get("extra-7"), Some("tool-7"));
+    }
+
+    #[test]
+    fn named_tool_result_prefers_a_recorded_name_and_otherwise_keeps_the_id() {
+        let mut names = ToolNameIndex::new();
+        names.remember("toolu_01", "Bash");
+        names.remember("call_1", "read_file");
+
+        let known = serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "name": "toolu_01",
+            "content": "ok"
+        });
+        match tool_result_event_named(&known, None, &names) {
+            Some(HarnessStreamEvent::ToolResult {
+                name,
+                summary,
+                is_error,
+            }) => {
+                assert_eq!(name, "Bash");
+                assert_eq!(summary, "ok");
+                assert!(!is_error);
+            }
+            other => panic!("expected recorded name, got {other:?}"),
+        }
+
+        let explicit = serde_json::json!({
+            "type": "tool_result",
+            "call_id": "call_1",
+            "output": "kept"
+        });
+        match tool_result_event_named(&explicit, Some("exec_command"), &names) {
+            Some(HarnessStreamEvent::ToolResult { name, .. }) => {
+                assert_eq!(name, "exec_command");
+            }
+            other => panic!("expected explicit name, got {other:?}"),
+        }
+
+        let unknown = serde_json::json!({
+            "type": "function_call_output",
+            "call_id": "call_missing",
+            "output": "nope"
+        });
+        match tool_result_event_named(&unknown, None, &names) {
+            Some(HarnessStreamEvent::ToolResult {
+                name,
+                summary,
+                is_error,
+            }) => {
+                assert_eq!(name, "call_missing");
+                assert_eq!(summary, "nope");
+                assert!(!is_error);
+            }
+            other => panic!("expected id fallback, got {other:?}"),
+        }
     }
 }

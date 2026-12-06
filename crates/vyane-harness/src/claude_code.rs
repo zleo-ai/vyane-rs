@@ -38,6 +38,7 @@ use vyane_core::traits::{
 };
 use vyane_core::{HarnessSpawnAuthority, PinnedWorkdir};
 
+use crate::agent_stream::{ToolNameIndex, tool_result_event_named};
 use crate::parse::{parse_claude_json, parse_claude_stream_json};
 use crate::spawn::{
     PINNED_WORKDIR_CHILD_PATH, RunControl, RunResult, Termination, env_key_list, materialize_env,
@@ -349,23 +350,28 @@ fn json_summary(value: &serde_json::Value) -> String {
 /// tool-result summary are dropped. Text deltas and tool-use events keep
 /// their previous shape. A `user` message contributes tool results only, so
 /// the prompt text is not reported as an answer delta.
-fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
+///
+/// `names` remembers each `tool_use` `id` and `name`. A later `tool_result`
+/// that cites that id through `tool_use_id` uses the recorded name. An id
+/// that was never recorded keeps the previous resolution, so the id itself
+/// is the name when the result has no tool name of its own. One streaming
+/// run keeps a single index across lines.
+fn parse_stream_line_with(line: &str, names: &mut ToolNameIndex) -> Vec<HarnessStreamEvent> {
     let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
     };
 
     match event.get("type").and_then(serde_json::Value::as_str) {
-        Some("assistant") => content_events(event.pointer("/message/content"), true),
-        Some("user") => content_events(event.pointer("/message/content"), false),
-        Some("tool_use") => vec![HarnessStreamEvent::ToolUse {
-            name: event
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            summary: json_summary(event.get("input").unwrap_or(&serde_json::Value::Null)),
-        }],
-        Some("tool_result") => crate::agent_stream::tool_result_event(&event, None)
+        Some("assistant") => content_events(event.pointer("/message/content"), true, names),
+        Some("user") => content_events(event.pointer("/message/content"), false, names),
+        Some("tool_use") => {
+            remember_claude_tool(&event, names);
+            vec![HarnessStreamEvent::ToolUse {
+                name: displayed_tool_name(&event),
+                summary: json_summary(event.get("input").unwrap_or(&serde_json::Value::Null)),
+            }]
+        }
+        Some("tool_result") => tool_result_event_named(&event, None, names)
             .into_iter()
             .collect(),
         Some("thinking") | Some("reasoning") => crate::agent_stream::reasoning_delta(&event)
@@ -375,34 +381,68 @@ fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
     }
 }
 
-fn content_events(content: Option<&serde_json::Value>, assistant: bool) -> Vec<HarnessStreamEvent> {
+#[cfg(test)]
+fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
+    let mut names = ToolNameIndex::new();
+    parse_stream_line_with(line, &mut names)
+}
+
+fn content_events(
+    content: Option<&serde_json::Value>,
+    assistant: bool,
+    names: &mut ToolNameIndex,
+) -> Vec<HarnessStreamEvent> {
     content
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|block| content_block(block, assistant))
+        .filter_map(|block| content_block(block, assistant, names))
         .collect()
 }
 
-fn content_block(block: &serde_json::Value, assistant: bool) -> Option<HarnessStreamEvent> {
+fn content_block(
+    block: &serde_json::Value,
+    assistant: bool,
+    names: &mut ToolNameIndex,
+) -> Option<HarnessStreamEvent> {
     match block.get("type").and_then(serde_json::Value::as_str) {
         Some("text") if assistant => block
             .get("text")
             .and_then(serde_json::Value::as_str)
             .filter(|text| !text.is_empty())
             .map(|text| HarnessStreamEvent::Delta(text.to_string())),
-        Some("tool_use") if assistant => Some(HarnessStreamEvent::ToolUse {
-            name: block
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            summary: json_summary(block.get("input").unwrap_or(&serde_json::Value::Null)),
-        }),
+        Some("tool_use") if assistant => {
+            remember_claude_tool(block, names);
+            Some(HarnessStreamEvent::ToolUse {
+                name: displayed_tool_name(block),
+                summary: json_summary(block.get("input").unwrap_or(&serde_json::Value::Null)),
+            })
+        }
         Some("thinking") | Some("reasoning") => crate::agent_stream::reasoning_delta(block),
-        Some("tool_result") => crate::agent_stream::tool_result_event(block, None),
+        Some("tool_result") => tool_result_event_named(block, None, names),
         _ => None,
     }
+}
+
+fn displayed_tool_name(value: &serde_json::Value) -> String {
+    explicit_tool_name(value).unwrap_or("unknown").to_string()
+}
+
+fn explicit_tool_name(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn remember_claude_tool(value: &serde_json::Value, names: &mut ToolNameIndex) {
+    let Some(name) = explicit_tool_name(value) else {
+        return;
+    };
+    let Some(id) = value.get("id").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    names.remember(id, name);
 }
 
 /// Compute endpoint env-var injections for Claude Code from `job.endpoint`.
@@ -540,8 +580,10 @@ impl ClaudeCodeHarness {
         );
 
         // The stdout drain owns this callback and invokes it sequentially, so
-        // no mutex or lossy try_lock bridge is needed.
+        // no mutex or lossy try_lock bridge is needed. The tool-name index
+        // lives in the same callback for that reason.
         let mut on_event = on_event;
+        let mut names = ToolNameIndex::new();
 
         let result = run_stream_capture_with_pinned(
             &self.bin,
@@ -552,7 +594,7 @@ impl ClaudeCodeHarness {
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone())
                 .with_spawn_authority(spawn_authority.cloned()),
             Box::new(move |line: &str| {
-                for event in parse_stream_line(line) {
+                for event in parse_stream_line_with(line, &mut names) {
                     on_event(event);
                 }
             }),
@@ -869,6 +911,113 @@ mod tests {
         );
         assert!(
             matches!(&top[..], [HarnessStreamEvent::ReasoningDelta(text)] if text == "top level")
+        );
+    }
+
+    fn feed_lines(lines: &[&str]) -> Vec<HarnessStreamEvent> {
+        let mut names = ToolNameIndex::new();
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parse_stream_line_with(line, &mut names));
+        }
+        events
+    }
+
+    #[test]
+    fn stream_resolves_tool_result_name_from_the_earlier_tool_use() {
+        let events = feed_lines(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"working "},{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01","name":"toolu_01","content":"ok","is_error":false}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#,
+        ]);
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "plan"));
+        assert!(matches!(&events[1], HarnessStreamEvent::Delta(text) if text == "working "));
+        assert!(matches!(
+            &events[2],
+            HarnessStreamEvent::ToolUse { name, summary }
+                if name == "Bash" && summary == r#"{"command":"ls"}"#
+        ));
+        assert!(matches!(
+            &events[3],
+            HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+                if name == "Bash" && summary == "ok"
+        ));
+        assert!(matches!(&events[4], HarnessStreamEvent::Delta(text) if text == "done"));
+    }
+
+    #[test]
+    fn stream_unknown_tool_use_id_falls_back_to_the_id() {
+        let events = feed_lines(&[
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_missing","content":"nope","is_error":false}]}}"#,
+        ]);
+        assert!(matches!(
+            &events[..],
+            [HarnessStreamEvent::ToolResult { name, summary, is_error: false }]
+                if name == "toolu_missing" && summary == "nope"
+        ));
+
+        let named = parse_stream_line(
+            r#"{"type":"tool_result","name":"Read","tool_use_id":"toolu_missing","content":"file","is_error":false}"#,
+        );
+        assert!(matches!(
+            &named[..],
+            [HarnessStreamEvent::ToolResult { name, summary, is_error: false }]
+                if name == "Read" && summary == "file"
+        ));
+    }
+
+    #[test]
+    fn stream_tool_name_index_evicts_the_oldest_id_without_panic() {
+        let mut names = ToolNameIndex::new();
+        let limit = crate::agent_stream::TOOL_NAME_INDEX_LIMIT;
+        for i in 0..=limit {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": format!("id-{i}"),
+                        "name": format!("tool-{i}"),
+                        "input": {}
+                    }]
+                }
+            })
+            .to_string();
+            let events = parse_stream_line_with(&line, &mut names);
+            let expected = format!("tool-{i}");
+            assert!(
+                matches!(
+                    &events[..],
+                    [HarnessStreamEvent::ToolUse { name, .. }] if name == &expected
+                ),
+                "{events:?}"
+            );
+        }
+        assert_eq!(names.len(), limit);
+
+        let stale = parse_stream_line_with(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"id-0","content":"stale"}]}}"#,
+            &mut names,
+        );
+        assert!(matches!(
+            &stale[..],
+            [HarnessStreamEvent::ToolResult { name, summary, is_error: false }]
+                if name == "id-0" && summary == "stale"
+        ));
+
+        let fresh_line = format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"id-{limit}","content":"fresh"}}]}}}}"#
+        );
+        let fresh = parse_stream_line_with(&fresh_line, &mut names);
+        let expected = format!("tool-{limit}");
+        assert!(
+            matches!(
+                &fresh[..],
+                [HarnessStreamEvent::ToolResult { name, summary, is_error: false }]
+                    if name == &expected && summary == "fresh"
+            ),
+            "{fresh:?}"
         );
     }
 
