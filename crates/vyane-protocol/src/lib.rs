@@ -5,8 +5,11 @@
 //! Anthropic Messages also implement non-streaming typed tool turns and a
 //! separate [`vyane_core::AuthorizedToolChatClient`] path.
 //!
-//! [`mcp_http`] is a separate loopback HTTP client for MCP JSON-RPC.
+//! [`mcp_http`] is a separate loopback HTTP client for MCP JSON-RPC, and
+//! [`acp_mcp_bridge`] enforces ACP `session/new` `mcpServers` preflight
+//! validation and the default-off `VYANE_ACP_MCP_HTTP` gate on top of it.
 
+pub mod acp_mcp_bridge;
 pub mod anthropic_messages;
 pub mod mcp_http;
 pub mod openai_chat;
@@ -18,6 +21,11 @@ mod http;
 mod sse;
 mod wire;
 
+pub use acp_mcp_bridge::{
+    ACP_MCP_HTTP_ENV, AcpHttpHeader, AcpMcpBridge, AcpMcpBridgeError, AcpMcpCapabilities,
+    AcpMcpServerSpec, BridgedMcpTool, BridgedServerInfo, MAX_ACP_MCP_SERVERS, mcp_http_enabled,
+    mcp_http_enabled_from_env_value, parse_acp_mcp_servers, validate_acp_mcp_servers,
+};
 pub use anthropic_messages::AnthropicMessagesClient;
 pub use http::{ClientOptions, endpoint_routing_digest, validate_http_base_url};
 pub use mcp_http::{
