@@ -6,8 +6,9 @@
 //! leaves the node blocked, and either rejects a cycle or emits the remainder
 //! as one last wave.
 //!
-//! This module is not used by [`crate::route_task`], the CLI, workflow
-//! execution, or the daemon.
+//! [`crate::route_task`], the CLI, and the daemon do not call this module.
+//! `vyane-workflow` uses [`topological_layers`] when it compiles a
+//! decomposition into a workflow plan.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

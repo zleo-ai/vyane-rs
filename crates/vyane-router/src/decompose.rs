@@ -5,8 +5,9 @@
 //! [`DecompositionPlan::execution_order`] turns the kept subtasks into waves.
 //! [`build_merge_prompt`] asks a later model to combine those results.
 //!
-//! This module does not call a model. [`crate::route_task`], the CLI, workflow
-//! execution, and the daemon do not call it.
+//! This module does not call a model. [`crate::route_task`], the CLI, and the
+//! daemon do not call it. `vyane-workflow` can compile a checked
+//! [`DecompositionPlan`] into a workflow plan.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

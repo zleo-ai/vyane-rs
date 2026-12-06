@@ -13,8 +13,8 @@ use vyane_core::{
 };
 use vyane_kernel::{Dispatcher, Executor, ExecutorFactory};
 use vyane_workflow::{
-    JournalStepStatus, TargetResolver, Workflow, WorkflowEngine, WorkflowJournal, WorkflowOutcome,
-    WorkflowRunId, WorkflowRunStatus, read_journal,
+    JournalStepStatus, TargetResolver, WORKFLOW_PLAN_MAX_PROMPT_BYTES, Workflow, WorkflowEngine,
+    WorkflowJournal, WorkflowOutcome, WorkflowRunId, WorkflowRunStatus, read_journal,
 };
 
 const SECRET: &str = "SECRET_RENDER_BODY_7f3a";
@@ -630,4 +630,112 @@ async fn continue_render_failure_at_concurrency_one_runs_the_next_ready_step() {
         persisted.steps["other"].output.as_deref(),
         Some("other-done")
     );
+}
+
+/// A rendered prompt one byte over the 4 MiB plan budget settles the step.
+/// The journal keeps the fixed budget sentence and does not copy the body
+/// into the error. `on_error = continue` still runs the next ready step.
+#[tokio::test]
+async fn rendered_prompt_over_plan_budget_is_journaled_and_the_run_continues() {
+    let dir = TempDir::new().unwrap();
+    let journal_dir = dir.path().join("journals");
+    let workflow = workflow_from(
+        &dir,
+        r#"
+        [workflow]
+        name = "render-budget"
+        max_concurrency = 1
+
+        [[step]]
+        id = "seed"
+        target = "seed"
+        prompt = "seed"
+
+        [[step]]
+        id = "broken"
+        needs = ["seed"]
+        target = "broken"
+        on_error = "continue"
+        prompt = "={{steps.seed.output}}"
+
+        [[step]]
+        id = "other"
+        needs = ["seed"]
+        target = "other"
+        prompt = "other-prompt"
+        "#,
+    );
+    let marker = "token=secret-value";
+    let mut seed_output = String::with_capacity(WORKFLOW_PLAN_MAX_PROMPT_BYTES);
+    seed_output.push_str(marker);
+    seed_output.push_str(&"x".repeat(WORKFLOW_PLAN_MAX_PROMPT_BYTES - marker.len()));
+    assert_eq!(seed_output.len(), WORKFLOW_PLAN_MAX_PROMPT_BYTES);
+
+    let targets = ["seed", "broken", "other"];
+    let factory = MockFactory::new()
+        .on("seed", Behaviour::Succeed(seed_output))
+        .on("broken", Behaviour::Succeed("broken-out".to_string()))
+        .on("other", Behaviour::Succeed("other-done".to_string()));
+    let (engine, probe) = engine_for(factory, &targets, &journal_dir);
+    let outcome = engine
+        .run(&workflow, BTreeMap::new(), CancellationToken::new())
+        .await
+        .unwrap();
+
+    let expected =
+        format!("rendered workflow prompt exceeds {WORKFLOW_PLAN_MAX_PROMPT_BYTES} bytes");
+    assert_eq!(outcome.status, WorkflowRunStatus::CompletedWithFailures);
+    let broken = &outcome.journal.steps["broken"];
+    assert_eq!(broken.status, JournalStepStatus::Failed);
+    assert_eq!(broken.error.as_deref(), Some(expected.as_str()));
+    assert!(broken.output.is_none());
+    assert!(broken.run_ids.is_empty());
+    assert!(!broken.error.as_deref().unwrap_or("").contains(marker));
+    let seed = outcome.journal.steps["seed"].output.as_deref().unwrap();
+    assert_eq!(seed.len(), WORKFLOW_PLAN_MAX_PROMPT_BYTES);
+    assert!(
+        seed.starts_with(marker),
+        "seed output did not keep the marker prefix"
+    );
+    assert_eq!(
+        outcome.journal.steps["other"].status,
+        JournalStepStatus::Success
+    );
+    assert_eq!(
+        outcome.journal.steps["other"].output.as_deref(),
+        Some("other-done")
+    );
+    assert_eq!(probe.call_count("seed"), 1);
+    assert_eq!(probe.call_count("broken"), 0);
+    assert_eq!(probe.call_count("other"), 1);
+    assert!(
+        probe
+            .prompts()
+            .iter()
+            .all(|prompt| !prompt.contains(marker))
+    );
+    assert_eq!(
+        probe.prompts(),
+        vec!["seed".to_string(), "other-prompt".to_string()]
+    );
+
+    let persisted = read_journal(
+        outcome.journal_path.parent().unwrap(),
+        outcome.wf_run_id.as_str(),
+    )
+    .unwrap();
+    assert_eq!(persisted.status, WorkflowRunStatus::CompletedWithFailures);
+    assert_eq!(persisted.steps["broken"].status, JournalStepStatus::Failed);
+    assert_eq!(
+        persisted.steps["broken"].error.as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(
+        !persisted.steps["broken"]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains(marker)
+    );
+    assert_eq!(persisted.steps["other"].status, JournalStepStatus::Success);
 }
