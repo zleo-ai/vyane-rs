@@ -156,12 +156,16 @@ struct MockMcp {
 
 impl MockMcp {
     async fn spawn() -> Self {
+        Self::spawn_delayed(Duration::ZERO).await
+    }
+
+    async fn spawn_delayed(delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
         let task = tokio::spawn(async move {
-            let _ = serve_mock(listener, recorded).await;
+            let _ = serve_mock(listener, recorded, delay).await;
         });
         Self { addr, seen, task }
     }
@@ -177,7 +181,11 @@ impl Drop for MockMcp {
     }
 }
 
-async fn serve_mock(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) -> std::io::Result<()> {
+async fn serve_mock(
+    listener: TcpListener,
+    seen: Arc<Mutex<Vec<String>>>,
+    delay: Duration,
+) -> std::io::Result<()> {
     loop {
         let (mut socket, _) = listener.accept().await?;
         let seen = Arc::clone(&seen);
@@ -201,6 +209,9 @@ async fn serve_mock(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) -> std
             } else {
                 format!("unauthorized:{method}")
             });
+            if method == "initialize" && !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let response = if method == "initialize" {
                 let id = request.json.get("id").and_then(Value::as_u64).unwrap_or(0);
                 let body = json!({
@@ -870,5 +881,87 @@ async fn config_option_is_stored_only_when_enabled() -> anyhow::Result<()> {
     let (status, stderr, _) = agent.finish().await?;
     assert!(status.success(), "{status} {stderr}");
     assert!(stderr.is_empty(), "{stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_dial_does_not_block_a_prompt_on_another_session() -> anyhow::Result<()> {
+    let mock = MockMcp::spawn_delayed(Duration::from_millis(1_000)).await;
+    let endpoint = format!("http://{}/mcp", mock.addr);
+    let root = common::private_tempdir();
+    let mut agent = Agent::start(root.path(), &[("VYANE_ACP_MCP_HTTP", "1")]).await?;
+    initialize(&mut agent).await?;
+    agent
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": "/work", "mcpServers": [] }
+        }))
+        .await?;
+    let created = agent.read().await?;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("session")
+        .to_string();
+
+    agent
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/new",
+            "params": {
+                "cwd": "/work",
+                "mcpServers": [http_server(&endpoint, CANARY)]
+            }
+        }))
+        .await?;
+    agent
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": PROMPT }]
+            }
+        }))
+        .await?;
+
+    let first = agent.read().await?;
+    assert_eq!(
+        first["method"], "session/update",
+        "dial held the read loop: {first}"
+    );
+    assert!(first.get("id").is_none(), "{first}");
+
+    let mut saw_prompt = false;
+    let mut saw_dial = false;
+    let mut pending = vec![first];
+    while !saw_prompt || !saw_dial {
+        let message = match pending.pop() {
+            Some(message) => message,
+            None => agent.read().await?,
+        };
+        if message["id"] == json!(3) {
+            assert_eq!(message["result"]["stopReason"], "end_turn");
+            saw_prompt = true;
+        } else if message["id"] == json!(4) {
+            assert!(message.get("error").is_none(), "{message}");
+            assert!(
+                !message["result"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
+            );
+            saw_dial = true;
+        } else {
+            assert_eq!(message["method"], "session/update", "{message}");
+        }
+    }
+    let (status, stderr, _) = agent.finish().await?;
+    assert!(status.success(), "{status} {stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(!mock.methods().is_empty());
     Ok(())
 }

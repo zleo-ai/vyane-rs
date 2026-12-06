@@ -1,36 +1,54 @@
-//! Agent Client Protocol canned stub.
+//! Agent Client Protocol stdio server.
 //!
-//! `vyane acp` speaks newline-delimited JSON-RPC on stdin and stdout. It
-//! answers `initialize`, remembers `session/new` only in this process, and
-//! streams one canned `session/prompt` turn: a plan, framed echo chunks, and
-//! a demo tool call. `session/cancel` during that turn stops it and records
-//! the cancel so an orphan-reap decision can run. Closing stdin ends the
-//! process with status 0. `initialize` leaves `sessionCapabilities` empty:
-//! omitted fields do not advertise support. `session/load`, `session/resume`,
-//! and `session/fork` are not implemented.
+//! `vyane acp` speaks newline-delimited JSON-RPC on stdin and stdout. By
+//! default it answers `initialize`, remembers `session/new` only in this
+//! process, and streams one canned `session/prompt` turn: a plan, framed echo
+//! chunks, and a demo tool call. `session/cancel` during that turn stops it
+//! and records the cancel so an orphan-reap decision can run. Closing stdin
+//! ends the process with status 0. `initialize` leaves `sessionCapabilities`
+//! empty: omitted fields do not advertise support. `session/load`,
+//! `session/resume`, and `session/fork` are not implemented unless the real
+//! backend below is on, and then only `session/load` is implemented.
 //!
 //! Every gate below is opt-in. With the variables unset, `initialize`
-//! advertises `mcpCapabilities` `{http:false,sse:false}`, `session/new`
-//! accepts any JSON array of servers without dialing, `session/set_config_option`
-//! is method not found, and the canned echo stream is unchanged.
+//! advertises `loadSession: false` and `mcpCapabilities` `{http:false,sse:false}`,
+//! `session/new` accepts any JSON array of servers without dialing,
+//! `session/set_config_option` and `session/load` are method not found, and
+//! the canned echo stream is unchanged.
 //!
 //! * `VYANE_ACP_PERMISSION=ask` sends `session/request_permission` and runs the
-//!   demo tool only on an explicit allow. Any other value never asks.
+//!   canned demo tool only on an explicit allow. Any other value never asks.
+//!   The real backend does not ask; it projects tool events as they arrive.
 //! * `VYANE_ACP_MCP_HTTP=1` (also `true` or `yes`) advertises `http: true` and
 //!   `sse: false`, validates `session/new` `mcpServers` as loopback HTTP, and
-//!   dials them. The bit matches the gate in both directions.
+//!   dials them without blocking the read loop. The bit matches the gate in
+//!   both directions.
 //! * `VYANE_ACP_WARM_IDLE` as a positive millisecond count keeps one child per
 //!   session and applies Keep, Recycle, and HoldForTool. Unset or empty leaves
-//!   the child out. Any other value refuses to start.
+//!   the child out. Any other value refuses to start. At most
+//!   `VYANE_ACP_WARM_MAX` children stay active (default 32). A non-positive or
+//!   non-numeric maximum refuses to start.
 //! * `VYANE_ACP_JOB=0` stops only the direct child when a cancel reaps orphans.
 //!   Every other value, including unset, closes the job tree.
 //! * `VYANE_ACP_CONFIG=1` (also `true` or `yes`) accepts `session/set_config_option`
 //!   for `model`, `thought_level`, and `mode` and stores the value on the session.
+//!   A stored `model` is the real backend's target for later prompts.
+//! * `VYANE_ACP_REAL=1` (also `true` or `yes`) or `VYANE_ACP_BACKEND=service`
+//!   turns on the real backend. `session/prompt` then streams harness events
+//!   as `session/update` notifications instead of the canned echo, and
+//!   `initialize` advertises `loadSession: true`. `session/load` reattaches a
+//!   session created in this process. An unknown id is an error and does not
+//!   create a session. Unset, `stub`, and `echo` keep the canned path.
+//!   `VYANE_ACP_TARGET` selects the service target (default `auto`).
+//! * `VYANE_ACP_SESSION_STORE=1` (also `true` or `yes`), together with the real
+//!   backend, also resolves `session/load` through the local session store
+//!   when the id is not already in this process. The store is not opened
+//!   otherwise.
 //!
-//! `--stub` selects this same stub and is the default. This module does not
-//! load configuration files, read credentials, dispatch a target, call a model,
-//! or create a state database. It does not import the config, service, harness,
-//! or provider crates.
+//! `--stub` selects the canned stub and is the default. The canned path does
+//! not load configuration files, read credentials, dispatch a target, call a
+//! model, or create a state database. The real backend does that work only
+//! after a prompt or a persisted load.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -41,19 +59,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vyane_core::proc::{OrphanReapPolicy, reap_orphan_descendants};
+use vyane_core::{CancellationToken, HarnessStreamEvent, Sandbox, project_session_update};
+use vyane_kernel::StreamDispatchEvent;
 use vyane_kernel::warm_session::{
-    InstantClock, WARM_IDLE_ENV, WarmIdleBudget, WarmSessionError, WarmSessionManager,
+    InstantClock, SessionIdleAction, WARM_IDLE_ENV, WarmIdleBudget, WarmSessionError,
+    WarmSessionManager,
 };
 use vyane_protocol::{
     AcpMcpBridge, AcpMcpBridgeError, AcpMcpCapabilities, mcp_http_enabled,
     mcp_http_enabled_from_env_value,
 };
+use vyane_service::{DispatchParams, StoragePaths, VyaneService};
 
 #[cfg(windows)]
 use vyane_core::proc::JobObject;
@@ -72,9 +95,20 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 const MCP_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const CONFIG_ENV: &str = "VYANE_ACP_CONFIG";
+const REAL_ENV: &str = "VYANE_ACP_REAL";
+const BACKEND_ENV: &str = "VYANE_ACP_BACKEND";
+const TARGET_ENV: &str = "VYANE_ACP_TARGET";
+const SESSION_STORE_ENV: &str = "VYANE_ACP_SESSION_STORE";
+const WARM_MAX_ENV: &str = "VYANE_ACP_WARM_MAX";
 const MODEL_VALUE_MAX: usize = 128;
+/// Active warm children allowed when `VYANE_ACP_WARM_MAX` is unset.
+const DEFAULT_WARM_ACTIVE_MAX: usize = 32;
+/// Largest `VYANE_ACP_WARM_MAX` that is accepted. Above this the process refuses to start.
+const WARM_MAX_LIMIT: usize = 4096;
+const DEFAULT_TARGET: &str = "auto";
 
 /// Gap between streamed frames so a cancel can land before the turn ends.
 const STREAM_STEP: Duration = Duration::from_millis(30);
@@ -103,11 +137,21 @@ struct Shell {
     pending_permission: Option<PendingPermission>,
     mcp_http: bool,
     warm: WarmSlot,
+    /// Active warm children. Cancel and idle recycle release a slot.
+    warm_active: usize,
+    warm_max: usize,
     job_policy: OrphanReapPolicy,
     config_enabled: bool,
+    /// `None` keeps the canned echo turn.
+    runner: Option<Arc<dyn PromptRunner>>,
+    /// True only when `runner` is set. `initialize` advertises the same bit.
+    load_session: bool,
+    default_target: String,
+    catalog: Option<Arc<dyn SessionCatalog>>,
 }
 
 struct SessionState {
+    cwd: String,
     cancels: u64,
     config: BTreeMap<String, String>,
     /// Initialized loopback clients stay with the session. Nothing in this
@@ -124,8 +168,9 @@ struct SessionState {
 }
 
 impl SessionState {
-    fn new(bridge: Option<AcpMcpBridge>) -> Self {
+    fn new(cwd: impl Into<String>, bridge: Option<AcpMcpBridge>) -> Self {
         Self {
+            cwd: cwd.into(),
             cancels: 0,
             config: BTreeMap::new(),
             bridge,
@@ -146,8 +191,19 @@ struct Gates {
     mcp_http: bool,
     /// `None` keeps warm sessions off. `Some` is a positive millisecond budget.
     warm_ms: Option<f64>,
+    warm_max: usize,
     job: OrphanReapPolicy,
     config: bool,
+    execution: ExecutionMode,
+}
+
+enum ExecutionMode {
+    Stub,
+    Real {
+        runner: Arc<dyn PromptRunner>,
+        catalog: Option<Arc<dyn SessionCatalog>>,
+        target: String,
+    },
 }
 
 impl Gates {
@@ -158,12 +214,16 @@ impl Gates {
             WarmIdleBudget::KeepUntilClosed => None,
             WarmIdleBudget::Milliseconds(millis) => Some(millis),
         };
+        let warm_max = parse_warm_max(std::env::var(WARM_MAX_ENV).ok().as_deref())
+            .map_err(|error| anyhow::anyhow!(error))?;
         Ok(Self {
             permission: Policy::from_env(),
             mcp_http: mcp_http_enabled(),
             warm_ms,
+            warm_max,
             job: OrphanReapPolicy::from_env(),
             config: flag_enabled(std::env::var(CONFIG_ENV).ok().as_deref()),
+            execution: execution_from_env()?,
         })
     }
 
@@ -173,8 +233,27 @@ impl Gates {
             permission: Policy::deny(),
             mcp_http: false,
             warm_ms: None,
+            warm_max: DEFAULT_WARM_ACTIVE_MAX,
             job: OrphanReapPolicy::job_tree(),
             config: false,
+            execution: ExecutionMode::Stub,
+        }
+    }
+
+    #[cfg(test)]
+    fn real(runner: Arc<dyn PromptRunner>, catalog: Option<Arc<dyn SessionCatalog>>) -> Self {
+        Self {
+            permission: Policy::deny(),
+            mcp_http: false,
+            warm_ms: None,
+            warm_max: DEFAULT_WARM_ACTIVE_MAX,
+            job: OrphanReapPolicy::job_tree(),
+            config: false,
+            execution: ExecutionMode::Real {
+                runner,
+                catalog,
+                target: DEFAULT_TARGET.to_string(),
+            },
         }
     }
 }
@@ -204,6 +283,14 @@ impl WarmSlot {
 
 impl Shell {
     fn from_gates(gates: Gates) -> Self {
+        let (runner, load_session, catalog, default_target) = match gates.execution {
+            ExecutionMode::Stub => (None, false, None, DEFAULT_TARGET.to_string()),
+            ExecutionMode::Real {
+                runner,
+                catalog,
+                target,
+            } => (Some(runner), true, catalog, target),
+        };
         Self {
             initialized: false,
             sessions: HashMap::new(),
@@ -212,8 +299,14 @@ impl Shell {
             pending_permission: None,
             mcp_http: gates.mcp_http,
             warm: WarmSlot::from_budget(gates.warm_ms),
+            warm_active: 0,
+            warm_max: gates.warm_max,
             job_policy: gates.job,
             config_enabled: gates.config,
+            runner,
+            load_session,
+            default_target,
+            catalog,
         }
     }
 }
@@ -263,6 +356,191 @@ impl CancelGate {
             _ = tokio::time::sleep(delay) => self.is_cancelled(),
         }
     }
+}
+
+/// One real prompt. The canned turn does not use this.
+///
+/// The session id stays in the shell. Projection writes it onto each
+/// `session/update`, and the service stream rejects a bound session.
+struct PromptJob {
+    cwd: String,
+    prompt: String,
+    target: String,
+    cancel: CancelGate,
+}
+
+/// How a real prompt finished. `Failed` carries no backend text.
+enum PromptEnd {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+enum TurnStop {
+    Reason(&'static str),
+    Failed,
+}
+
+/// Live harness events from a real prompt. Sending is non-blocking.
+#[derive(Clone)]
+struct EventSink {
+    tx: mpsc::UnboundedSender<HarnessStreamEvent>,
+}
+
+impl EventSink {
+    fn emit(&self, event: HarnessStreamEvent) -> bool {
+        self.tx.send(event).is_ok()
+    }
+}
+
+/// Streams one prompt as [`HarnessStreamEvent`]s. Tests inject a fake. The
+/// process default is [`ServiceRunner`], which dispatches through the service.
+#[async_trait]
+trait PromptRunner: Send + Sync {
+    async fn execute(&self, job: PromptJob, sink: EventSink) -> PromptEnd;
+}
+
+/// Resolves a session id that this process did not create. `None` is an
+/// unknown session. Errors from the store are also `None`, so a lookup cannot
+/// copy a path or a store message onto stdout.
+#[async_trait]
+trait SessionCatalog: Send + Sync {
+    async fn find(&self, session_id: String) -> Option<String>;
+}
+
+struct ServiceRunner;
+
+#[async_trait]
+impl PromptRunner for ServiceRunner {
+    async fn execute(&self, job: PromptJob, sink: EventSink) -> PromptEnd {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let gate = job.cancel.clone();
+        let watcher = AbortOnDrop(tokio::spawn(async move {
+            // A long wait returns early when the gate flips, so cancel is not polled.
+            let _ = gate.pause(Duration::from_secs(24 * 60 * 60)).await;
+            token.cancel();
+        }));
+        let _cancel_on_drop = CancelOnDrop(cancel.clone());
+        let service = match VyaneService::load(None) {
+            Ok(service) => service,
+            Err(_) => {
+                drop(watcher);
+                return PromptEnd::Failed;
+            }
+        };
+        let params = DispatchParams {
+            task: job.prompt,
+            target: job.target,
+            workdir: Some(std::path::PathBuf::from(&job.cwd)),
+            sandbox: Sandbox::ReadOnly,
+            session: None,
+            system: None,
+            timeout_secs: None,
+            labels: Vec::new(),
+        };
+        let outcome = service
+            .dispatch_stream(params, cancel, move |event| {
+                let _ = sink.emit(harness_from_stream(event));
+            })
+            .await;
+        drop(watcher);
+        if job.cancel.is_cancelled() {
+            return PromptEnd::Cancelled;
+        }
+        match outcome {
+            Ok(_) => PromptEnd::Completed,
+            Err(_) => PromptEnd::Failed,
+        }
+    }
+}
+
+struct ServiceCatalog;
+
+#[async_trait]
+impl SessionCatalog for ServiceCatalog {
+    async fn find(&self, session_id: String) -> Option<String> {
+        let paths = StoragePaths::resolve().ok()?;
+        let service = VyaneService::from_local_storage(paths).ok()?;
+        match service.session(&session_id).await {
+            Ok(Some(view)) if view.session_id == session_id => Some(view.session_id),
+            _ => None,
+        }
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Ids for one turn. A tool result reuses the id of the latest unmatched use
+/// of the same name, so the update refers to that call.
+#[derive(Default)]
+struct ToolCalls {
+    next: u64,
+    open: Vec<(String, String)>,
+}
+
+impl ToolCalls {
+    fn begin(&mut self, name: &str) -> String {
+        self.next = self.next.saturating_add(1);
+        let id = format!("tc-{}", self.next);
+        self.open.push((name.to_string(), id.clone()));
+        id
+    }
+
+    fn finish(&mut self, name: &str) -> String {
+        if let Some(index) = self
+            .open
+            .iter()
+            .rposition(|(open_name, _)| open_name == name)
+        {
+            return self.open.remove(index).1;
+        }
+        if let Some((_, id)) = self.open.pop() {
+            return id;
+        }
+        self.next = self.next.saturating_add(1);
+        format!("tc-{}", self.next)
+    }
+}
+
+fn harness_from_stream(event: StreamDispatchEvent) -> HarnessStreamEvent {
+    match event {
+        StreamDispatchEvent::Delta(text) => HarnessStreamEvent::Delta(text),
+        StreamDispatchEvent::ReasoningDelta(text) => HarnessStreamEvent::ReasoningDelta(text),
+        StreamDispatchEvent::ToolUse { name, summary } => {
+            HarnessStreamEvent::ToolUse { name, summary }
+        }
+        StreamDispatchEvent::ToolResult {
+            name,
+            summary,
+            is_error,
+        } => HarnessStreamEvent::ToolResult {
+            name,
+            summary,
+            is_error,
+        },
+    }
+}
+
+fn project_event(
+    session_id: &str,
+    event: &HarnessStreamEvent,
+    tools: &mut ToolCalls,
+) -> Option<Value> {
+    let tool_call_id = match event {
+        HarnessStreamEvent::ToolUse { name, .. } => tools.begin(name),
+        HarnessStreamEvent::ToolResult { name, .. } => tools.finish(name),
+        HarnessStreamEvent::Delta(_)
+        | HarnessStreamEvent::ReasoningDelta(_)
+        | HarnessStreamEvent::Plan { .. } => String::new(),
+    };
+    project_session_update(session_id, event, &tool_call_id)
 }
 
 struct Fail {
@@ -319,7 +597,13 @@ enum Step {
     Dial {
         id: Value,
         session_id: String,
+        cwd: String,
         bridge: AcpMcpBridge,
+    },
+    Load {
+        id: Value,
+        session_id: String,
+        cwd: String,
     },
 }
 
@@ -329,7 +613,22 @@ enum TurnMsg {
         id: Value,
         stop_reason: &'static str,
     },
+    Failed {
+        id: Value,
+    },
     Permission(PermissionRequest),
+}
+
+struct DialDone {
+    id: Value,
+    session_id: String,
+    cwd: String,
+    result: std::result::Result<AcpMcpBridge, Fail>,
+}
+
+struct DialPump {
+    tx: mpsc::UnboundedSender<DialDone>,
+    tasks: Vec<AbortOnDrop>,
 }
 
 /// Where a turn sends its `session/request_permission` request, and how long
@@ -340,6 +639,12 @@ struct Ask<'a> {
 }
 
 struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -394,6 +699,11 @@ where
 
     let mut shell = Shell::from_gates(gates);
     let mut turn_task: Option<AbortOnDrop> = None;
+    let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+    let mut dials = DialPump {
+        tx: dial_tx,
+        tasks: Vec::new(),
+    };
     let outcome = loop {
         tokio::select! {
             biased;
@@ -403,24 +713,17 @@ where
                         warm_note_frame(&mut shell, &value);
                         write_message(&mut writer, &value).await?;
                     }
-                    Some(TurnMsg::Finished { id, stop_reason })
-                        if shell
-                            .inflight
-                            .as_ref()
-                            .is_some_and(|inflight| inflight.request_id == id) =>
-                    {
-                        let session_id = shell
-                            .inflight
-                            .as_ref()
-                            .map(|inflight| inflight.session_id.clone());
-                        shell.inflight = None;
-                        shell.pending_permission = None;
-                        if let Some(session_id) = session_id {
-                            warm_finish_turn(&mut shell, &session_id);
-                        }
+                    Some(TurnMsg::Finished { id, stop_reason }) if finish_inflight(&mut shell, &id) => {
                         write_message(
                             &mut writer,
                             &success(id, json!({ "stopReason": stop_reason })),
+                        )
+                        .await?;
+                    }
+                    Some(TurnMsg::Failed { id }) if finish_inflight(&mut shell, &id) => {
+                        write_message(
+                            &mut writer,
+                            &error_response(id, INTERNAL_ERROR, "prompt failed"),
                         )
                         .await?;
                     }
@@ -429,14 +732,32 @@ where
                         shell.pending_permission = Some(pending);
                         write_message(&mut writer, &frame).await?;
                     }
-                    Some(TurnMsg::Permission(_) | TurnMsg::Finished { .. }) | None => {}
+                    Some(
+                        TurnMsg::Permission(_)
+                        | TurnMsg::Finished { .. }
+                        | TurnMsg::Failed { .. },
+                    )
+                    | None => {}
+                }
+            }
+            dialed = dial_rx.recv() => {
+                if let Some(done) = dialed {
+                    reap_dials(&mut dials.tasks);
+                    finish_dial(&mut shell, &mut writer, done).await?;
                 }
             }
             incoming = in_rx.recv() => {
                 match incoming {
                     Some(Ok(Some(line))) => {
-                        handle_line(&mut shell, &line, &frame_tx, &mut turn_task, &mut writer)
-                            .await?;
+                        handle_line(
+                            &mut shell,
+                            &line,
+                            &frame_tx,
+                            &mut turn_task,
+                            &mut dials,
+                            &mut writer,
+                        )
+                        .await?;
                     }
                     Some(Ok(None)) => break Ok(()),
                     Some(Err(error)) => break Err(error),
@@ -452,7 +773,22 @@ where
     };
     drop(reader_task);
     drop(turn_task);
+    drop(dials);
     outcome
+}
+
+fn finish_inflight(shell: &mut Shell, id: &Value) -> bool {
+    let Some(inflight) = shell.inflight.as_ref() else {
+        return false;
+    };
+    if &inflight.request_id != id {
+        return false;
+    }
+    let session_id = inflight.session_id.clone();
+    shell.inflight = None;
+    shell.pending_permission = None;
+    warm_finish_turn(shell, &session_id);
+    true
 }
 
 async fn handle_line<W>(
@@ -460,6 +796,7 @@ async fn handle_line<W>(
     line: &str,
     frame_tx: &mpsc::UnboundedSender<TurnMsg>,
     turn_task: &mut Option<AbortOnDrop>,
+    dials: &mut DialPump,
     writer: &mut W,
 ) -> io::Result<()>
 where
@@ -485,8 +822,19 @@ where
         Step::Dial {
             id,
             session_id,
+            cwd,
             bridge,
-        } => dial_session(shell, writer, id, session_id, bridge).await,
+        } => {
+            // Dialing stays off the read loop. Frames and later requests proceed
+            // while `initialize_all` waits on the servers.
+            start_dial(dials, id, session_id, cwd, bridge);
+            Ok(())
+        }
+        Step::Load {
+            id,
+            session_id,
+            cwd,
+        } => load_from_catalog(shell, writer, id, session_id, cwd).await,
         Step::Prompt {
             id,
             session_id,
@@ -518,6 +866,26 @@ fn start_turn(
         gate: gate.clone(),
     });
     let tx = frame_tx.clone();
+    if let Some(runner) = shell.runner.clone() {
+        let cwd = shell
+            .sessions
+            .get(&session_id)
+            .map(|session| session.cwd.clone())
+            .unwrap_or_default();
+        let target = prompt_target(shell, &session_id);
+        *turn_task = Some(AbortOnDrop(tokio::spawn(async move {
+            let stop = drive_real_turn(runner, session_id, cwd, target, text, gate, |frame| {
+                tx.send(TurnMsg::Frame(frame)).is_ok()
+            })
+            .await;
+            let message = match stop {
+                TurnStop::Reason(stop_reason) => TurnMsg::Finished { id, stop_reason },
+                TurnStop::Failed => TurnMsg::Failed { id },
+            };
+            let _ = tx.send(message);
+        })));
+        return;
+    }
     let ask_timeout = shell.permission.asks().then(|| shell.permission.timeout());
     *turn_task = Some(AbortOnDrop(tokio::spawn(async move {
         let ask = ask_timeout.map(|timeout| Ask { timeout, tx: &tx });
@@ -527,6 +895,94 @@ fn start_turn(
         .await;
         let _ = tx.send(TurnMsg::Finished { id, stop_reason });
     })));
+}
+
+async fn drive_real_turn(
+    runner: Arc<dyn PromptRunner>,
+    session_id: String,
+    cwd: String,
+    target: String,
+    text: String,
+    gate: CancelGate,
+    mut emit: impl FnMut(Value) -> bool,
+) -> TurnStop {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let job = PromptJob {
+        cwd,
+        prompt: text,
+        target,
+        cancel: gate.clone(),
+    };
+    let run = runner.execute(job, EventSink { tx });
+    tokio::pin!(run);
+    let mut tools = ToolCalls::default();
+    let mut end: Option<PromptEnd> = None;
+    loop {
+        tokio::select! {
+            biased;
+            event = rx.recv() => {
+                match event {
+                    Some(event) => {
+                        if !forward_event(&session_id, &event, &gate, &mut tools, &mut emit) {
+                            return TurnStop::Reason("cancelled");
+                        }
+                    }
+                    None => {
+                        if end.is_none() {
+                            end = Some(run.await);
+                        }
+                        break;
+                    }
+                }
+            }
+            result = &mut run, if end.is_none() => {
+                end = Some(result);
+            }
+        }
+        if end.is_some() && rx.is_empty() {
+            break;
+        }
+    }
+    while let Ok(event) = rx.try_recv() {
+        if !forward_event(&session_id, &event, &gate, &mut tools, &mut emit) {
+            return TurnStop::Reason("cancelled");
+        }
+    }
+    match end {
+        Some(PromptEnd::Cancelled) => TurnStop::Reason("cancelled"),
+        Some(PromptEnd::Completed) if gate.is_cancelled() => TurnStop::Reason("cancelled"),
+        Some(PromptEnd::Completed) => TurnStop::Reason("end_turn"),
+        Some(PromptEnd::Failed) if gate.is_cancelled() => TurnStop::Reason("cancelled"),
+        Some(PromptEnd::Failed) | None => TurnStop::Failed,
+    }
+}
+
+fn forward_event(
+    session_id: &str,
+    event: &HarnessStreamEvent,
+    gate: &CancelGate,
+    tools: &mut ToolCalls,
+    emit: &mut impl FnMut(Value) -> bool,
+) -> bool {
+    if gate.is_cancelled() {
+        return false;
+    }
+    match project_event(session_id, event, tools) {
+        Some(frame) => emit(frame),
+        None => true,
+    }
+}
+
+fn prompt_target(shell: &Shell, session_id: &str) -> String {
+    if let Some(model) = shell
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.config.get("model"))
+        && !model.is_empty()
+    {
+        return model.clone();
+    }
+    shell.default_target.clone()
 }
 
 async fn drive_stub_turn(
@@ -784,6 +1240,7 @@ fn step(shell: &mut Shell, line: &str) -> Step {
             },
             Err(fail) => Step::Messages(vec![fail.response(id)]),
         },
+        "session/load" => prepare_load(shell, id, &params),
         "session/cancel" => match cancel(shell, &params) {
             Ok(session_id) => Step::Cancel {
                 session_id,
@@ -794,9 +1251,9 @@ fn step(shell: &mut Shell, line: &str) -> Step {
         "session/set_config_option" if shell.config_enabled => {
             Step::Messages(result_messages(id, on_set_config(shell, &params)))
         }
-        // Includes session/load, session/resume, session/fork, and
-        // session/set_config_option while VYANE_ACP_CONFIG is off. Do not
-        // create a session or start a turn.
+        // Includes session/resume, session/fork, session/load while the real
+        // backend is off, and session/set_config_option while VYANE_ACP_CONFIG
+        // is off. Do not create a session or start a turn.
         _ => Step::Messages(vec![Fail::not_found().response(id)]),
     }
 }
@@ -823,19 +1280,20 @@ fn on_initialize(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
         return Err(Fail::params("invalid params"));
     }
     shell.initialized = true;
-    Ok(initialize_result(shell.mcp_http))
+    Ok(initialize_result(shell.mcp_http, shell.load_session))
 }
 
-fn initialize_result(mcp_http: bool) -> Value {
+fn initialize_result(mcp_http: bool, load_session: bool) -> Value {
     // The advertised bit is the gate: true only when HTTP MCP is enabled, and
-    // false whenever it is not. SSE stays off either way.
+    // false whenever it is not. SSE stays off either way. `loadSession` is
+    // true only when the real backend can reattach a session.
     let mcp = AcpMcpCapabilities::with_http(mcp_http).to_json();
     debug_assert_eq!(mcp["http"], json!(mcp_http));
     debug_assert_eq!(mcp["sse"], json!(false));
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
-            "loadSession": false,
+            "loadSession": load_session,
             "promptCapabilities": {
                 "image": false,
                 "audio": false,
@@ -855,9 +1313,14 @@ fn initialize_result(mcp_http: bool) -> Value {
 fn prepare_new_session(shell: &mut Shell, id: Value, params: &Value) -> Step {
     match begin_session(shell, params) {
         Ok(BegunSession::Ready(result)) => Step::Messages(vec![success(id, result)]),
-        Ok(BegunSession::Dial { session_id, bridge }) => Step::Dial {
+        Ok(BegunSession::Dial {
+            session_id,
+            cwd,
+            bridge,
+        }) => Step::Dial {
             id,
             session_id,
+            cwd,
             bridge,
         },
         Err(fail) => Step::Messages(vec![fail.response(id)]),
@@ -868,6 +1331,7 @@ enum BegunSession {
     Ready(Value),
     Dial {
         session_id: String,
+        cwd: String,
         bridge: AcpMcpBridge,
     },
 }
@@ -894,16 +1358,20 @@ fn begin_session(shell: &mut Shell, params: &Value) -> Result<BegunSession, Fail
             return Err(Fail::params("invalid params"));
         }
         let session_id = Uuid::now_v7().to_string();
-        return admit_session(shell, session_id, None).map(BegunSession::Ready);
+        return admit_session(shell, session_id, cwd.to_string(), None).map(BegunSession::Ready);
     }
     match AcpMcpBridge::for_session_new_with_enabled(true, servers, MCP_HTTP_TIMEOUT) {
         Ok(None) => {
             let session_id = Uuid::now_v7().to_string();
-            admit_session(shell, session_id, None).map(BegunSession::Ready)
+            admit_session(shell, session_id, cwd.to_string(), None).map(BegunSession::Ready)
         }
         Ok(Some(bridge)) => {
             let session_id = Uuid::now_v7().to_string();
-            Ok(BegunSession::Dial { session_id, bridge })
+            Ok(BegunSession::Dial {
+                session_id,
+                cwd: cwd.to_string(),
+                bridge,
+            })
         }
         Err(error) => Err(bridge_failure(&error)),
     }
@@ -912,11 +1380,12 @@ fn begin_session(shell: &mut Shell, params: &Value) -> Result<BegunSession, Fail
 fn admit_session(
     shell: &mut Shell,
     session_id: String,
+    cwd: String,
     bridge: Option<AcpMcpBridge>,
 ) -> Result<Value, Fail> {
     let _ = shell
         .sessions
-        .insert(session_id.clone(), SessionState::new(bridge));
+        .insert(session_id.clone(), SessionState::new(cwd, bridge));
     if let Err(fail) = open_warm(shell, &session_id) {
         let _ = shell.sessions.remove(&session_id);
         return Err(fail);
@@ -924,23 +1393,126 @@ fn admit_session(
     Ok(json!({ "sessionId": session_id }))
 }
 
-async fn dial_session<W>(
+fn start_dial(
+    dials: &mut DialPump,
+    id: Value,
+    session_id: String,
+    cwd: String,
+    bridge: AcpMcpBridge,
+) {
+    let tx = dials.tx.clone();
+    dials.tasks.push(AbortOnDrop(tokio::spawn(async move {
+        let result = match bridge.initialize_all().await {
+            Ok(_) => Ok(bridge),
+            Err(error) => Err(bridge_failure(&error)),
+        };
+        let _ = tx.send(DialDone {
+            id,
+            session_id,
+            cwd,
+            result,
+        });
+    })));
+}
+
+fn reap_dials(tasks: &mut Vec<AbortOnDrop>) {
+    tasks.retain(|task| !task.is_finished());
+}
+
+async fn finish_dial<W>(shell: &mut Shell, writer: &mut W, done: DialDone) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let response = match done.result {
+        Err(fail) => fail.response(done.id),
+        Ok(bridge) => match admit_session(shell, done.session_id, done.cwd, Some(bridge)) {
+            Ok(result) => success(done.id, result),
+            Err(fail) => fail.response(done.id),
+        },
+    };
+    write_message(writer, &response).await
+}
+
+fn prepare_load(shell: &Shell, id: Value, params: &Value) -> Step {
+    if !shell.load_session {
+        return Step::Messages(vec![Fail::not_found().response(id)]);
+    }
+    if !shell.initialized {
+        return Step::Messages(vec![Fail::request("initialize required").response(id)]);
+    }
+    let Ok(params) = params_object(params) else {
+        return Step::Messages(vec![Fail::params("invalid params").response(id)]);
+    };
+    let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+        return Step::Messages(vec![Fail::params("invalid params").response(id)]);
+    };
+    if session_id.is_empty() {
+        return Step::Messages(vec![Fail::params("invalid params").response(id)]);
+    }
+    let Some(cwd) = params.get("cwd").and_then(Value::as_str) else {
+        return Step::Messages(vec![Fail::params("invalid params").response(id)]);
+    };
+    if cwd.is_empty() {
+        return Step::Messages(vec![Fail::params("invalid params").response(id)]);
+    }
+    match params.get("mcpServers") {
+        Some(servers) if servers.is_array() => {}
+        _ => return Step::Messages(vec![Fail::params("invalid params").response(id)]),
+    }
+    if shell.sessions.contains_key(session_id) {
+        return Step::Messages(result_messages(
+            id,
+            load_known(shell, session_id, cwd).map(|session_id| json!({ "sessionId": session_id })),
+        ));
+    }
+    if shell.catalog.is_some() {
+        return Step::Load {
+            id,
+            session_id: session_id.to_string(),
+            cwd: cwd.to_string(),
+        };
+    }
+    Step::Messages(vec![Fail::params("unknown session").response(id)])
+}
+
+fn load_known(shell: &Shell, session_id: &str, cwd: &str) -> Result<String, Fail> {
+    let Some(session) = shell.sessions.get(session_id) else {
+        return Err(Fail::params("unknown session"));
+    };
+    if session.cwd != cwd {
+        return Err(Fail::params("invalid params"));
+    }
+    Ok(session_id.to_string())
+}
+
+async fn load_from_catalog<W>(
     shell: &mut Shell,
     writer: &mut W,
     id: Value,
     session_id: String,
-    bridge: AcpMcpBridge,
+    cwd: String,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    if let Err(error) = bridge.initialize_all().await {
-        return write_message(writer, &bridge_failure(&error).response(id)).await;
-    }
-    match admit_session(shell, session_id, Some(bridge)) {
-        Ok(result) => write_message(writer, &success(id, result)).await,
-        Err(fail) => write_message(writer, &fail.response(id)).await,
-    }
+    let found = match &shell.catalog {
+        Some(catalog) => catalog.find(session_id.clone()).await,
+        None => None,
+    };
+    let response = if found.as_deref() != Some(session_id.as_str()) {
+        Fail::params("unknown session").response(id)
+    } else if shell.sessions.contains_key(&session_id) {
+        match load_known(shell, &session_id, &cwd) {
+            Ok(session_id) => success(id, json!({ "sessionId": session_id })),
+            Err(fail) => fail.response(id),
+        }
+    } else {
+        match admit_session(shell, session_id, cwd, None) {
+            Ok(result) => success(id, result),
+            Err(fail) => fail.response(id),
+        }
+    };
+    write_message(writer, &response).await
 }
 
 fn bridge_failure(error: &AcpMcpBridgeError) -> Fail {
@@ -1041,6 +1613,77 @@ fn flag_enabled(value: Option<&str>) -> bool {
     mcp_http_enabled_from_env_value(value)
 }
 
+fn execution_from_env() -> Result<ExecutionMode> {
+    let real = std::env::var(REAL_ENV).ok();
+    let backend = std::env::var(BACKEND_ENV).ok();
+    let real_on = parse_real_flag(real.as_deref()).map_err(|error| anyhow::anyhow!(error))?;
+    let service = parse_backend(backend.as_deref()).map_err(|error| anyhow::anyhow!(error))?;
+    if !real_on && !service {
+        return Ok(ExecutionMode::Stub);
+    }
+    let target = std::env::var(TARGET_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_TARGET.to_string());
+    let catalog = flag_enabled(std::env::var(SESSION_STORE_ENV).ok().as_deref())
+        .then(|| Arc::new(ServiceCatalog) as Arc<dyn SessionCatalog>);
+    Ok(ExecutionMode::Real {
+        runner: Arc::new(ServiceRunner),
+        catalog,
+        target,
+    })
+}
+
+fn parse_real_flag(value: Option<&str>) -> std::result::Result<bool, &'static str> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if flag_enabled(Some(trimmed)) {
+        return Ok(true);
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("no")
+    {
+        return Ok(false);
+    }
+    Err("VYANE_ACP_REAL must be unset or one of 1, true, yes, 0, false, no")
+}
+
+fn parse_backend(value: Option<&str>) -> std::result::Result<bool, &'static str> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("stub")
+        || trimmed.eq_ignore_ascii_case("echo")
+    {
+        return Ok(false);
+    }
+    if trimmed.eq_ignore_ascii_case("service") {
+        return Ok(true);
+    }
+    Err("VYANE_ACP_BACKEND must be unset, stub, echo, or service")
+}
+
+fn parse_warm_max(value: Option<&str>) -> std::result::Result<usize, &'static str> {
+    let Some(raw) = value else {
+        return Ok(DEFAULT_WARM_ACTIVE_MAX);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_WARM_ACTIVE_MAX);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(parsed) if (1..=WARM_MAX_LIMIT).contains(&parsed) => Ok(parsed),
+        _ => Err("VYANE_ACP_WARM_MAX must be unset or a positive integer up to 4096"),
+    }
+}
+
 enum DirectStop {
     Stopped,
     Absent,
@@ -1089,15 +1732,25 @@ fn stop_direct_child(shell: &mut Shell, key: &str) -> DirectStop {
         return DirectStop::Absent;
     }
     match close_warm(&mut shell.warm, key) {
-        Ok(()) => DirectStop::Stopped,
+        Ok(()) => {
+            release_warm(shell);
+            DirectStop::Stopped
+        }
         Err(WarmSessionError::NotOpen { .. }) => DirectStop::Absent,
         Err(_) => DirectStop::Failed,
     }
 }
 
+fn release_warm(shell: &mut Shell) {
+    shell.warm_active = shell.warm_active.saturating_sub(1);
+}
+
 fn open_warm(shell: &mut Shell, key: &str) -> Result<(), Fail> {
     if !shell.warm.is_enabled() {
         return Ok(());
+    }
+    if shell.warm_active >= shell.warm_max {
+        return Err(Fail::request("warm session limit reached"));
     }
     #[cfg(windows)]
     let job = JobObject::new().ok();
@@ -1118,6 +1771,7 @@ fn open_warm(shell: &mut Shell, key: &str) -> Result<(), Fail> {
     if let Some(session) = shell.sessions.get_mut(key) {
         session.job = job;
     }
+    shell.warm_active = shell.warm_active.saturating_add(1);
     Ok(())
 }
 
@@ -1126,11 +1780,21 @@ fn warm_begin_prompt(shell: &mut Shell, key: &str, text: &str) {
         return;
     }
     // Recycle reaps the child inside the poll. A replacement is opened below.
-    let _ = poll_warm(&mut shell.warm, key);
+    let _ = take_recycle(shell, key);
     if !warm_running(&mut shell.warm, key) {
         let _ = open_warm(shell, key);
     }
     let _ = submit_warm(&mut shell.warm, key, text);
+}
+
+fn take_recycle(shell: &mut Shell, key: &str) -> bool {
+    match poll_warm(&mut shell.warm, key) {
+        Ok(poll) if poll.action == SessionIdleAction::Recycle => {
+            release_warm(shell);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn warm_note_frame(shell: &mut Shell, frame: &Value) {
@@ -1155,7 +1819,7 @@ fn warm_finish_turn(shell: &mut Shell, key: &str) {
     }
     let _ = set_warm_tool(&mut shell.warm, key, false);
     let _ = finish_warm(&mut shell.warm, key);
-    let _ = poll_warm(&mut shell.warm, key);
+    let _ = take_recycle(shell, key);
 }
 
 fn open_sleeper(
@@ -1404,7 +2068,9 @@ mod tests {
         match step(shell, &message.to_string()) {
             Step::Messages(messages) => messages,
             Step::Cancel { messages, .. } => messages,
-            Step::Prompt { .. } | Step::Dial { .. } => panic!("expected an immediate reply"),
+            Step::Prompt { .. } | Step::Dial { .. } | Step::Load { .. } => {
+                panic!("expected an immediate reply")
+            }
         }
     }
 
@@ -1462,7 +2128,7 @@ mod tests {
                 text,
             } => (id, session_id, text),
             Step::Messages(messages) => panic!("prompt failed: {messages:?}"),
-            Step::Cancel { .. } | Step::Dial { .. } => {
+            Step::Cancel { .. } | Step::Dial { .. } | Step::Load { .. } => {
                 panic!("prompt was classified as cancel")
             }
         }
@@ -2398,7 +3064,12 @@ mod tests {
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let mut turn = None;
             let mut writer = tokio::io::sink();
-            super::handle_line(&mut shell, &line, &tx, &mut turn, &mut writer)
+            let (dial_tx, _dial_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut dials = super::DialPump {
+                tx: dial_tx,
+                tasks: Vec::new(),
+            };
+            super::handle_line(&mut shell, &line, &tx, &mut turn, &mut dials, &mut writer)
                 .await
                 .expect("cancel");
             let session = shell.sessions.get(&session_id).expect("session");
@@ -2501,5 +3172,553 @@ mod tests {
         assert_eq!(unknown[0]["error"]["message"], "unknown config option");
         assert!(!unknown[0].to_string().contains(secret));
         assert!(!shell.sessions[&session_id].config.contains_key("api_token"));
+    }
+
+    #[test]
+    fn real_mode_flag_parsing_rejects_typos_and_keeps_the_default_off() {
+        assert!(!super::parse_real_flag(None).expect("unset"));
+        assert!(!super::parse_real_flag(Some("")).expect("blank"));
+        assert!(!super::parse_real_flag(Some("0")).expect("zero"));
+        assert!(!super::parse_real_flag(Some("false")).expect("false"));
+        assert!(super::parse_real_flag(Some(" yes ")).expect("yes"));
+        assert!(super::parse_real_flag(Some("maybe")).is_err());
+        assert!(!super::parse_backend(None).expect("unset"));
+        assert!(!super::parse_backend(Some("echo")).expect("echo"));
+        assert!(!super::parse_backend(Some("stub")).expect("stub"));
+        assert!(super::parse_backend(Some("service")).expect("service"));
+        assert!(super::parse_backend(Some("http")).is_err());
+        assert_eq!(
+            super::parse_warm_max(None).expect("default"),
+            super::DEFAULT_WARM_ACTIVE_MAX
+        );
+        assert_eq!(super::DEFAULT_WARM_ACTIVE_MAX, 32);
+        assert_eq!(super::parse_warm_max(Some("2")).expect("two"), 2);
+        assert!(super::parse_warm_max(Some("0")).is_err());
+        assert!(super::parse_warm_max(Some("4097")).is_err());
+        assert!(super::parse_warm_max(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn real_initialize_flips_only_the_load_session_bit() {
+        let mut closed = shell();
+        let closed_init = initialize(&mut closed);
+        assert_eq!(
+            closed_init[0]["result"]["agentCapabilities"]["loadSession"],
+            false
+        );
+        let runner: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(Vec::new()));
+        let mut real = super::Shell::from_gates(super::Gates::real(runner, None));
+        let real_init = initialize(&mut real);
+        assert_eq!(
+            real_init[0]["result"]["agentCapabilities"]["loadSession"],
+            true
+        );
+        assert_eq!(
+            real_init[0]["result"]["agentCapabilities"]["sessionCapabilities"],
+            json!({})
+        );
+        let mut flipped = real_init[0]["result"].clone();
+        flipped["agentCapabilities"]["loadSession"] = json!(false);
+        assert_eq!(flipped, closed_init[0]["result"]);
+    }
+
+    #[test]
+    fn real_mode_loads_a_known_session_and_rejects_an_unknown_one() {
+        let runner: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(Vec::new()));
+        let mut shell = super::Shell::from_gates(super::Gates::real(runner, None));
+        let early = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/load",
+                "params": { "sessionId": "missing", "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        assert_eq!(early[0]["error"]["code"], -32600);
+        assert!(shell.sessions.is_empty());
+
+        initialize(&mut shell);
+        let session_id = new_session(&mut shell);
+        let loaded = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/load",
+                "params": { "sessionId": session_id, "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        assert_eq!(loaded[0]["result"]["sessionId"], session_id);
+        assert_eq!(shell.sessions.len(), 1);
+
+        let moved = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/load",
+                "params": { "sessionId": session_id, "cwd": "/elsewhere", "mcpServers": [] }
+            }),
+        );
+        assert_eq!(moved[0]["error"]["code"], -32602);
+        assert!(!moved[0].to_string().contains("/elsewhere"));
+
+        let unknown = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/load",
+                "params": { "sessionId": "missing", "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        assert_eq!(unknown[0]["error"]["code"], -32602);
+        assert_eq!(unknown[0]["error"]["message"], "unknown session");
+        assert_eq!(shell.sessions.len(), 1);
+
+        let resume = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/resume",
+                "params": { "sessionId": session_id }
+            }),
+        );
+        assert_eq!(resume[0]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn service_events_project_without_opening_a_socket() {
+        let mut tools = super::ToolCalls::default();
+        let empty =
+            super::harness_from_stream(vyane_kernel::StreamDispatchEvent::Delta(String::new()));
+        assert!(super::project_event("s", &empty, &mut tools).is_none());
+        let thought = super::harness_from_stream(
+            vyane_kernel::StreamDispatchEvent::ReasoningDelta("think".into()),
+        );
+        let frame = super::project_event("s", &thought, &mut tools).expect("thought");
+        assert_eq!(
+            frame["params"]["update"]["sessionUpdate"],
+            "agent_thought_chunk"
+        );
+        let call = super::harness_from_stream(vyane_kernel::StreamDispatchEvent::ToolUse {
+            name: "read".into(),
+            summary: "a.rs".into(),
+        });
+        let started = super::project_event("s", &call, &mut tools).expect("call");
+        assert_eq!(started["params"]["update"]["toolCallId"], "tc-1");
+        let done = super::harness_from_stream(vyane_kernel::StreamDispatchEvent::ToolResult {
+            name: "read".into(),
+            summary: "ok".into(),
+            is_error: true,
+        });
+        let finished = super::project_event("s", &done, &mut tools).expect("result");
+        assert_eq!(finished["params"]["update"]["toolCallId"], "tc-1");
+        assert_eq!(finished["params"]["update"]["status"], "failed");
+    }
+
+    #[test]
+    fn warm_cap_is_off_with_the_canned_shell_and_limits_live_children() {
+        let mut shell = shell();
+        shell.warm_max = 1;
+        initialize(&mut shell);
+        let first = new_session(&mut shell);
+        let second = new_session(&mut shell);
+        assert_ne!(first, second);
+        assert_eq!(shell.warm_active, 0);
+        assert_eq!(shell.sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn warm_cap_rejects_another_child_until_cancel_releases_the_slot() {
+        let mut shell = manual_shell(0, 60_000.0);
+        shell.warm_max = 1;
+        initialize(&mut shell);
+        let session_id = new_session(&mut shell);
+        let pid = warm_pid(&shell, &session_id);
+        assert_eq!(shell.warm_active, 1);
+        let rejected = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/new",
+                "params": { "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        assert_eq!(rejected[0]["error"]["code"], -32600);
+        assert_eq!(
+            rejected[0]["error"]["message"],
+            "warm session limit reached"
+        );
+        assert_eq!(shell.sessions.len(), 1);
+        assert!(process_running(pid));
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        })
+        .to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = None;
+        let mut writer = tokio::io::sink();
+        let (dial_tx, _dial_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dials = super::DialPump {
+            tx: dial_tx,
+            tasks: Vec::new(),
+        };
+        super::handle_line(&mut shell, &line, &tx, &mut turn, &mut dials, &mut writer)
+            .await
+            .expect("cancel");
+        assert_eq!(shell.warm_active, 0);
+        assert!(!process_running(pid));
+        let reopened = new_session(&mut shell);
+        assert_ne!(reopened, session_id);
+        assert_eq!(shell.warm_active, 1);
+        assert_eq!(shell.sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn real_prompt_projects_every_harness_event_and_cancel_stops_the_rest() {
+        let runner: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(sample_events()));
+        let (mut client, server) = with_real(runner, None).await;
+        let session_id = open_session(&mut client).await;
+        // initialize was consumed by open_session; loadSession was true.
+        assert!(!session_id.is_empty());
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "ignored by the fake runner" }]
+                }
+            }),
+        )
+        .await;
+        let (updates, done) = read_until_id(&mut client, 3).await;
+        let kinds: Vec<&str> = updates
+            .iter()
+            .map(|frame| {
+                frame["params"]["update"]["sessionUpdate"]
+                    .as_str()
+                    .expect("kind")
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "plan",
+                "agent_thought_chunk",
+                "agent_message_chunk",
+                "tool_call",
+                "tool_call_update"
+            ]
+        );
+        assert_eq!(
+            updates[0]["params"]["update"]["entries"][0]["content"],
+            "Look around"
+        );
+        assert_eq!(
+            updates[0]["params"]["update"]["entries"][0]["priority"],
+            "high"
+        );
+        assert_eq!(
+            updates[0]["params"]["update"]["entries"][0]["status"],
+            "pending"
+        );
+        assert_eq!(
+            updates[1]["params"]["update"]["content"]["text"],
+            "thinking"
+        );
+        assert_eq!(updates[2]["params"]["update"]["content"]["text"], "hello");
+        assert_eq!(updates[3]["params"]["update"]["toolCallId"], "tc-1");
+        assert_eq!(updates[3]["params"]["update"]["status"], "in_progress");
+        assert_eq!(updates[4]["params"]["update"]["toolCallId"], "tc-1");
+        assert_eq!(updates[4]["params"]["update"]["status"], "completed");
+        assert!(
+            updates
+                .iter()
+                .all(|frame| !frame.to_string().contains("Vyane ACP M1 stub"))
+        );
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+        drop(client);
+        server.await.expect("server").expect("serve");
+
+        let cancel_runner: std::sync::Arc<dyn super::PromptRunner> = std::sync::Arc::new(
+            ScriptedRunner::new(vec![
+                vyane_core::HarnessStreamEvent::Delta("partial".into()),
+                vyane_core::HarnessStreamEvent::Delta("late".into()),
+            ])
+            .pause_after(1),
+        );
+        let (mut client, server) = with_real(cancel_runner, None).await;
+        let session_id = open_session(&mut client).await;
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "stop" }]
+                }
+            }),
+        )
+        .await;
+        let first = read_json(&mut client.reader).await;
+        assert_eq!(first["params"]["update"]["content"]["text"], "partial");
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session_id }
+            }),
+        )
+        .await;
+        let (updates, done) = read_until_id(&mut client, 3).await;
+        assert!(
+            updates
+                .iter()
+                .all(|frame| frame["params"]["update"]["content"]["text"] != "late"),
+            "{updates:?}"
+        );
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+        drop(client);
+        server.await.expect("server").expect("serve");
+    }
+
+    #[tokio::test]
+    async fn real_prompt_failure_is_an_internal_error_without_backend_text() {
+        let runner: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(Vec::new()).fail());
+        let (mut client, server) = with_real(runner, None).await;
+        let session_id = open_session(&mut client).await;
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "nope" }]
+                }
+            }),
+        )
+        .await;
+        let (updates, done) = read_until_id(&mut client, 3).await;
+        assert!(updates.is_empty(), "{updates:?}");
+        assert_eq!(done["error"]["code"], -32603);
+        assert_eq!(done["error"]["message"], "prompt failed");
+        drop(client);
+        server.await.expect("server").expect("serve");
+    }
+
+    #[tokio::test]
+    async fn persisted_catalog_loads_a_known_id_and_rejects_an_unknown_one() {
+        let runner: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(sample_events()));
+        let catalog: std::sync::Arc<dyn super::SessionCatalog> =
+            std::sync::Arc::new(SavedSessions::new(["persisted-1"]));
+        let (mut client, server) = with_real(runner, Some(catalog)).await;
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            }),
+        )
+        .await;
+        let init = read_json(&mut client.reader).await;
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/load",
+                "params": {
+                    "sessionId": "persisted-1",
+                    "cwd": "/work",
+                    "mcpServers": []
+                }
+            }),
+        )
+        .await;
+        let loaded = read_json(&mut client.reader).await;
+        assert_eq!(loaded["result"]["sessionId"], "persisted-1");
+
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/load",
+                "params": {
+                    "sessionId": "missing-session",
+                    "cwd": "/work",
+                    "mcpServers": []
+                }
+            }),
+        )
+        .await;
+        let missing = read_json(&mut client.reader).await;
+        assert_eq!(missing["error"]["code"], -32602);
+        assert_eq!(missing["error"]["message"], "unknown session");
+        assert!(!missing.to_string().contains("missing-session"));
+
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "persisted-1",
+                    "prompt": [{ "type": "text", "text": "go" }]
+                }
+            }),
+        )
+        .await;
+        let (updates, done) = read_until_id(&mut client, 3).await;
+        assert_eq!(updates.len(), 5, "{updates:?}");
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+        drop(client);
+        server.await.expect("server").expect("serve");
+    }
+
+    fn sample_events() -> Vec<vyane_core::HarnessStreamEvent> {
+        vec![
+            vyane_core::HarnessStreamEvent::Plan {
+                entries: vec![vyane_core::PlanEntry {
+                    content: "Look around".into(),
+                    priority: vyane_core::PlanEntryPriority::High,
+                    status: vyane_core::PlanEntryStatus::Pending,
+                }],
+            },
+            vyane_core::HarnessStreamEvent::ReasoningDelta(String::new()),
+            vyane_core::HarnessStreamEvent::ReasoningDelta("thinking".into()),
+            vyane_core::HarnessStreamEvent::Delta(String::new()),
+            vyane_core::HarnessStreamEvent::Delta("hello".into()),
+            vyane_core::HarnessStreamEvent::ToolUse {
+                name: "read".into(),
+                summary: "src/lib.rs".into(),
+            },
+            vyane_core::HarnessStreamEvent::ToolResult {
+                name: "read".into(),
+                summary: "file ok".into(),
+                is_error: false,
+            },
+        ]
+    }
+
+    async fn with_real(
+        runner: std::sync::Arc<dyn super::PromptRunner>,
+        catalog: Option<std::sync::Arc<dyn super::SessionCatalog>>,
+    ) -> (Client, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (agent, client) = tokio::io::duplex(64 * 1024);
+        let (agent_read, agent_write) = tokio::io::split(agent);
+        let gates = super::Gates::real(runner, catalog);
+        let server = tokio::spawn(async move {
+            super::serve_with(BufReader::new(agent_read), agent_write, gates).await
+        });
+        let (client_read, client_write) = tokio::io::split(client);
+        (
+            Client {
+                writer: client_write,
+                reader: BufReader::new(client_read),
+            },
+            server,
+        )
+    }
+
+    struct ScriptedRunner {
+        events: std::sync::Mutex<Vec<vyane_core::HarnessStreamEvent>>,
+        pause_after: usize,
+        fail: bool,
+    }
+
+    impl ScriptedRunner {
+        fn new(events: Vec<vyane_core::HarnessStreamEvent>) -> Self {
+            Self {
+                events: std::sync::Mutex::new(events),
+                pause_after: usize::MAX,
+                fail: false,
+            }
+        }
+
+        fn pause_after(mut self, count: usize) -> Self {
+            self.pause_after = count;
+            self
+        }
+
+        fn fail(mut self) -> Self {
+            self.fail = true;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::PromptRunner for ScriptedRunner {
+        async fn execute(&self, job: super::PromptJob, sink: super::EventSink) -> super::PromptEnd {
+            let events = self
+                .events
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for (index, event) in events.into_iter().enumerate() {
+                if job.cancel.is_cancelled() {
+                    return super::PromptEnd::Cancelled;
+                }
+                if index == self.pause_after && job.cancel.pause(Duration::from_secs(5)).await {
+                    return super::PromptEnd::Cancelled;
+                }
+                if !sink.emit(event) {
+                    return super::PromptEnd::Cancelled;
+                }
+            }
+            if job.cancel.is_cancelled() {
+                return super::PromptEnd::Cancelled;
+            }
+            if self.fail {
+                super::PromptEnd::Failed
+            } else {
+                super::PromptEnd::Completed
+            }
+        }
+    }
+
+    struct SavedSessions {
+        ids: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    }
+
+    impl SavedSessions {
+        fn new(ids: impl IntoIterator<Item = &'static str>) -> Self {
+            Self {
+                ids: std::sync::Mutex::new(ids.into_iter().map(str::to_string).collect()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::SessionCatalog for SavedSessions {
+        async fn find(&self, session_id: String) -> Option<String> {
+            let ids = self.ids.lock().ok()?;
+            ids.get(&session_id).cloned()
+        }
     }
 }
