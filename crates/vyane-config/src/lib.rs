@@ -8,7 +8,8 @@
 //! This crate only *resolves* configuration — it performs no HTTP calls and
 //! spawns no processes. It also provides the standalone [`caller_exclusion`]
 //! library, which is not yet wired into `vyane-router`, `vyane-service`, or
-//! the CLI. See `docs/plan/WP-01.md` for the work-package plan.
+//! the CLI. It also loads a caller-supplied declarative rules manifest.
+//! See `docs/plan/WP-01.md` for the work-package plan.
 
 pub mod caller_exclusion;
 pub mod init_template;
@@ -18,6 +19,7 @@ pub mod policy;
 pub mod profile_activation;
 pub mod profile_writer;
 mod resolve;
+pub mod rules_manifest;
 mod secrets;
 pub mod security;
 
@@ -52,6 +54,10 @@ pub use profile_writer::{
     apply_profile_edit, normalize_provider_models, profile_config_version,
 };
 pub use resolve::ResolvedConfig;
+pub use rules_manifest::{
+    CacheStability, Layer, ResolvedRules, ResolvedSection, RuleFragment, RulesLoad, RulesManifest,
+    RulesManifestError, SCHEMA_VERSION, SECTION_SEPARATOR, SelectQuery, load, load_optional,
+};
 pub use secrets::{env_lookup_with_secrets, load_secrets_file};
 pub use security::{
     FindingCategory, MAX_MATCH_LEN, SecurityFinding, SecurityPolicyConfig, SecurityResult,
