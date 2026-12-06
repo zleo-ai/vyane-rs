@@ -241,6 +241,19 @@ async fn run_serve(config_path: Option<PathBuf>, args: ServeArgs) -> Result<Exit
         );
         return Ok(ExitCode::from(2));
     }
+    let webhooks = match args.webhook_secret_env.as_deref() {
+        Some(name) => match crate::webhook::WebhookConfig::from_env(name) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    crate::output::format_config_error_line(&format!("{error:#}"))
+                );
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => None,
+    };
     let mut service = VyaneService::load(config_path.as_deref())?;
     if let Some((manifest_path, explicit_target)) = rules_request {
         let rules_target = explicit_target.as_deref().unwrap_or(DEFAULT_RULES_TARGET);
@@ -257,7 +270,7 @@ async fn run_serve(config_path: Option<PathBuf>, args: ServeArgs) -> Result<Exit
         };
     }
     eprintln!("{}", crate::output::format_serve_starting_line(addr));
-    crate::api::run_server(service, addr).await?;
+    crate::api::run_server_with_webhooks(service, addr, webhooks).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -4574,6 +4587,7 @@ mod tests {
                 addr: "0.0.0.0:0".into(),
                 rules_manifest: None,
                 rules_target: None,
+                webhook_secret_env: None,
             },
         )
         .await

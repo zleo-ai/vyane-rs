@@ -11,6 +11,7 @@ mod agent_process;
 mod agent_spool;
 mod api;
 mod app;
+mod approval;
 mod archive;
 mod clean;
 mod cli;
@@ -50,6 +51,7 @@ mod test_support;
 #[cfg(test)]
 mod version_format;
 mod waiting;
+mod webhook;
 mod workflow_control;
 
 use std::process::ExitCode;

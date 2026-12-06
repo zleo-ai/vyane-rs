@@ -1301,6 +1301,9 @@ pub struct ServeArgs {
     /// Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to `default`.
     #[arg(long, value_name = "TARGET")]
     pub rules_target: Option<String>,
+    /// Enable signed webhook intake at `POST /v1/webhooks/{source}`, reading the shared HMAC secret (at least 32 bytes) from the named environment variable. The secret itself is never passed on the command line.
+    #[arg(long, value_name = "ENV_VAR")]
+    pub webhook_secret_env: Option<String>,
 }
 
 #[derive(Debug, Args)]
