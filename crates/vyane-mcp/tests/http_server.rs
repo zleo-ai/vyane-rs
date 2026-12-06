@@ -421,6 +421,57 @@ async fn origin_header_enforces_loopback_allowlist_and_blocks_dns_rebinding() ->
 }
 
 #[tokio::test]
+async fn host_header_requires_one_loopback_authority() -> anyhow::Result<()> {
+    let config = McpHttpServerConfig::new("127.0.0.1:0".parse()?)?;
+    let harness = TestHarness::start(config).await?;
+    let port = harness.addr.port();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    let missing = format!(
+        "POST /mcp HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}",
+        len = body.len(),
+    );
+    let missing = send_raw(harness.addr, missing.as_bytes()).await;
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.json()["error"], "missing host header");
+
+    let duplicate = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}",
+        len = body.len(),
+    );
+    let duplicate = send_raw(harness.addr, duplicate.as_bytes()).await;
+    assert_eq!(duplicate.status, 400);
+    assert_eq!(duplicate.json()["error"], "duplicate host header");
+
+    for host in [
+        "evil.com".to_string(),
+        "localhost.evil.com".to_string(),
+        "127.0.0.2".to_string(),
+        format!("127.0.0.2:{port}"),
+    ] {
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}",
+            len = body.len(),
+        );
+        let response = send_raw(harness.addr, request.as_bytes()).await;
+        assert_eq!(response.status, 403, "host {host} must be forbidden");
+        assert_eq!(response.json()["error"], "forbidden host");
+    }
+
+    for host in [format!("LocalHost:{port}"), format!("[::1]:{port}")] {
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}",
+            len = body.len(),
+        );
+        let response = send_raw(harness.addr, request.as_bytes()).await;
+        assert_eq!(response.status, 200, "host {host} must be accepted");
+        assert_eq!(response.json()["result"], json!({}));
+    }
+
+    harness.shutdown().await
+}
+
+#[tokio::test]
 async fn bearer_token_auth_returns_401_without_echoing_tokens_and_200_when_valid()
 -> anyhow::Result<()> {
     const EXPECTED_TOKEN: &str = "CANARY_EXPECTED_BEARER_TOKEN_9f8e7d";

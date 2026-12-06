@@ -9,6 +9,11 @@
 //!
 //! - **Loopback-only bind**: fails closed before opening a socket unless the
 //!   configured bind address is `127.0.0.1` or `[::1]`.
+//! - **Host allowlist**: every request must include exactly one `Host` whose
+//!   host is `localhost`, `127.0.0.1`, or `[::1]` (ASCII case-insensitive,
+//!   optional port 1-65535). A missing or repeated `Host` is `400`. Any other
+//!   host, including `evil.com`, `localhost.evil.com`, or `127.0.0.2`, is
+//!   `403`.
 //! - **Origin validation**: blocks browser DNS-rebinding and cross-origin
 //!   requests. Requests without an `Origin` header are allowed for native
 //!   local clients; requests carrying an `Origin` header must match
@@ -467,6 +472,112 @@ fn is_valid_origin_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|value| value > 0)
 }
 
+enum HostVerdict {
+    Allowed,
+    Invalid,
+    Forbidden,
+}
+
+/// Require exactly one loopback `Host` before any other request policy runs.
+fn verify_loopback_host(head: &HttpRequestHead) -> Result<(), HttpResponse> {
+    let mut hosts = head.header_values("host");
+    let Some(first) = hosts.next() else {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "missing host header",
+        ));
+    };
+    if hosts.next().is_some() {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "duplicate host header",
+        ));
+    }
+    match classify_loopback_host(first) {
+        HostVerdict::Allowed => Ok(()),
+        HostVerdict::Invalid => Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "invalid host header",
+        )),
+        HostVerdict::Forbidden => Err(HttpResponse::error(403, "Forbidden", "forbidden host")),
+    }
+}
+
+fn classify_loopback_host(value: &str) -> HostVerdict {
+    if value.is_empty()
+        || value.len() > MAX_ORIGIN_BYTES
+        || value.bytes().any(|byte| !matches!(byte, 0x21..=0x7e))
+    {
+        return HostVerdict::Invalid;
+    }
+    let Some((host, port)) = split_host_and_port(value) else {
+        return HostVerdict::Invalid;
+    };
+    if let Some(port) = port
+        && !is_valid_origin_port(port)
+    {
+        return HostVerdict::Invalid;
+    }
+    if host_is_loopback_allowlist(host) {
+        HostVerdict::Allowed
+    } else if host_token_is_well_formed(host) {
+        HostVerdict::Forbidden
+    } else {
+        HostVerdict::Invalid
+    }
+}
+
+fn split_host_and_port(value: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let (literal, after) = rest.split_once(']')?;
+        if literal.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        let host_len = literal.len() + 2;
+        return Some((&value[..host_len], port));
+    }
+    if value.contains(['[', ']']) {
+        return None;
+    }
+    match value.split_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.contains(':') => Some((host, Some(port))),
+        Some(_) => None,
+        None => Some((value, None)),
+    }
+}
+
+fn host_is_loopback_allowlist(host: &str) -> bool {
+    if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return literal.parse::<Ipv6Addr>().ok() == Some(Ipv6Addr::LOCALHOST);
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || (host == "127.0.0.1" && host.parse::<Ipv4Addr>() == Ok(Ipv4Addr::LOCALHOST))
+}
+
+fn host_token_is_well_formed(host: &str) -> bool {
+    if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return literal.parse::<Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
 fn is_valid_endpoint_path(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= MAX_PATH_BYTES
@@ -662,41 +773,46 @@ async fn process_request(
     read_deadline: Instant,
     cancel: CancellationToken,
 ) -> HttpResponse {
-    // 1. Validate framing headers first to reject request smuggling.
+    // 1. Require one loopback Host before reading a body (DNS rebinding).
+    if let Err(response) = verify_loopback_host(&head) {
+        return response;
+    }
+
+    // 2. Validate framing headers to reject request smuggling.
     let framing = match parse_body_framing(&head) {
         Ok(framing) => framing,
         Err(response) => return response,
     };
 
-    // 2. Enforce Origin allowlist (blocks browser DNS rebinding / CSRF).
+    // 3. Enforce Origin allowlist (blocks browser DNS rebinding / CSRF).
     if let Err(response) = verify_origin(&head) {
         return response;
     }
 
-    // 3. Enforce constant-time Bearer token authentication when configured.
+    // 4. Enforce constant-time Bearer token authentication when configured.
     if let Some(expected) = &config.bearer_token
         && let Err(response) = verify_bearer_auth(&head, expected)
     {
         return response;
     }
 
-    // 4. Route check (unknown path -> 404).
+    // 5. Route check (unknown path -> 404).
     if head.target != config.path {
         return HttpResponse::error(404, "Not Found", "not found");
     }
 
-    // 5. Method check (non-POST -> 405).
+    // 6. Method check (non-POST -> 405).
     if head.method != "POST" {
         return HttpResponse::error(405, "Method Not Allowed", "method not allowed")
             .with_header("Allow", "POST");
     }
 
-    // 6. Content-Type check when present.
+    // 7. Content-Type check when present.
     if let Err(response) = verify_content_type(&head) {
         return response;
     }
 
-    // 7. Read bounded body (oversized -> 413).
+    // 8. Read bounded body (oversized -> 413).
     let body = match framing {
         BodyFraming::ContentLength(length) => {
             if length > config.max_body_bytes {
@@ -742,7 +858,7 @@ async fn process_request(
         }
     };
 
-    // 8. Dispatch JSON-RPC payload through VyaneMcpServer.
+    // 9. Dispatch JSON-RPC payload through VyaneMcpServer.
     dispatch_jsonrpc(server, &body, cancel).await
 }
 
@@ -1352,6 +1468,63 @@ mod tests {
             " http://localhost:8080",
         ] {
             assert!(!is_allowed_origin(rejected), "must reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn host_allowlist_accepts_loopback_forms_and_rejects_rebinding() {
+        let missing = parse_request_head(b"POST /mcp HTTP/1.1").unwrap();
+        assert_eq!(verify_loopback_host(&missing).unwrap_err().status, 400);
+
+        let duplicate =
+            parse_request_head(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHOST: localhost")
+                .unwrap();
+        assert_eq!(verify_loopback_host(&duplicate).unwrap_err().status, 400);
+
+        for allowed in [
+            "localhost",
+            "LOCALHOST",
+            "LocalHost:8080",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:8080",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(allowed), HostVerdict::Allowed),
+                "{allowed}"
+            );
+        }
+        for forbidden in [
+            "evil.com",
+            "localhost.evil.com",
+            "127.0.0.2",
+            "127.0.0.2:8080",
+            "0.0.0.0",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.0.0.1]:8080",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(forbidden), HostVerdict::Forbidden),
+                "{forbidden}"
+            );
+        }
+        for invalid in [
+            "",
+            "localhost:",
+            "localhost:0",
+            "localhost:70000",
+            "localhost:abc",
+            "[::1",
+            "[::1]:",
+            "[::1]:0",
+            "user@127.0.0.1",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(invalid), HostVerdict::Invalid),
+                "{invalid}"
+            );
         }
     }
 

@@ -291,10 +291,11 @@ async fn loopback_discover_send_get_and_cancel() {
     assert_eq!(card.skills[0].id, "echo");
     assert!(!card.capabilities.push_notifications);
 
+    let port = server.local_addr().port();
     let raw = exchange(
         server.local_addr(),
         &format!(
-            "GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+            "GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -403,6 +404,7 @@ async fn ipv6_loopback_discovers_agent_card() {
 #[tokio::test]
 async fn missing_or_wrong_bearer_is_401_and_does_not_echo_token() {
     let server = bind_server().await;
+    let port = server.local_addr().port();
     for authorization in [None, Some(CANARY), Some("")] {
         let header = match authorization {
             Some(token) if !token.is_empty() => format!("Authorization: Bearer {token}\r\n"),
@@ -412,7 +414,7 @@ async fn missing_or_wrong_bearer_is_401_and_does_not_echo_token() {
         let response = exchange(
             server.local_addr(),
             &format!(
-                "GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}Connection: close\r\n\r\n"
+                "GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}Connection: close\r\n\r\n"
             ),
         )
         .await;
@@ -427,10 +429,11 @@ async fn missing_or_wrong_bearer_is_401_and_does_not_echo_token() {
 #[tokio::test]
 async fn disallowed_origin_is_403_and_loopback_origin_is_allowed() {
     let server = bind_server().await;
+    let port = server.local_addr().port();
     let blocked = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
         ),
     )
     .await;
@@ -441,7 +444,7 @@ async fn disallowed_origin_is_403_and_loopback_origin_is_allowed() {
     let duplicate = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
         ),
     )
     .await;
@@ -450,7 +453,7 @@ async fn disallowed_origin_is_403_and_loopback_origin_is_allowed() {
     let spoofed = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
         ),
     )
     .await;
@@ -460,7 +463,7 @@ async fn disallowed_origin_is_403_and_loopback_origin_is_allowed() {
     let allowed = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
     )
@@ -472,13 +475,71 @@ async fn disallowed_origin_is_403_and_loopback_origin_is_allowed() {
 }
 
 #[tokio::test]
+async fn host_header_requires_one_loopback_authority() {
+    let server = bind_server().await;
+    let port = server.local_addr().port();
+    let card = "GET /.well-known/agent.json HTTP/1.1\r\n";
+    let auth = format!("Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n");
+
+    let missing = exchange(server.local_addr(), &format!("{card}{auth}")).await;
+    assert_eq!(missing.status, 400, "{}", missing.raw);
+    assert!(missing.body().contains("\"error\":\"missing host header\""));
+
+    let duplicate = exchange(
+        server.local_addr(),
+        &format!("{card}Host: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\n{auth}"),
+    )
+    .await;
+    assert_eq!(duplicate.status, 400, "{}", duplicate.raw);
+    assert!(
+        duplicate
+            .body()
+            .contains("\"error\":\"duplicate host header\"")
+    );
+
+    for host in [
+        "evil.com".to_string(),
+        "localhost.evil.com".to_string(),
+        "127.0.0.2".to_string(),
+        format!("127.0.0.2:{port}"),
+    ] {
+        let response = exchange(
+            server.local_addr(),
+            &format!("{card}Host: {host}\r\n{auth}"),
+        )
+        .await;
+        assert_eq!(response.status, 403, "host {host}: {}", response.raw);
+        assert!(response.body().contains("\"error\":\"forbidden host\""));
+        assert!(!response.raw.contains(TOKEN), "{}", response.raw);
+    }
+
+    for host in [format!("LocalHost:{port}"), format!("[::1]:{port}")] {
+        let response = exchange(
+            server.local_addr(),
+            &format!("{card}Host: {host}\r\n{auth}"),
+        )
+        .await;
+        assert_eq!(response.status, 200, "host {host}: {}", response.raw);
+        assert!(
+            response.body().contains("loopback-agent"),
+            "{}",
+            response.raw
+        );
+        assert!(!response.raw.contains(TOKEN), "{}", response.raw);
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn oversized_declared_body_is_413_and_unknown_method_is_not_found() {
     let server = bind_server().await;
+    let port = server.local_addr().port();
     // Literal 200001: raising the server cap must accept this declaration.
     let too_large = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 200001\r\nConnection: close\r\n\r\n"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 200001\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -493,7 +554,7 @@ async fn oversized_declared_body_is_413_and_unknown_method_is_not_found() {
     let chunked = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n30D41\r\n"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n30D41\r\n"
         ),
     )
     .await;
@@ -503,7 +564,7 @@ async fn oversized_declared_body_is_413_and_unknown_method_is_not_found() {
     let conflict = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -513,7 +574,7 @@ async fn oversized_declared_body_is_413_and_unknown_method_is_not_found() {
     let unknown = exchange(
         server.local_addr(),
         &format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
     )
