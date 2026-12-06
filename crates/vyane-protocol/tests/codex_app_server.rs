@@ -1076,3 +1076,153 @@ fn chunk_boundaries_do_not_split_utf8_lines() {
         [DecodedFrame::Notice(ServerNotice::TurnFinished(_))]
     ));
 }
+
+#[test]
+fn unknown_notifications_decode_without_poisoning_the_session() {
+    let mut session = ready_session();
+    let frames = session
+        .push_ndjson(&ndjson(&[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thr",
+                    "apiKey": CANARY,
+                    "usage": {"input": 12, "output": 34}
+                }
+            }),
+            json!({"method": "account/rateLimits/updated"}),
+            json!({"method": "heartbeat", "params": [CANARY]}),
+            json!({"method": "telemetry/ping", "params": null}),
+        ]))
+        .expect("unknown notifications are tolerated");
+    let methods: Vec<&str> = frames
+        .iter()
+        .map(|frame| match frame {
+            DecodedFrame::Notice(ServerNotice::Unknown { method }) => method.as_str(),
+            other => panic!("expected unknown notice, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "thread/tokenUsage/updated",
+            "account/rateLimits/updated",
+            "heartbeat",
+            "telemetry/ping",
+        ]
+    );
+    let rendered = format!("{frames:?}");
+    assert_no_canary(&rendered);
+    assert!(!rendered.contains("usage"));
+    assert!(!rendered.contains("threadId"));
+
+    // A long method is capped and a credential-shaped method is masked.
+    let long = format!("x/{}", "y".repeat(4096));
+    let secret_method = format!("leak/{CANARY}");
+    let frames = session
+        .push_ndjson(&ndjson(&[
+            json!({"method": long, "params": {}}),
+            json!({"method": secret_method, "params": {}}),
+        ]))
+        .expect("long and secret-shaped methods are tolerated");
+    match frames.as_slice() {
+        [
+            DecodedFrame::Notice(ServerNotice::Unknown { method: capped }),
+            DecodedFrame::Notice(ServerNotice::Unknown { method: masked }),
+        ] => {
+            assert!(capped.starts_with("x/y"));
+            assert!(capped.len() <= 128);
+            assert_no_canary(masked);
+            assert!(masked.contains("[redacted]"));
+        }
+        other => panic!("expected two unknown notices, got {other:?}"),
+    }
+
+    // The session is still live: known notifications keep decoding.
+    match one(
+        &mut session,
+        json!({"method": "thread/started", "params": {"thread": {"id": "thr-2"}}}),
+    ) {
+        DecodedFrame::Notice(ServerNotice::ThreadStarted { thread_id }) => {
+            assert_eq!(thread_id, "thr-2");
+        }
+        other => panic!("expected thread started, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_requests_and_bad_methods_still_fail_closed() {
+    // An unknown method that carries an id is a server request the client
+    // cannot answer, so it still poisons the session.
+    for id in [json!(9), json!("req-9")] {
+        let mut session = ready_session();
+        let err = session
+            .push_ndjson(&ndjson(&[json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "item/tool/requestUserInput",
+                "params": {"secret": CANARY}
+            })]))
+            .expect_err("unknown request");
+        assert_eq!(err, CodexAppServerError::UnknownMethod);
+        assert_no_canary(&format!("{err} {err:?}"));
+        assert_eq!(
+            session
+                .push_ndjson("{\"method\":\"heartbeat\"}\n")
+                .expect_err("poisoned"),
+            CodexAppServerError::UnknownMethod
+        );
+    }
+
+    for method in ["", " ", "bad method", "tab\tmethod", "nl\u{7}x"] {
+        let mut session = ready_session();
+        assert_eq!(
+            session
+                .push_ndjson(&ndjson(&[json!({"method": method, "params": {}})]))
+                .expect_err("bad method"),
+            CodexAppServerError::InvalidFrame,
+            "method {method:?}"
+        );
+    }
+
+    for method in [json!(null), json!(7), json!(["heartbeat"]), json!({})] {
+        let mut session = ready_session();
+        assert_eq!(
+            session
+                .push_ndjson(&ndjson(&[json!({"method": method})]))
+                .expect_err("non-string method"),
+            CodexAppServerError::InvalidFrame
+        );
+    }
+
+    // Unknown notifications are only accepted once the handshake is done.
+    let mut session = CodexAppServerSession::new();
+    assert_eq!(
+        session
+            .push_ndjson("{\"method\":\"heartbeat\"}\n")
+            .expect_err("before the handshake"),
+        CodexAppServerError::InvalidState
+    );
+
+    // Size limits still apply to unknown notifications.
+    let mut session = ready_session();
+    let huge = "z".repeat(MAX_PAYLOAD_BYTES + 1);
+    assert_eq!(
+        session
+            .push_ndjson(&ndjson(&[
+                json!({"method": "heartbeat", "params": {"blob": huge}})
+            ]))
+            .expect_err("payload too long"),
+        CodexAppServerError::PayloadTooLong
+    );
+    let mut session = ready_session();
+    let line = format!(
+        "{{\"method\":\"heartbeat\",\"params\":{{\"pad\":\"{}\"}}}}\n",
+        "p".repeat(MAX_LINE_BYTES)
+    );
+    assert_eq!(
+        session.push_ndjson(&line).expect_err("line too long"),
+        CodexAppServerError::LineTooLong
+    );
+}
