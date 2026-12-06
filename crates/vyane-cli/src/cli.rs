@@ -1219,6 +1219,20 @@ pub struct DispatchArgs {
     /// target; falls back to non-streaming for sessions or failover chains.
     #[arg(long)]
     pub stream: bool,
+    /// Print machine-readable events, one JSON object per stdout line
+    /// (`vyane-dispatch-events.v1`): start, text and reasoning deltas, tool
+    /// use, usage, then one result or error. Streams when the target can, and
+    /// otherwise still prints start and the final event. Cannot be combined
+    /// with `--json` or `--detach`.
+    #[arg(long, value_enum, value_name = "FORMAT", conflicts_with_all = ["json", "detach"])]
+    pub events: Option<EventsFormat>,
+}
+
+/// Machine-readable event formats for `vyane dispatch --events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EventsFormat {
+    /// Newline-delimited JSON: one event object per line.
+    Ndjson,
 }
 
 #[derive(Debug, Args)]
