@@ -9,8 +9,11 @@
 //! [`MAX_A2A_HTTP_BODY_BYTES`].
 //!
 //! [`A2aHttpServer`] is a loopback HTTP/1.1 helper with the same bearer,
-//! origin, and body limits. It stores tasks in memory for the life of the
-//! process. Streaming and push delivery are not implemented.
+//! origin, and body limits. Each request must include exactly one `Host`
+//! whose host is `localhost`, `127.0.0.1`, or `[::1]` (ASCII case-insensitive,
+//! optional port 1-65535). A missing or repeated `Host` is 400, and any other
+//! host is 403. The server stores tasks in memory for the life of the process.
+//! Streaming and push delivery are not implemented.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -988,9 +991,12 @@ impl A2aHttpServerConfig {
 /// Loopback HTTP/1.1 A2A server.
 ///
 /// `GET /.well-known/agent.json` returns the Agent Card. `POST /` dispatches
-/// JSON-RPC task methods. Bearer comparison is constant-time. A present
-/// `Origin` must be an exact loopback HTTP origin, otherwise the response is
-/// 403. Bodies above the configured cap receive 413.
+/// JSON-RPC task methods. Bearer comparison is constant-time. Each request
+/// must carry exactly one loopback `Host` (`localhost`, `127.0.0.1`, or
+/// `[::1]`, optional valid port); a missing or repeated `Host` is 400 and any
+/// other host is 403. A present `Origin` must be an exact loopback HTTP
+/// origin, otherwise the response is 403. Bodies above the configured cap
+/// receive 413.
 pub struct A2aHttpServer {
     local_addr: SocketAddr,
     shutdown: watch::Sender<bool>,
@@ -1637,6 +1643,112 @@ fn is_valid_origin_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|value| value > 0)
 }
 
+enum HostVerdict {
+    Allowed,
+    Invalid,
+    Forbidden,
+}
+
+/// Require exactly one loopback `Host` before any other request policy runs.
+fn verify_loopback_host(head: &HttpRequestHead) -> Result<(), HttpResponse> {
+    let mut hosts = head.header_values("host");
+    let Some(first) = hosts.next() else {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "missing host header",
+        ));
+    };
+    if hosts.next().is_some() {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "duplicate host header",
+        ));
+    }
+    match classify_loopback_host(first) {
+        HostVerdict::Allowed => Ok(()),
+        HostVerdict::Invalid => Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "invalid host header",
+        )),
+        HostVerdict::Forbidden => Err(HttpResponse::error(403, "Forbidden", "forbidden host")),
+    }
+}
+
+fn classify_loopback_host(value: &str) -> HostVerdict {
+    if value.is_empty()
+        || value.len() > MAX_ORIGIN_BYTES
+        || value.bytes().any(|byte| !matches!(byte, 0x21..=0x7e))
+    {
+        return HostVerdict::Invalid;
+    }
+    let Some((host, port)) = split_host_and_port(value) else {
+        return HostVerdict::Invalid;
+    };
+    if let Some(port) = port
+        && !is_valid_origin_port(port)
+    {
+        return HostVerdict::Invalid;
+    }
+    if host_is_loopback_allowlist(host) {
+        HostVerdict::Allowed
+    } else if host_token_is_well_formed(host) {
+        HostVerdict::Forbidden
+    } else {
+        HostVerdict::Invalid
+    }
+}
+
+fn split_host_and_port(value: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let (literal, after) = rest.split_once(']')?;
+        if literal.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        let host_len = literal.len() + 2;
+        return Some((&value[..host_len], port));
+    }
+    if value.contains(['[', ']']) {
+        return None;
+    }
+    match value.split_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.contains(':') => Some((host, Some(port))),
+        Some(_) => None,
+        None => Some((value, None)),
+    }
+}
+
+fn host_is_loopback_allowlist(host: &str) -> bool {
+    if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return literal.parse::<Ipv6Addr>().ok() == Some(Ipv6Addr::LOCALHOST);
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || (host == "127.0.0.1" && host.parse::<Ipv4Addr>() == Ok(Ipv4Addr::LOCALHOST))
+}
+
+fn host_token_is_well_formed(host: &str) -> bool {
+    if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return literal.parse::<Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
 async fn serve(
     listener: TcpListener,
     config: Arc<A2aHttpServerConfig>,
@@ -1727,6 +1839,7 @@ enum BodyFraming {
     None,
 }
 
+#[derive(Debug)]
 enum ReadHeadError {
     ClosedBeforeBytes,
     Timeout,
@@ -1837,6 +1950,9 @@ async fn process_request(
     config: &A2aHttpServerConfig,
     read_deadline: Instant,
 ) -> HttpResponse {
+    if let Err(response) = verify_loopback_host(&head) {
+        return response;
+    }
     let framing = match parse_body_framing(&head) {
         Ok(framing) => framing,
         Err(response) => return response,
@@ -2468,7 +2584,10 @@ async fn read_exact_buffered(
 
 #[cfg(test)]
 mod tests {
-    use super::{AllowedHost, constant_time_eq, is_allowed_origin, parse_allowed_host};
+    use super::{
+        AllowedHost, HostVerdict, classify_loopback_host, constant_time_eq, is_allowed_origin,
+        parse_allowed_host, parse_request_head, verify_loopback_host,
+    };
 
     #[test]
     fn constant_time_eq_compares_full_length() {
@@ -2490,6 +2609,59 @@ mod tests {
         assert!(!is_allowed_origin("http://127.0.0.1.example"));
         assert!(!is_allowed_origin("http://localhost.example"));
         assert!(!is_allowed_origin("http://user@127.0.0.1"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn host_allowlist_accepts_loopback_forms_and_rejects_rebinding() {
+        let missing = parse_request_head(b"GET /.well-known/agent.json HTTP/1.1").unwrap();
+        assert_eq!(verify_loopback_host(&missing).unwrap_err().status, 400);
+
+        let duplicate = parse_request_head(
+            b"GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost",
+        )
+        .unwrap();
+        assert_eq!(verify_loopback_host(&duplicate).unwrap_err().status, 400);
+
+        for allowed in [
+            "localhost",
+            "LOCALHOST",
+            "LocalHost:9",
+            "127.0.0.1",
+            "127.0.0.1:9",
+            "[::1]",
+            "[::1]:9",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(allowed), HostVerdict::Allowed),
+                "{allowed}"
+            );
+        }
+        for forbidden in [
+            "evil.com",
+            "localhost.evil.com",
+            "127.0.0.2",
+            "127.0.0.2:9",
+            "[::ffff:127.0.0.1]",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(forbidden), HostVerdict::Forbidden),
+                "{forbidden}"
+            );
+        }
+        for invalid in [
+            "",
+            "localhost:",
+            "localhost:0",
+            "localhost:70000",
+            "[::1",
+            "user@127.0.0.1",
+        ] {
+            assert!(
+                matches!(classify_loopback_host(invalid), HostVerdict::Invalid),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
