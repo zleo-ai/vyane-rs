@@ -1051,6 +1051,18 @@ pub enum TaskCommand {
     Status(TaskStatusArgs),
     /// Terminate a detached run's process group.
     Cancel(TaskCancelArgs),
+    /// Manage local work leases.
+    #[command(
+        subcommand,
+        long_about = "Manage local work leases in the dispatch database. The default file is dispatch.db under the Vyane data directory; --db selects another file. This is not the detached-run task database. A live lease is renewed only by its holder. Heartbeat, handoff, and release require the current epoch."
+    )]
+    Lease(TaskLeaseCommand),
+    /// Manage fixed-interval schedules.
+    #[command(
+        subcommand,
+        long_about = "Manage fixed-interval schedules in the dispatch database. The default file is dispatch.db under the Vyane data directory; --db selects another file. This is not the detached-run task database. Zero and negative intervals are rejected. A schedule at its concurrency limit is not due again until a run finishes."
+    )]
+    Schedule(TaskScheduleCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1097,6 +1109,178 @@ pub struct TaskStatusArgs {
 #[derive(Debug, Args)]
 pub struct TaskCancelArgs {
     /// The detached run id.
+    pub id: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskLeaseCommand {
+    /// Claim a free lease or renew the caller's live lease.
+    Claim(TaskLeaseClaimArgs),
+    /// Extend a live lease for the current holder and epoch.
+    Heartbeat(TaskLeaseHeartbeatArgs),
+    /// Move a live lease to another holder.
+    Handoff(TaskLeaseHandoffArgs),
+    /// Release a lease held at this epoch.
+    Release(TaskLeaseReleaseArgs),
+    /// Clear leases that are expired at now.
+    Expire(TaskLeaseExpireArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskScheduleCommand {
+    /// Add one fixed-interval schedule.
+    Add(TaskScheduleAddArgs),
+    /// List schedules in the dispatch database.
+    List(TaskScheduleListArgs),
+    /// List schedules that are due and have room for a run.
+    Due(TaskScheduleDueArgs),
+    /// Record one due run and advance the next due time.
+    Trigger(TaskScheduleTriggerArgs),
+    /// Mark one in-flight schedule run finished.
+    Finish(TaskScheduleFinishArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DispatchStoreArgs {
+    /// Dispatch SQLite file. Defaults to dispatch.db in the data directory.
+    #[arg(long, value_name = "PATH")]
+    pub db: Option<PathBuf>,
+    /// Caller-selected storage scope. Not authenticated authority.
+    #[arg(long, default_value = "local")]
+    pub owner: String,
+    /// Clock override as RFC3339. Defaults to the current UTC time.
+    #[arg(long, value_name = "RFC3339")]
+    pub now: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskLeaseClaimArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Work id.
+    pub work_id: String,
+    /// Lease holder id.
+    #[arg(long)]
+    pub holder: String,
+    /// Lease duration in seconds, from 1 through seven days.
+    #[arg(long, value_name = "SECS", allow_hyphen_values = true)]
+    pub ttl_secs: i64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskLeaseHeartbeatArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Work id.
+    pub work_id: String,
+    /// Lease holder id.
+    #[arg(long)]
+    pub holder: String,
+    /// Current lease epoch.
+    #[arg(long)]
+    pub epoch: u64,
+    /// Lease duration in seconds, from 1 through seven days.
+    #[arg(long, value_name = "SECS", allow_hyphen_values = true)]
+    pub ttl_secs: i64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskLeaseHandoffArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Work id.
+    pub work_id: String,
+    /// Current holder.
+    #[arg(long)]
+    pub from: String,
+    /// Current lease epoch.
+    #[arg(long)]
+    pub epoch: u64,
+    /// Next holder.
+    #[arg(long)]
+    pub to: String,
+    /// Short handoff note. The store redacts secret-like tokens.
+    #[arg(long)]
+    pub summary: String,
+    /// Lease duration in seconds, from 1 through seven days.
+    #[arg(long, value_name = "SECS", allow_hyphen_values = true)]
+    pub ttl_secs: i64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskLeaseReleaseArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Work id.
+    pub work_id: String,
+    /// Lease holder id.
+    #[arg(long)]
+    pub holder: String,
+    /// Current lease epoch.
+    #[arg(long)]
+    pub epoch: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskLeaseExpireArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskScheduleAddArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Schedule id.
+    pub id: String,
+    /// Interval in seconds. Zero and negative values are rejected.
+    #[arg(long, value_name = "SECS", allow_hyphen_values = true)]
+    pub interval_secs: i64,
+    /// First due time as RFC3339. Defaults to now.
+    #[arg(long, value_name = "RFC3339")]
+    pub first_due: Option<String>,
+    /// Runs allowed in flight at once.
+    #[arg(long, default_value_t = 1)]
+    pub max_concurrency: u32,
+    /// Create the schedule disabled.
+    #[arg(long)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskScheduleListArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskScheduleDueArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Maximum number of due schedules to return.
+    #[arg(long, default_value_t = 100)]
+    pub limit: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskScheduleTriggerArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Schedule id.
+    pub id: String,
+    /// Expected schedule revision.
+    #[arg(long)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskScheduleFinishArgs {
+    #[command(flatten)]
+    pub common: DispatchStoreArgs,
+    /// Schedule id.
     pub id: String,
 }
 

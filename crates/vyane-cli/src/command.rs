@@ -120,6 +120,8 @@ async fn run_task(command: TaskCommand) -> Result<ExitCode> {
         TaskCommand::List(args) => run_task_list(args).await,
         TaskCommand::Status(args) => run_task_status(args).await,
         TaskCommand::Cancel(args) => run_task_cancel(args).await,
+        TaskCommand::Lease(command) => crate::task::dispatch_cmd::run_lease(command),
+        TaskCommand::Schedule(command) => crate::task::dispatch_cmd::run_schedule(command),
     }
 }
 

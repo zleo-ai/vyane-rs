@@ -394,6 +394,43 @@ so a failed read does not blank the list. JSON uses schema `waiting-list.v1`.
 This is not an HTTP waiting inbox. It does not mutate a board, send a
 notification, read a secret, or snooze an item.
 
+## Work leases and interval schedules
+
+`vyane task lease` and `vyane task schedule` store control metadata in a
+dispatch database. The default file is `dispatch.db` under the Vyane data
+directory (`VYANE_DATA_DIR`, or the platform data directory). `--db` selects
+another file. These commands do not open the detached-run database
+`tasks.sqlite3`.
+
+```sh
+vyane task lease claim job --holder worker-a --ttl-secs 30 --json
+vyane task lease heartbeat job --holder worker-a --epoch 1 --ttl-secs 30 --json
+vyane task lease handoff job --from worker-a --epoch 1 --to worker-b \
+  --summary "step 3 done" --ttl-secs 60 --json
+vyane task lease release job --holder worker-b --epoch 2 --json
+vyane task lease expire --json
+
+vyane task schedule add tick --interval-secs 60 --json
+vyane task schedule list --json
+vyane task schedule due --json
+vyane task schedule trigger tick --revision 0 --json
+vyane task schedule finish tick --json
+```
+
+A live lease is renewed only by its current holder. Heartbeat, handoff, and
+release require that holder's current epoch, so an older claim cannot extend
+or move the lease. `expire` clears leases whose expiry is at or before the
+clock. `schedule add` rejects a zero or negative interval. `schedule due`
+lists enabled schedules that are due and still under their concurrency limit.
+`schedule trigger` counts one run and skips missed intervals. With the default
+concurrency of one, the schedule is not due again until `schedule finish`.
+
+`--now` and `--first-due` are RFC3339 timestamps. `--owner` selects a storage
+scope and is not an authentication check. `--json` prints one JSON object on
+success or error. A handoff summary is a short note: the store redacts
+secret-like tokens and rejects key material. Do not put a prompt or a
+credential in the summary. Store errors exit 2.
+
 ## Local goals
 
 The CLI exposes an owner-scoped goal lifecycle over one SQLite source of truth:
