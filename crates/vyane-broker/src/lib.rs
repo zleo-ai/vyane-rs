@@ -18,6 +18,7 @@ mod wake_delivery;
 mod wake_envelope;
 mod wake_http;
 pub mod wake_policy;
+mod wake_retry;
 
 pub use adapter::{
     AdapterContext, AdapterFailure, AdapterOutcome, DeliveryAdapter, DeliveryEnvelope, ReplaySafety,
@@ -54,4 +55,12 @@ pub use wake_http::{
 pub use wake_policy::{
     WakeAllowlist, WakeDecision, WakeDenyReason, WakePolicy, WakePolicyConfig, WakePolicyError,
     WakeRequest,
+};
+pub use wake_retry::{
+    DEFAULT_DEAD_LETTER_CAPACITY, DEFAULT_WAKE_BASE_BACKOFF_MS, DEFAULT_WAKE_MAX_BACKOFF_MS,
+    DEFAULT_WAKE_RETRY_MAX_ATTEMPTS, DeadLetterQueue, DeadLetterQueueError, DeadLetterRecord,
+    FailureClass, MAX_DEAD_LETTER_CAPACITY, MAX_ERROR_SUMMARY_BYTES, MAX_WAKE_BACKOFF_MS,
+    MAX_WAKE_RETRY_ATTEMPTS, NewDeadLetter, RetryPolicy, RetryPolicyError, RetryingWakeSink,
+    TokioWakeSleeper, WakeReplayError, WakeReplayResult, WakeRetryOutcome, WakeSleeper,
+    classify_sink_error, redact_error_summary,
 };
