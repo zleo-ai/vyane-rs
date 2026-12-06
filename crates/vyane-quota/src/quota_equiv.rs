@@ -1,8 +1,11 @@
 //! Local quota samples and API-equivalent window estimates.
 //!
-//! This is an unwired library module. It does not probe a provider, it does
-//! not read a home directory or a CLI log, and it does not change a billing or
-//! price table. [`crate::QuotaSnapshotRunner`], routing, costs, and the CLI do
+//! [`crate::enrich_snapshots`] and
+//! [`crate::QuotaSnapshotRunner::refresh_enriched`] build windows from caller
+//! samples plus samples taken from a snapshot read
+//! ([`crate::quota_samples_from_snapshots`]). This module does not probe a
+//! provider, it does not read a home directory or a CLI log on its own, and it
+//! does not change a billing or price table. Routing and cost accounting do
 //! not call it.
 //!
 //! Rejected JSONL input is counted on [`EquivDiagnostics`]. It is not copied

@@ -1,9 +1,11 @@
 //! Configured subscription fees: validate records and allocate them over a
 //! query window.
 //!
-//! This is an unwired library module. It does not read a user subscription
-//! config file, it does not add a CLI subcommand, and routing, costs, and the
-//! ledger do not call it.
+//! Records come from the caller. [`crate::enrich_snapshots`] and
+//! [`crate::QuotaSnapshotRunner::refresh_enriched`] allocate typed
+//! [`crate::ConfiguredFee`] values through [`allocate_payload`]. This module
+//! does not read a user subscription config file on its own, and routing,
+//! costs, and the ledger do not call it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -797,7 +799,7 @@ fn normalize_zero(value: f64) -> f64 {
 }
 
 /// Half-to-even rounding to 6 decimal places of the exact float value.
-fn round6(value: f64) -> f64 {
+pub(crate) fn round6(value: f64) -> f64 {
     if !value.is_finite() {
         return value;
     }

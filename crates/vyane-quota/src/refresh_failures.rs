@@ -1,10 +1,10 @@
 //! Consecutive quota-refresh failures and recoveries, per owner and path.
 //!
-//! [`crate::QuotaSnapshotRunner::refresh`] passes each connector outcome to
-//! [`QuotaRefreshFailureTracker::observe`]. Counters live on the tracker the
-//! caller owns. There is no process-global map. This module does not talk to
-//! a provider and does not write a notification store. The CLI and the daemon
-//! do not call it.
+//! [`crate::QuotaSnapshotRunner::refresh`] and
+//! [`crate::QuotaSnapshotRunner::refresh_enriched`] pass each connector
+//! outcome to [`QuotaRefreshFailureTracker::observe`]. Counters live on the
+//! tracker the caller owns. There is no process-global map. This module does
+//! not talk to a provider and does not write a notification store.
 
 use std::collections::BTreeMap;
 

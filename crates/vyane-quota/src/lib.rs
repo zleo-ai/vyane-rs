@@ -8,21 +8,24 @@
 //! omits lines that assign a token or password, including a camelCase suffix
 //! and one bare continuation of that value.
 //!
-//! [`subscription_fee`] is an unwired library module. It validates configured
-//! subscription fees and allocates them across a query window. It does not
-//! read user subscription config files, it does not add CLI subcommands, and
-//! routing, costs, and the ledger do not call it.
+//! [`QuotaSnapshotRunner::snapshot`] is the plain read. Two opt-in methods
+//! build on it without changing it:
 //!
-//! [`refresh_failures`] is an unwired library module. It counts consecutive
-//! quota-refresh failures and emits one failure event and one recovery event
-//! per episode, for each owner and path. The CLI, the daemon,
-//! [`QuotaSnapshotRunner`], and the notification store do not call it.
+//! - [`QuotaSnapshotRunner::refresh`] feeds each outcome into a caller-owned
+//!   [`QuotaRefreshFailureTracker`] ([`refresh_failures`]), which folds a run
+//!   of consecutive failures into one failure event and emits one recovery
+//!   event when the path succeeds again.
+//! - [`QuotaSnapshotRunner::refresh_enriched`] does the same and attaches a
+//!   [`QuotaEnrichment`] ([`enrichment`]): caller-configured subscription
+//!   fees ([`subscription_fee`]) allocated over a query window,
+//!   API-equivalent estimates ([`quota_equiv`]) built from caller samples plus
+//!   this read, and a per-provider [`CostEquivalence`] row.
 //!
-//! [`quota_equiv`] is an unwired library module. It keeps local quota samples
-//! and estimates an API-equivalent USD amount for a quota window. It does not
-//! probe providers, it does not read user home directories or CLI logs, and
-//! [`QuotaSnapshotRunner`], routing, costs, and the CLI do not call it.
+//! Fees, prices, and timestamps always come from the caller. The crate has no
+//! price table and reads no subscription config, home directory, or CLI log.
+//! Routing, cost accounting, and the ledger do not call these modules.
 
+pub mod enrichment;
 mod http;
 mod model;
 pub mod quota_equiv;
@@ -30,6 +33,11 @@ pub mod refresh_failures;
 mod runner;
 pub mod subscription_fee;
 
+pub use enrichment::{
+    COST_EQUIVALENCE_CURRENCY, ConfiguredFee, CostEquivalence, MAX_CONFIGURED_FEES,
+    QuotaEnrichment, QuotaEnrichmentError, QuotaEnrichmentInput, QuotaRefreshReport,
+    enrich_snapshots, quota_samples_from_snapshots,
+};
 pub use http::{QuotaHttpReader, QuotaHttpResponse, QuotaTransportError};
 pub use model::{
     MAX_CONNECTOR_ID_BYTES, MAX_PROVIDER_BYTES, MAX_QUOTA_WINDOWS, QuotaBalance, QuotaCard,
