@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use crate::gemini_client::GeminiChatClient;
 use async_trait::async_trait;
 use vyane_config::ResolvedConfig;
 use vyane_core::{
@@ -320,7 +321,10 @@ pub(crate) fn validate_assembler_combo(
         (
             AdapterTransport::DirectHttp,
             None,
-            Protocol::OpenaiChat | Protocol::OpenaiResponses | Protocol::AnthropicMessages,
+            Protocol::OpenaiChat
+            | Protocol::OpenaiResponses
+            | Protocol::AnthropicMessages
+            | Protocol::Gemini,
         ) => Ok(()),
         (AdapterTransport::DirectHttp, Some(_), _) => Err(AssemblerSupportError::HarnessNotAllowed),
         (AdapterTransport::CliWrap, None, _) => Err(AssemblerSupportError::HarnessRequired),
@@ -505,6 +509,7 @@ pub fn direct_http_client(bound: &BoundTarget) -> Result<Arc<dyn ChatClient>> {
         Protocol::AnthropicMessages => {
             Arc::new(AnthropicMessagesClient::with_options(endpoint, options)?)
         }
+        Protocol::Gemini => Arc::new(GeminiChatClient::with_options(endpoint, options)?),
         _ => {
             return Err(VyaneError::new(
                 ErrorKind::Unsupported,
@@ -910,6 +915,7 @@ mod tests {
                 None,
                 Protocol::AnthropicMessages,
             ),
+            (AdapterTransport::DirectHttp, None, Protocol::Gemini),
             (
                 AdapterTransport::CliWrap,
                 Some(HarnessKind::ClaudeCode),
@@ -937,6 +943,8 @@ mod tests {
             (HarnessKind::Other("custom".into()), Protocol::OpenaiChat),
             (HarnessKind::CodexCli, Protocol::AnthropicMessages),
             (HarnessKind::ClaudeCode, Protocol::OpenaiResponses),
+            (HarnessKind::ClaudeCode, Protocol::Gemini),
+            (HarnessKind::CodexCli, Protocol::Gemini),
         ] {
             assert!(
                 validate_assembler_combo(AdapterTransport::CliWrap, protocol, Some(&harness),)
@@ -1666,6 +1674,144 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Unsupported);
         assert!(error.message.contains("`<invalid>`"), "{}", error.message);
         assert!(!error.message.contains("TEST_ADAPTER_CANARY"));
+    }
+
+    #[test]
+    fn gemini_direct_target_is_wired_through_the_assembler() {
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::Gemini,
+            Some("TEST_GEMINI_KEY_ENV"),
+            &[
+                (ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("gemini")),
+                (CHAT_TRANSPORT_EXTRA_KEY, serde_json::json!("gemini")),
+            ],
+        ));
+        let bound = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::Gemini,
+            "https://provider.example.invalid/v1beta",
+        );
+        assert!(factory.check_target_capability(&bound).is_ok());
+        assert_eq!(
+            factory.capability_manifest(&bound),
+            CapabilityManifest::chat_only()
+        );
+        assert!(AssemblerFactory::supports_explicit_target(&bound));
+        let Ok(Executor::Chat(client)) = factory.make(&bound) else {
+            panic!("direct Gemini target must assemble a chat client");
+        };
+        assert_eq!(client.protocol(), Protocol::Gemini);
+        let Ok(Executor::Chat(client)) = factory.make_explicit(&bound) else {
+            panic!("explicit Gemini target must assemble a chat client");
+        };
+        assert_eq!(client.protocol(), Protocol::Gemini);
+        assert_eq!(
+            direct_http_client(&bound).unwrap().protocol(),
+            Protocol::Gemini
+        );
+
+        let identity = factory.endpoint_identity(&bound);
+        assert_eq!(identity.chat_transport, "gemini_rest");
+        assert_eq!(identity.wire_api, "gemini");
+        assert_eq!(identity.adapter_provider, "gemini");
+        assert_eq!(identity.api_key_env, "TEST_GEMINI_KEY_ENV");
+        assert_no_canary(&format!("{identity:?}"));
+        assert_no_canary(&serde_json::to_string(&identity).unwrap());
+    }
+
+    #[test]
+    fn gemini_rejects_harnesses_mismatched_adapters_and_native_loops() {
+        for harness in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::CodexCli,
+            HarnessKind::Other("agy".into()),
+        ] {
+            let bound = bound_target(AdapterTransport::CliWrap, Some(harness), Protocol::Gemini);
+            let factory = AssemblerFactory::new(ResolvedConfig::default());
+            assert!(factory.make(&bound).is_err());
+        }
+        let harnessed = bound_target(
+            AdapterTransport::DirectHttp,
+            Some(HarnessKind::ClaudeCode),
+            Protocol::Gemini,
+        );
+        assert_eq!(
+            validate_assembler_combo(
+                harnessed.transport,
+                harnessed.target.protocol,
+                harnessed.target.harness.as_ref(),
+            ),
+            Err(AssemblerSupportError::HarnessNotAllowed)
+        );
+
+        let gemini = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::Gemini,
+            "https://provider.example.invalid/v1beta",
+        );
+        // An OpenAI-compatible adapter cannot speak the Gemini wire format.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::Gemini,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("openrouter"))],
+        ));
+        let error = factory.make(&gemini).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(
+            error.message,
+            "adapter `openrouter` cannot execute chat transport `gemini_rest` for provider `test`"
+        );
+        // The Gemini adapter cannot run an OpenAI Chat target.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("gemini"))],
+        ));
+        let chat = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiChat,
+            "https://provider.example.invalid/v1",
+        );
+        assert_eq!(
+            factory.make(&chat).err().unwrap().kind,
+            ErrorKind::Unsupported
+        );
+        // A declared transport that disagrees with the target fails closed.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::Gemini,
+            None,
+            &[(CHAT_TRANSPORT_EXTRA_KEY, serde_json::json!("openai_chat"))],
+        ));
+        assert_eq!(factory.make(&gemini).err().unwrap().kind, ErrorKind::Config);
+
+        // The native tool loop and hosted web search stay OpenAI-only.
+        assert!(authorized_native_client(&gemini).is_err());
+        assert!(authorized_web_search_client(&gemini).is_err());
+    }
+
+    #[test]
+    fn gemini_userinfo_endpoint_fails_closed_without_echoing_it() {
+        let factory = AssemblerFactory::new(config_with_provider(Protocol::Gemini, None, &[]));
+        let bound = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::Gemini,
+            credential_url(),
+        );
+        for error in [
+            factory.make(&bound).err().unwrap(),
+            factory.make_explicit(&bound).err().unwrap(),
+        ] {
+            assert_eq!(error.kind, ErrorKind::Config);
+            assert_eq!(
+                error.message,
+                "endpoint base URL must not embed user credentials"
+            );
+            assert_no_canary(&format!("{error} {error:?}"));
+        }
     }
 
     #[test]

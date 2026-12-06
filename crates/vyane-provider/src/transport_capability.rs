@@ -19,6 +19,13 @@ pub const OPENAI_CHAT_DIRECT_ADAPTERS: &[&str] = &["aliyun", "mimo", "openrouter
 /// Adapters with their own transport list are decided before this set is read.
 pub const OPENAI_RESPONSES_DIRECT_ADAPTERS: &[&str] = &[];
 
+/// Named adapters that may execute `gemini_rest` on the direct-adapter path.
+///
+/// `gemini` is the native Gemini `generateContent` / `streamGenerateContent`
+/// HTTP and SSE client. It executes `gemini_rest` and nothing else: it cannot
+/// wrap a CLI and does not speak the OpenAI or Anthropic wire formats.
+pub const GEMINI_REST_DIRECT_ADAPTERS: &[&str] = &["gemini"];
+
 /// Fold a short protocol spelling into a canonical chat-transport token.
 ///
 /// Recognized spellings:
@@ -82,6 +89,9 @@ pub fn adapter_can_handle_chat_transport(adapter_provider: &str, chat_transport:
     }
     if chat_transport == "openai_responses" {
         return OPENAI_RESPONSES_DIRECT_ADAPTERS.contains(&adapter_id.as_str());
+    }
+    if chat_transport == "gemini_rest" {
+        return GEMINI_REST_DIRECT_ADAPTERS.contains(&adapter_id.as_str());
     }
     false
 }
