@@ -569,12 +569,24 @@ fn concurrent_reclaim_of_an_expired_lease_has_one_winner() {
             })
         })
         .collect::<Vec<_>>();
-    let winners = handles
+    let results = handles
         .into_iter()
-        .filter_map(|handle| handle.join().unwrap().ok())
+        .map(|handle| handle.join().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(winners.len(), 1, "{winners:?}");
+    let winners = results
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .collect::<Vec<_>>();
+    assert_eq!(winners.len(), 1, "{results:?}");
     assert_eq!(winners[0].lease_epoch, 2);
+    for result in &results {
+        if let Err(error) = result {
+            assert!(
+                matches!(error, TaskStoreError::LeaseOwnerMismatch { .. }),
+                "unexpected non-winner error: {error:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -602,10 +614,193 @@ fn concurrent_triggers_of_one_due_schedule_have_one_winner() {
         .into_iter()
         .map(|handle| handle.join().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    for result in &results {
+        if let Err(error) = result {
+            assert!(
+                matches!(error, TaskStoreError::Conflict { .. }),
+                "unexpected non-winner error: {error:?}"
+            );
+        }
+    }
     let stored = store.get_schedule(OWNER, "tick").unwrap().unwrap();
     assert_eq!(stored.trigger_count, 1);
     assert_eq!(stored.in_flight, 1);
+}
+
+#[test]
+fn concurrent_lease_claim_and_heartbeat_stress_has_single_winner_and_no_busy_errors() {
+    const CONTENDERS: usize = 8;
+    const ROUNDS: u64 = 8;
+
+    let (_directory, store) = store();
+    for round in 0..ROUNDS {
+        let now = at(i64::try_from(round).unwrap() * 10);
+        let claim_barrier = Arc::new(Barrier::new(CONTENDERS));
+        let claim_handles = (0..CONTENDERS)
+            .map(|index| {
+                let store = store.clone();
+                let barrier = Arc::clone(&claim_barrier);
+                thread::spawn(move || {
+                    let holder = format!("worker-{index}");
+                    barrier.wait();
+                    (
+                        holder.clone(),
+                        store.claim(OWNER, "stress-job", &holder, TTL, now),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let claim_results = claim_handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let winners = claim_results
+            .iter()
+            .filter_map(|(holder, result)| {
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|lease| (holder.clone(), lease.clone()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1, "round {round}: {claim_results:?}");
+        for (_, result) in &claim_results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, TaskStoreError::LeaseOwnerMismatch { .. }),
+                    "round {round}: unexpected claim error: {error:?}"
+                );
+            }
+        }
+        let (winner_holder, winner_lease) = &winners[0];
+        assert_eq!(winner_lease.lease_epoch, round + 1);
+
+        let beat_barrier = Arc::new(Barrier::new(CONTENDERS));
+        let beat_epoch = winner_lease.lease_epoch;
+        let beat_now = now + TimeDelta::seconds(5);
+        let beat_handles = (0..CONTENDERS)
+            .map(|index| {
+                let store = store.clone();
+                let barrier = Arc::clone(&beat_barrier);
+                thread::spawn(move || {
+                    let holder = format!("worker-{index}");
+                    barrier.wait();
+                    (
+                        holder.clone(),
+                        store.heartbeat(OWNER, "stress-job", &holder, beat_epoch, TTL, beat_now),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let beat_results = beat_handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let beat_winners = beat_results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .collect::<Vec<_>>();
+        assert_eq!(beat_winners.len(), 1, "round {round}: {beat_results:?}");
+        assert_eq!(&beat_winners[0].0, winner_holder);
+        for (_, result) in &beat_results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, TaskStoreError::LeaseOwnerMismatch { .. }),
+                    "round {round}: unexpected heartbeat error: {error:?}"
+                );
+            }
+        }
+
+        store
+            .release(
+                OWNER,
+                "stress-job",
+                winner_holder,
+                beat_epoch,
+                beat_now + TimeDelta::seconds(1),
+            )
+            .unwrap();
+    }
+
+    let final_lease = store.get_lease(OWNER, "stress-job").unwrap().unwrap();
+    assert!(final_lease.holder.is_none());
+    assert_eq!(final_lease.lease_epoch, ROUNDS);
+}
+
+#[test]
+fn concurrent_schedule_mark_triggered_advances_once_per_revision_without_busy_errors() {
+    const CONTENDERS: usize = 8;
+    const ROUNDS: u64 = 8;
+
+    let (_directory, store) = store();
+    let created = store
+        .create_schedule(OWNER, ScheduleSpec::new("stress-tick", 60, at(0)), at(0))
+        .unwrap();
+    assert_eq!(created.revision, 0);
+
+    for round in 0..ROUNDS {
+        let current = store.get_schedule(OWNER, "stress-tick").unwrap().unwrap();
+        let expected_revision = current.revision;
+        let due_at = current.next_due_at;
+        let barrier = Arc::new(Barrier::new(CONTENDERS));
+        let handles = (0..CONTENDERS)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    store.mark_triggered(OWNER, "stress-tick", expected_revision, due_at)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let winners = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+        assert_eq!(winners[0].revision, expected_revision + 1);
+        assert_eq!(winners[0].trigger_count, round + 1);
+        assert_eq!(winners[0].in_flight, 1);
+
+        for result in &results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(
+                        error,
+                        TaskStoreError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: actual,
+                            ..
+                        } if *expected == expected_revision && *actual == expected_revision + 1
+                    ),
+                    "round {round}: unexpected mark_triggered error: {error:?}"
+                );
+            }
+        }
+
+        let finished = store
+            .finish_run(OWNER, "stress-tick", due_at + TimeDelta::seconds(1))
+            .unwrap();
+        assert_eq!(finished.in_flight, 0);
+        assert_eq!(finished.revision, expected_revision + 2);
+    }
+
+    let final_schedule = store.get_schedule(OWNER, "stress-tick").unwrap().unwrap();
+    assert_eq!(final_schedule.trigger_count, ROUNDS);
+    assert_eq!(final_schedule.in_flight, 0);
+    assert_eq!(final_schedule.revision, ROUNDS * 2);
 }
 
 // ----- schedules ------------------------------------------------------------
