@@ -60,6 +60,9 @@ pub enum Protocol {
     OpenaiChat,
     OpenaiResponses,
     AnthropicMessages,
+    /// Native Gemini `generateContent` / `streamGenerateContent` over HTTP and
+    /// SSE. The API key travels only in the `x-goog-api-key` header.
+    Gemini,
 }
 
 impl Protocol {
@@ -70,6 +73,7 @@ impl Protocol {
             Self::OpenaiChat => "openai_chat",
             Self::OpenaiResponses => "openai_responses",
             Self::AnthropicMessages => "anthropic_messages",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -439,6 +443,17 @@ mod tests {
         assert_eq!(Protocol::OpenaiChat.as_str(), "openai_chat");
         assert_eq!(Protocol::OpenaiResponses.to_string(), "openai_responses");
         assert_eq!(Protocol::AnthropicMessages.as_str(), "anthropic_messages");
+        assert_eq!(Protocol::Gemini.as_str(), "gemini");
+        for protocol in [
+            Protocol::OpenaiChat,
+            Protocol::OpenaiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Gemini,
+        ] {
+            let json = serde_json::to_string(&protocol).unwrap();
+            assert_eq!(json, format!("\"{}\"", protocol.as_str()));
+            assert_eq!(serde_json::from_str::<Protocol>(&json).unwrap(), protocol);
+        }
     }
 
     #[test]

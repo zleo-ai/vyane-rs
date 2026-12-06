@@ -1,7 +1,7 @@
 //! Proof tests for the unwired chat-transport capability check.
 
 use vyane_provider::{
-    OPENAI_CHAT_DIRECT_ADAPTERS, OPENAI_RESPONSES_DIRECT_ADAPTERS,
+    GEMINI_REST_DIRECT_ADAPTERS, OPENAI_CHAT_DIRECT_ADAPTERS, OPENAI_RESPONSES_DIRECT_ADAPTERS,
     adapter_can_handle_chat_transport, normalize_chat_transport,
 };
 
@@ -152,5 +152,47 @@ fn normalize_folds_each_short_spelling() {
     ];
     for (input, expected) in cases {
         assert_eq!(normalize_chat_transport(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn gemini_adapter_executes_only_native_gemini_rest() {
+    assert_eq!(GEMINI_REST_DIRECT_ADAPTERS, ["gemini"].as_slice());
+
+    for adapter in ["gemini", " Gemini "] {
+        assert!(
+            adapter_can_handle_chat_transport(adapter, "gemini_rest"),
+            "{adapter:?} gemini_rest"
+        );
+        for transport in [
+            "cli_wrap",
+            "openai_chat",
+            "openai_responses",
+            "anthropic_messages",
+            "unknown",
+        ] {
+            assert!(
+                !adapter_can_handle_chat_transport(adapter, transport),
+                "{adapter:?} {transport}"
+            );
+        }
+    }
+
+    // Short spellings are folded by `normalize_chat_transport`, not here.
+    assert!(!adapter_can_handle_chat_transport("gemini", "gemini"));
+
+    // The Gemini wire format is not granted to OpenAI-compatible adapters,
+    // the built-in CLI adapters, or the CLI-only explicit adapters.
+    for adapter in OPENAI_CHAT_DIRECT_ADAPTERS.iter().copied().chain([
+        "codex",
+        "claude",
+        "agy",
+        "cursor",
+        "unknown-adapter",
+    ]) {
+        assert!(
+            !adapter_can_handle_chat_transport(adapter, "gemini_rest"),
+            "{adapter} gemini_rest"
+        );
     }
 }

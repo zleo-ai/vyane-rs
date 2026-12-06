@@ -22,7 +22,7 @@ pub use endpoint_identity::{
 pub mod transport_capability;
 
 pub use transport_capability::{
-    OPENAI_CHAT_DIRECT_ADAPTERS, OPENAI_RESPONSES_DIRECT_ADAPTERS,
+    GEMINI_REST_DIRECT_ADAPTERS, OPENAI_CHAT_DIRECT_ADAPTERS, OPENAI_RESPONSES_DIRECT_ADAPTERS,
     adapter_can_handle_chat_transport, normalize_chat_transport,
 };
 
@@ -592,6 +592,38 @@ mod tests {
         let serialized = toml::to_string(&provider).unwrap();
         let back: Provider = toml::from_str(&serialized).unwrap();
         assert_eq!(provider, back);
+    }
+
+    #[test]
+    fn gemini_provider_parses_from_toml_and_resolves_key_by_env_name() {
+        let provider: Provider = toml::from_str(
+            r#"
+                base_url = "https://gemini.example.invalid/v1beta"
+                api_key_env = "VYANE_TEST_GEMINI_KEY"
+                auth_style = "x_api_key"
+                protocol = "gemini"
+                default_model = "gemini-test-model"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(provider.protocol, Protocol::Gemini);
+        assert_eq!(
+            normalize_chat_transport(provider.protocol.as_str()),
+            "gemini_rest"
+        );
+        let serialized = toml::to_string(&provider).unwrap();
+        assert!(serialized.contains("protocol = \"gemini\""), "{serialized}");
+        assert!(!serialized.contains("TEST_GEMINI_SECRET"));
+
+        let endpoint = provider
+            .resolve_endpoint_with(|name| {
+                (name == "VYANE_TEST_GEMINI_KEY").then(|| "TEST_GEMINI_SECRET".to_owned())
+            })
+            .unwrap();
+        assert_eq!(endpoint.base_url, "https://gemini.example.invalid/v1beta");
+        let auth = endpoint.auth.unwrap();
+        assert_eq!(auth.secret.expose(), "TEST_GEMINI_SECRET");
+        assert!(!format!("{auth:?}").contains("TEST_GEMINI_SECRET"));
     }
 
     #[test]

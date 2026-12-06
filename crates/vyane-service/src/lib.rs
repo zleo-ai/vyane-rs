@@ -44,6 +44,7 @@ mod diagnostics;
 mod dispatch_event;
 mod dogfood;
 mod factory;
+mod gemini_client;
 mod goal;
 mod goal_continuity_runner;
 mod goal_observation;
