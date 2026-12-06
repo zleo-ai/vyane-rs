@@ -116,9 +116,11 @@ async fn fake_clis_carry_a_bounded_agents_md_preamble_and_stay_silent_without_on
     ];
 
     for (name, body) in stdout {
-        let workdir = root.path().join(name);
+        // The script and the workdir are siblings. Sharing `name` makes the
+        // second create fail once the first path exists.
+        let workdir = root.path().join(format!("{name}-work"));
         fs::create_dir(&workdir).unwrap();
-        let (bin, argv_file, stdin_file) = capture_script(&root, name, body);
+        let (bin, argv_file, stdin_file) = capture_script(&root, &format!("{name}-cli"), body);
         let sandbox = if name == "grok" {
             Sandbox::Write
         } else {
