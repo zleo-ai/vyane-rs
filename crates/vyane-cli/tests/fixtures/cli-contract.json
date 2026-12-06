@@ -260,7 +260,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Inspect and manage detached background runs\n\nUsage: vyane task [OPTIONS] <COMMAND>\n\nCommands:\n  list    List detached runs, most recent first\n  status  Show one detached run's status and recent log lines\n  cancel  Terminate a detached run's process group\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
+    "stdout": "Inspect and manage detached background runs\n\nUsage: vyane task [OPTIONS] <COMMAND>\n\nCommands:\n  list      List detached runs, most recent first\n  status    Show one detached run's status and recent log lines\n  cancel    Terminate a detached run's process group\n  lease     Manage local work leases\n  schedule  Manage fixed-interval schedules\n  help      Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
     "stderr": ""
   },
   {
@@ -570,6 +570,148 @@
     ],
     "exit_code": 0,
     "stdout": "Terminate a detached run's process group\n\nUsage: vyane task cancel [OPTIONS] <ID>\n\nArguments:\n  <ID>  The detached run id\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-help",
+    "args": [
+      "task",
+      "lease",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Manage local work leases in the dispatch database. The default file is dispatch.db under the Vyane data directory; --db selects another file. This is not the detached-run task database. A live lease is renewed only by its holder. Heartbeat, handoff, and release require the current epoch.\n\nUsage: vyane task lease [OPTIONS] <COMMAND>\n\nCommands:\n  claim      Claim a free lease or renew the caller's live lease\n  heartbeat  Extend a live lease for the current holder and epoch\n  handoff    Move a live lease to another holder\n  release    Release a lease held at this epoch\n  expire     Clear leases that are expired at now\n  help       Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-claim-help",
+    "args": [
+      "task",
+      "lease",
+      "claim",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Claim a free lease or renew the caller's live lease\n\nUsage: vyane task lease claim [OPTIONS] --holder <HOLDER> --ttl-secs <SECS> <WORK_ID>\n\nArguments:\n  <WORK_ID>  Work id\n\nOptions:\n      --config <PATH>    Config file to load instead of the default user + project files\n      --db <PATH>        Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>    Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>    Clock override as RFC3339. Defaults to the current UTC time\n      --json             Emit machine-readable JSON\n      --holder <HOLDER>  Lease holder id\n      --ttl-secs <SECS>  Lease duration in seconds, from 1 through seven days\n  -h, --help             Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-heartbeat-help",
+    "args": [
+      "task",
+      "lease",
+      "heartbeat",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Extend a live lease for the current holder and epoch\n\nUsage: vyane task lease heartbeat [OPTIONS] --holder <HOLDER> --epoch <EPOCH> --ttl-secs <SECS> <WORK_ID>\n\nArguments:\n  <WORK_ID>  Work id\n\nOptions:\n      --config <PATH>    Config file to load instead of the default user + project files\n      --db <PATH>        Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>    Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>    Clock override as RFC3339. Defaults to the current UTC time\n      --json             Emit machine-readable JSON\n      --holder <HOLDER>  Lease holder id\n      --epoch <EPOCH>    Current lease epoch\n      --ttl-secs <SECS>  Lease duration in seconds, from 1 through seven days\n  -h, --help             Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-handoff-help",
+    "args": [
+      "task",
+      "lease",
+      "handoff",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Move a live lease to another holder\n\nUsage: vyane task lease handoff [OPTIONS] --from <FROM> --epoch <EPOCH> --to <TO> --summary <SUMMARY> --ttl-secs <SECS> <WORK_ID>\n\nArguments:\n  <WORK_ID>  Work id\n\nOptions:\n      --config <PATH>      Config file to load instead of the default user + project files\n      --db <PATH>          Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>      Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>      Clock override as RFC3339. Defaults to the current UTC time\n      --json               Emit machine-readable JSON\n      --from <FROM>        Current holder\n      --epoch <EPOCH>      Current lease epoch\n      --to <TO>            Next holder\n      --summary <SUMMARY>  Short handoff note. The store redacts secret-like tokens\n      --ttl-secs <SECS>    Lease duration in seconds, from 1 through seven days\n  -h, --help               Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-release-help",
+    "args": [
+      "task",
+      "lease",
+      "release",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Release a lease held at this epoch\n\nUsage: vyane task lease release [OPTIONS] --holder <HOLDER> --epoch <EPOCH> <WORK_ID>\n\nArguments:\n  <WORK_ID>  Work id\n\nOptions:\n      --config <PATH>    Config file to load instead of the default user + project files\n      --db <PATH>        Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>    Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>    Clock override as RFC3339. Defaults to the current UTC time\n      --json             Emit machine-readable JSON\n      --holder <HOLDER>  Lease holder id\n      --epoch <EPOCH>    Current lease epoch\n  -h, --help             Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-lease-expire-help",
+    "args": [
+      "task",
+      "lease",
+      "expire",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Clear leases that are expired at now\n\nUsage: vyane task lease expire [OPTIONS]\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --db <PATH>      Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>  Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>  Clock override as RFC3339. Defaults to the current UTC time\n      --json           Emit machine-readable JSON\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-help",
+    "args": [
+      "task",
+      "schedule",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Manage fixed-interval schedules in the dispatch database. The default file is dispatch.db under the Vyane data directory; --db selects another file. This is not the detached-run task database. Zero and negative intervals are rejected. A schedule at its concurrency limit is not due again until a run finishes.\n\nUsage: vyane task schedule [OPTIONS] <COMMAND>\n\nCommands:\n  add      Add one fixed-interval schedule\n  list     List schedules in the dispatch database\n  due      List schedules that are due and have room for a run\n  trigger  Record one due run and advance the next due time\n  finish   Mark one in-flight schedule run finished\n  help     Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-add-help",
+    "args": [
+      "task",
+      "schedule",
+      "add",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Add one fixed-interval schedule\n\nUsage: vyane task schedule add [OPTIONS] --interval-secs <SECS> <ID>\n\nArguments:\n  <ID>  Schedule id\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n      --db <PATH>\n          Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>\n          Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>\n          Clock override as RFC3339. Defaults to the current UTC time\n      --json\n          Emit machine-readable JSON\n      --interval-secs <SECS>\n          Interval in seconds. Zero and negative values are rejected\n      --first-due <RFC3339>\n          First due time as RFC3339. Defaults to now\n      --max-concurrency <MAX_CONCURRENCY>\n          Runs allowed in flight at once [default: 1]\n      --disabled\n          Create the schedule disabled\n  -h, --help\n          Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-list-help",
+    "args": [
+      "task",
+      "schedule",
+      "list",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "List schedules in the dispatch database\n\nUsage: vyane task schedule list [OPTIONS]\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --db <PATH>      Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>  Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>  Clock override as RFC3339. Defaults to the current UTC time\n      --json           Emit machine-readable JSON\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-due-help",
+    "args": [
+      "task",
+      "schedule",
+      "due",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "List schedules that are due and have room for a run\n\nUsage: vyane task schedule due [OPTIONS]\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --db <PATH>      Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>  Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>  Clock override as RFC3339. Defaults to the current UTC time\n      --json           Emit machine-readable JSON\n      --limit <LIMIT>  Maximum number of due schedules to return [default: 100]\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-trigger-help",
+    "args": [
+      "task",
+      "schedule",
+      "trigger",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Record one due run and advance the next due time\n\nUsage: vyane task schedule trigger [OPTIONS] --revision <REVISION> <ID>\n\nArguments:\n  <ID>  Schedule id\n\nOptions:\n      --config <PATH>        Config file to load instead of the default user + project files\n      --db <PATH>            Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>        Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>        Clock override as RFC3339. Defaults to the current UTC time\n      --json                 Emit machine-readable JSON\n      --revision <REVISION>  Expected schedule revision\n  -h, --help                 Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "task-schedule-finish-help",
+    "args": [
+      "task",
+      "schedule",
+      "finish",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Mark one in-flight schedule run finished\n\nUsage: vyane task schedule finish [OPTIONS] <ID>\n\nArguments:\n  <ID>  Schedule id\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --db <PATH>      Dispatch SQLite file. Defaults to dispatch.db in the data directory\n      --owner <OWNER>  Caller-selected storage scope. Not authenticated authority [default: local]\n      --now <RFC3339>  Clock override as RFC3339. Defaults to the current UTC time\n      --json           Emit machine-readable JSON\n  -h, --help           Print help\n",
     "stderr": ""
   },
   {

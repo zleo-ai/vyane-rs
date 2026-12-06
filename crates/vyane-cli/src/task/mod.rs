@@ -13,6 +13,7 @@
 //! live in [`crate::command`], where they reuse the existing config-resolution
 //! and runtime-assembly helpers.
 
+pub mod dispatch_cmd;
 pub mod proc;
 pub mod spawn;
 pub mod store;
