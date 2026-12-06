@@ -15,6 +15,7 @@ mod supervisor;
 #[cfg(test)]
 mod test_support;
 mod wake_envelope;
+pub mod wake_policy;
 
 pub use adapter::{
     AdapterContext, AdapterFailure, AdapterOutcome, DeliveryAdapter, DeliveryEnvelope, ReplaySafety,
@@ -38,4 +39,8 @@ pub use supervisor::{
 pub use wake_envelope::{
     MAX_WAKE_SUMMARY_BYTES, MAX_WAKE_TEXT_BYTES, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND,
     WakeCategory, WakeEnvelope, WakeEnvelopeError, sanitize_wake_summary, validate_wake_envelope,
+};
+pub use wake_policy::{
+    WakeAllowlist, WakeDecision, WakeDenyReason, WakePolicy, WakePolicyConfig, WakePolicyError,
+    WakeRequest,
 };
