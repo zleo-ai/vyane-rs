@@ -30,6 +30,14 @@
 //! an `invalid_argument` envelope. Validation happens before the service is
 //! called.
 
+pub mod http_server;
+
+pub use http_server::{
+    DEFAULT_IO_TIMEOUT, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MCP_HTTP_PATH, McpHttpServer,
+    McpHttpServerConfig, McpHttpServerError, is_allowed_origin, is_loopback_bind_addr, run_http,
+    run_http_with_workflow_control,
+};
+
 use std::{borrow::Cow, collections::BTreeMap, future::Future, pin::Pin, str::FromStr, sync::Arc};
 
 use anyhow::Result;
