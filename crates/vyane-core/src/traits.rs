@@ -228,6 +228,59 @@ pub enum HarnessStreamEvent {
         summary: String,
         is_error: bool,
     },
+    /// The agent's current plan, replacing any plan reported earlier in the
+    /// same run. Optional and observational only. Consumers copy entries only
+    /// up to the caps in [`crate::acp_update`].
+    Plan { entries: Vec<PlanEntry> },
+}
+
+/// One step of an agent plan reported through [`HarnessStreamEvent::Plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    /// Human-readable description of the step.
+    pub content: String,
+    pub priority: PlanEntryPriority,
+    pub status: PlanEntryStatus,
+}
+
+/// Relative importance of a [`PlanEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanEntryPriority {
+    High,
+    #[default]
+    Medium,
+    Low,
+}
+
+impl PlanEntryPriority {
+    /// Wire name used by ACP `plan` updates.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// Progress of a [`PlanEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanEntryStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PlanEntryStatus {
+    /// Wire name used by ACP `plan` updates.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        }
+    }
 }
 
 /// An execution shell that runs jobs as a subprocess.

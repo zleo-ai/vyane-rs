@@ -55,7 +55,10 @@ pub mod web_fetch;
 pub mod web_search;
 pub mod workdir;
 
-pub use acp_update::{MAX_TOOL_NAME_BYTES, MAX_TOOL_SUMMARY_BYTES, project_session_update};
+pub use acp_update::{
+    MAX_PLAN_ENTRIES, MAX_PLAN_ENTRY_BYTES, MAX_THOUGHT_BYTES, MAX_TOOL_NAME_BYTES,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_SUMMARY_BYTES, project_session_update,
+};
 pub use adapter_clock::{expiry_proof_time, fence_expired_claim, monotonic_time, server_time};
 pub use attachments::{
     ATTACHMENT_TYPES, AttachmentError, AttachmentMetadata, AttachmentStore, DeliveryAttachment,
@@ -131,7 +134,7 @@ pub use tool_chat::{
 pub use traits::{
     AuthorizedToolChatClient, AuthorizedWebFetchClient, AuthorizedWebSearchClient, ChatClient,
     Harness, HarnessExecutionContext, HarnessJob, HarnessOutcome, HarnessStreamEvent, Ledger,
-    SessionExecutionLease, SessionStore,
+    PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionExecutionLease, SessionStore,
 };
 pub use web_fetch::{WebFetchOutcome, WebFetchRequest};
 pub use web_search::{WebSearchContextSize, WebSearchOutcome, WebSearchRequest, WebSearchSource};
