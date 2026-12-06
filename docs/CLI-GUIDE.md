@@ -60,12 +60,15 @@ vyane mcp --http 127.0.0.1:8765
 VYANE_MCP_TOKEN="..." vyane mcp --http 127.0.0.1:8765 --bearer-env VYANE_MCP_TOKEN
 ```
 
-Non-loopback bind addresses fail closed before opening a socket. Browser
-cross-origin requests are rejected with `403`, request bodies above 200,000
-bytes return `413`, and `--bearer-env <ENV_NAME>` reads the required Bearer
-token from the named environment variable (compared in constant time; raw
-tokens are never accepted on the command line or printed in logs). Pass
-`--http-path <PATH>` to override the default `/mcp` endpoint path.
+Non-loopback bind addresses fail closed before opening a socket. Every request
+must carry exactly one `Host` header whose host is `localhost`, `127.0.0.1`, or
+`[::1]` (ASCII case-insensitive, optional port 1–65535); a missing or repeated
+`Host` returns `400` and any other host returns `403`. Browser cross-origin
+requests are rejected with `403`, request bodies above 200,000 bytes return
+`413`, and `--bearer-env <ENV_NAME>` reads the required Bearer token from the
+named environment variable (compared in constant time; raw tokens are never
+accepted on the command line or printed in logs). Pass `--http-path <PATH>` to
+override the default `/mcp` endpoint path.
 
 ## Opt-in rules manifest
 
@@ -330,12 +333,16 @@ duplicate instead of message loss. Its JSON payload is therefore a pre-ack
 local control. The default database is the standard `messages.sqlite3` below
 the Vyane data directory.
 
-This is not an A2A HTTP implementation. It has no Agent Card, discovery,
-remote send/get/cancel, SSE, push, or Channels adapter. `--owner` and `--from`
-are supplied by the caller: the former is a logical storage scope and the
-latter is only a sender label, not authenticated principal authority or
-identity. Do not expose this CLI directly as a hostile multi-user service.
-See [WP-59](plan/WP-59.md) for the exact boundary.
+This CLI is not an A2A HTTP implementation: it has no remote send/get/cancel,
+SSE, push, or Channels adapter. (An authenticated HTTP A2A library transport —
+`vyane-protocol::a2a_http`, covering `/.well-known/agent.json` Agent Card
+discovery, `tasks/send`, `tasks/get`, `tasks/cancel`, and a loopback HTTP/1.1
+helper with mandatory loopback `Host` validation, while streaming and push
+remain planned — exists separately for Rust callers and is not wired into
+`vyane a2a`.) `--owner` and `--from` are supplied by the caller: the former is
+a logical storage scope and the latter is only a sender label, not authenticated
+principal authority or identity. Do not expose this CLI directly as a hostile
+multi-user service. See [WP-59](plan/WP-59.md) for the exact boundary.
 
 ## Local presence table
 
@@ -571,6 +578,41 @@ support:
 | `GET` | `/v1/outcomes` | grouped outcome statistics (`group_by`, provider/status/time filters) |
 | `GET` | `/v1/sessions` | list saved sessions |
 | `GET` | `/v1/sessions/:id` | inspect one saved session |
+| `POST` | `/v1/approvals` | create a single-use approval ticket (`201` + one-time `consume_token`) |
+| `GET` | `/v1/approvals/:id` | read an approval ticket (never returns `consume_token` or its digest) |
+| `POST` | `/v1/approvals/:id/approve` | approve a pending ticket (`409` unless pending) |
+| `POST` | `/v1/approvals/:id/reject` | reject a pending ticket (`409` unless pending) |
+| `POST` | `/v1/approvals/:id/consume` | consume an approved ticket with `{consume_token}` (`403`/`409`/`410`) |
+| `POST` | `/v1/webhooks/:source` | opt-in HMAC-SHA256 signed webhook intake (`--webhook-secret-env NAME`) |
+| `GET` | `/v1/webhooks` | opt-in Bearer-protected list of accepted webhook metadata (`--webhook-secret-env NAME`) |
+
+### Signed webhook intake (opt-in)
+
+Pass `--webhook-secret-env <NAME>` to `vyane serve` to enable signed webhook
+intake. The shared secret (32–1024 bytes) is read from `NAME` at startup and is
+never accepted as a CLI flag, logged, or echoed. Without this flag, neither
+`/v1/webhooks/:source` nor `GET /v1/webhooks` is mounted.
+
+Senders sign `"{timestamp}.{body}"` with HMAC-SHA256 and send
+`X-Vyane-Timestamp` (Unix seconds) and `X-Vyane-Signature-256`
+(`sha256=<lowercase hex>`). Intake sits outside the API Bearer layer so webhook
+senders authenticate with the HMAC signature, while still requiring loopback
+authority. Verification is constant-time and fail-closed: missing or malformed
+headers or a wrong signature return `401`; deliveries outside the 300-second
+clock-skew/replay window or replayed signatures return `403`; bodies above
+1 MiB return `413`. Accepted deliveries are stored in memory as secret-free
+metadata (up to 256 entries, 4096-entry replay cache) and listed via
+Bearer-protected `GET /v1/webhooks`.
+
+### Single-use approval tickets
+
+`/v1/approvals` endpoints sit behind the API Bearer and loopback-authority
+layers. `POST /v1/approvals` (`{action, subject?, ttl_secs?}`, default TTL 15
+minutes, max 24 hours, in-memory capacity 256) returns the ticket plus a
+one-time `consume_token`; the server retains only its SHA-256 digest and
+compares digests in constant time on `POST /v1/approvals/:id/consume`. Wrong
+tokens return `403`, non-matching lifecycle states return `409`, and expired
+tickets return `410`.
 
 `GET /v1/sessions/:id` returns one redacted `SessionView` for the local owner.
 The body is `{ "session": ... }` and never includes the transcript, owner,
@@ -943,6 +985,9 @@ live worker are never auto-resumed or stolen. Shutdown cancels the fresh
 runtime effect while leaving a running checkpoint, rather than recording a
 false business pause. This adds no goal HTTP API, quota/approval handoff,
 runtime-native session resume, remote owner, or parallel goal scheduler.
+Separately, `daemon::tick_due_schedules` provides an internal revision-guarded
+hook for advancing due `SqliteDispatchStore` interval schedules while respecting
+`max_concurrency`; the default daemon loop does not invoke it yet.
 
 ## Smart routing
 

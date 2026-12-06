@@ -75,7 +75,10 @@ only.
 A tool the harness started has finished. `name` matches the `tool_use`
 event, `is_error` is `true` when the harness reported a failure, and `summary`
 is `ok` on success or a bounded error message. The tool's output (for example
-the contents of a file it read) is never copied into the event.
+the contents of a file it read) is never copied into the event. When a Claude
+Code or Codex CLI stream frame identifies a tool result only by its call id,
+the parser resolves it back to the called tool name using a bounded 1024-entry
+index per run (falling back to the raw id if unseen).
 
 ### `usage`
 
