@@ -657,6 +657,20 @@ pub(crate) fn configure_connection(connection: &Connection) -> Result<()> {
 pub(crate) fn enable_wal(connection: &Connection) -> Result<()> {
     let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
     loop {
+        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
         match connection.pragma_update(None, "journal_mode", "WAL") {
             Ok(()) => return Ok(()),
             Err(rusqlite::Error::SqliteFailure(error, _))
@@ -1397,9 +1411,67 @@ fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const WINDOWS_TRANSIENT_RETRY_DELAYS: [Duration; 7] = [
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+];
+
+#[cfg(windows)]
+fn is_transient_windows_io(error: &std::io::Error, allow_access_denied: bool) -> bool {
+    match error.raw_os_error() {
+        Some(WINDOWS_ERROR_SHARING_VIOLATION) => true,
+        Some(WINDOWS_ERROR_ACCESS_DENIED) => allow_access_denied,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_windows_securefile(
+    error: &vyane_core::securefile::SecureFileError,
+    allow_access_denied: bool,
+) -> bool {
+    match error {
+        vyane_core::securefile::SecureFileError::Io { source, .. } => {
+            is_transient_windows_io(source, allow_access_denied)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn retry_windows_transient<T, E>(
+    mut operation: impl FnMut() -> std::result::Result<T, E>,
+    is_transient: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    for delay in WINDOWS_TRANSIENT_RETRY_DELAYS {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient(&error) => std::thread::sleep(delay),
+            Err(error) => return Err(error),
+        }
+    }
+    operation()
+}
+
+#[cfg(windows)]
 fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
-    let published = std::fs::hard_link(candidate, path);
-    let _ = std::fs::remove_file(candidate);
+    let published = retry_windows_transient(
+        || std::fs::hard_link(candidate, path),
+        |error| is_transient_windows_io(error, true),
+    );
+    let _ = retry_windows_transient(
+        || std::fs::remove_file(candidate),
+        |error| is_transient_windows_io(error, true),
+    );
     match published {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1417,7 +1489,10 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let pinned = vyane_core::securefile::pin_directory(parent).map_err(map_securefile_error)?;
     drop(pinned);
-    match std::fs::symlink_metadata(path) {
+    match retry_windows_transient(
+        || std::fs::symlink_metadata(path),
+        |error| is_transient_windows_io(error, false),
+    ) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(TaskStoreError::InvalidInput(
             "task database path must not traverse a symlink".into(),
         )),
@@ -1433,7 +1508,10 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
     for candidate in [sqlite_sidecar(path, "-wal"), sqlite_sidecar(path, "-shm")] {
-        match std::fs::symlink_metadata(&candidate) {
+        match retry_windows_transient(
+            || std::fs::symlink_metadata(&candidate),
+            |error| is_transient_windows_io(error, true),
+        ) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(TaskStoreError::InvalidInput(
                     "task database sidecars must not be symlinks".into(),
@@ -1494,7 +1572,18 @@ fn validate_database_file(
         PRIVATE_FILE_MODE, PrivateProblem, SecureTarget, make_private, private_problem,
     };
 
-    match std::fs::symlink_metadata(path) {
+    // WAL and SHM sidecars are unlinked by SQLite whenever the last connection
+    // closes. On Windows NTFS, opening or stating a delete-pending file returns
+    // ERROR_ACCESS_DENIED (5) until the handle finishes closing, and concurrent
+    // opens can briefly hit ERROR_SHARING_VIOLATION (32). Bounded retries let
+    // transient teardown settle to NotFound or a live file while still failing
+    // closed on persistent permission errors.
+    let allow_access_denied = !required;
+
+    match retry_windows_transient(
+        || std::fs::symlink_metadata(path),
+        |error| is_transient_windows_io(error, allow_access_denied),
+    ) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(TaskStoreError::InvalidInput(
                 "task database files must not be symlinks".into(),
@@ -1512,17 +1601,26 @@ fn validate_database_file(
         Err(error) => return Err(error.into()),
     }
 
-    match private_problem(SecureTarget::Path(path), None, false) {
+    match retry_windows_transient(
+        || private_problem(SecureTarget::Path(path), None, false),
+        |error| is_transient_windows_securefile(error, allow_access_denied),
+    ) {
         Ok(None) => Ok(()),
         Ok(Some(PrivateProblem::Mode)) if tighten_inherited_sidecar => {
-            match make_private(path, Some(PRIVATE_FILE_MODE)) {
+            match retry_windows_transient(
+                || make_private(path, Some(PRIVATE_FILE_MODE)),
+                |error| is_transient_windows_securefile(error, allow_access_denied),
+            ) {
                 Ok(()) => {}
                 Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
                     return Ok(());
                 }
                 Err(error) => return Err(map_securefile_error(error)),
             }
-            match private_problem(SecureTarget::Path(path), None, false) {
+            match retry_windows_transient(
+                || private_problem(SecureTarget::Path(path), None, false),
+                |error| is_transient_windows_securefile(error, allow_access_denied),
+            ) {
                 Ok(None) => Ok(()),
                 Ok(Some(PrivateProblem::Owner)) => Err(TaskStoreError::InvalidInput(
                     "task database file must be owned by the current user and must not be a symlink or junction"
@@ -3134,6 +3232,98 @@ mod windows_securefile_tests {
                     None
                 );
             }
+        }
+    }
+
+    #[test]
+    fn transient_windows_error_classification_and_retry_behavior() {
+        let sharing = std::io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION);
+        let access_denied = std::io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED);
+        let synthetic_eperm =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not the owner");
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+
+        assert!(is_transient_windows_io(&sharing, false));
+        assert!(is_transient_windows_io(&sharing, true));
+        assert!(!is_transient_windows_io(&access_denied, false));
+        assert!(is_transient_windows_io(&access_denied, true));
+        assert!(!is_transient_windows_io(&synthetic_eperm, true));
+        assert!(!is_transient_windows_io(&not_found, true));
+
+        let mut attempts = 0usize;
+        let recovered = retry_windows_transient(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_ACCESS_DENIED,
+                    ))
+                } else {
+                    Ok("ok")
+                }
+            },
+            |error| is_transient_windows_io(error, true),
+        )
+        .unwrap();
+        assert_eq!(recovered, "ok");
+        assert_eq!(attempts, 3);
+
+        let mut non_transient_attempts = 0usize;
+        let err = retry_windows_transient(
+            || -> std::result::Result<(), std::io::Error> {
+                non_transient_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "not the owner",
+                ))
+            },
+            |error| is_transient_windows_io(error, true),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(non_transient_attempts, 1);
+    }
+
+    #[test]
+    fn concurrent_first_open_and_wal_churn_succeeds_without_permission_denied() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        const OPS_PER_THREAD: usize = 10;
+
+        let root = crate::test_support::private_tempdir();
+        let path = Arc::new(root.path().join("concurrent-win.sqlite"));
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let handles = (0..THREADS)
+            .map(|worker| {
+                let path = Arc::clone(&path);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let store = SqliteTaskStore::open(&*path).unwrap();
+                    let created_at =
+                        DateTime::<Utc>::from_timestamp_millis(1_781_640_000_000).unwrap();
+                    for step in 0..OPS_PER_THREAD {
+                        let id = format!("win-{worker}-{step}");
+                        let task = NewTask {
+                            id: id.clone(),
+                            kind: crate::TaskKind::Dispatch,
+                            origin: crate::TaskOrigin::RestAsync,
+                            task_digest: "0123456789abcdef".into(),
+                            target_key: "test/model".into(),
+                            created_at,
+                        };
+                        let created = store.create("local", task).unwrap();
+                        let loaded = store.get("local", &id).unwrap().unwrap();
+                        assert_eq!(loaded, created);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
         }
     }
 }
