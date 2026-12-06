@@ -1949,6 +1949,7 @@ fn router_from_parts(
         .route("/v1/feedback", get(list_feedback))
         .route("/v1/outcomes", get(outcomes))
         .route("/v1/sessions", get(sessions))
+        .route("/v1/sessions/{id}", get(session_inspect))
         .route(
             "/v1/goals/{id}/continuity-next",
             on(MethodFilter::GET, goal_continuity_next)
@@ -2571,6 +2572,47 @@ async fn sessions(
         ApiError::internal("session storage unavailable")
     })?;
     Ok(Json(ItemsEnvelope { items: records }))
+}
+
+#[derive(Serialize)]
+struct SessionInspectResponse {
+    session: SessionView,
+}
+
+/// `GET /v1/sessions/{id}` — redacted metadata for one saved local session.
+///
+/// Query strings and bodies are rejected. Storage failures stay a fixed
+/// message: the handler does not log the error chain, which can contain paths.
+async fn session_inspect(
+    State(state): State<ApiState>,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<SessionInspectResponse>, ApiError> {
+    if query.is_some() {
+        return Err(ApiError::bad_request(
+            "session inspect does not accept query parameters",
+        ));
+    }
+    let Path(id) = path.map_err(|_| ApiError::bad_request("invalid session id"))?;
+    let body =
+        body.map_err(|_| ApiError::bad_request("session inspect does not accept a request body"))?;
+    if !body.is_empty() {
+        return Err(ApiError::bad_request(
+            "session inspect does not accept a request body",
+        ));
+    }
+    if vyane_core::SessionRef::try_new(&id).is_err() {
+        return Err(ApiError::bad_request("invalid session id"));
+    }
+    match state.service.session(&id).await {
+        Ok(Some(session)) => Ok(Json(SessionInspectResponse { session })),
+        Ok(None) => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: "session not found".into(),
+        }),
+        Err(_) => Err(ApiError::internal("session storage unavailable")),
+    }
 }
 
 /// `POST /v1/tasks` — submit a dispatch asynchronously. Returns the task id

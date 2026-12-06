@@ -4,12 +4,12 @@
 //! history, session, and static diagnostic operations as callable tools.
 //!
 //! The server is transport-agnostic: it wraps a [`vyane_service::VyaneService`]
-//! and registers nine base tools (`vyane_dispatch`, `vyane_broadcast`,
-//! `vyane_history`, `vyane_sessions`, `vyane_route`, `vyane_check`,
-//! `vyane_workflow_plan`, `vyane_feedback`, and `vyane_outcomes`). An
-//! embedding process may inject an authenticated [`WorkflowControl`] port to
+//! and registers ten base tools (`vyane_dispatch`, `vyane_broadcast`,
+//! `vyane_history`, `vyane_sessions`, `vyane_session_inspect`, `vyane_route`,
+//! `vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, and `vyane_outcomes`).
+//! An embedding process may inject an authenticated [`WorkflowControl`] port to
 //! add workflow submit/status/cancel without giving this crate daemon discovery
-//! or credentials. The `vyane mcp` CLI injects that port and exposes twelve tools.
+//! or credentials. The `vyane mcp` CLI injects that port and exposes thirteen tools.
 //!
 //! ## Tool result contract
 //!
@@ -57,8 +57,8 @@ use tokio_util::sync::CancellationToken;
 use vyane_core::{ErrorKind, RunStatus, VyaneError};
 use vyane_service::{
     BroadcastParams, DEFAULT_OUTCOME_GROUP_BY, DIAGNOSTIC_MAX_OUTPUT_BYTES, DiagnosticError,
-    DiagnosticErrorKind, DispatchParams, HistoryFilter, RoutePreviewParams, RunView, VyaneService,
-    parse_outcome_group_by,
+    DiagnosticErrorKind, DispatchParams, HistoryFilter, RoutePreviewParams, RunView, SessionView,
+    VyaneService, parse_outcome_group_by,
 };
 use vyane_workflow::{
     WORKFLOW_PLAN_MAX_PROMPT_BYTES, WORKFLOW_PLAN_MAX_ROUTE_VALUES, WORKFLOW_PLAN_MAX_SYSTEM_BYTES,
@@ -72,6 +72,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     Use vyane_dispatch to run a task against a configured target (profile name, provider/model, or auto), \
     vyane_broadcast to fan one task out to several targets concurrently, \
     vyane_history to query the run ledger, vyane_sessions to list saved sessions, \
+    vyane_session_inspect to inspect one saved session without transcript or native binding details, \
     vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check. \
     Use vyane_feedback to rate one of your runs from 1 to 5 and vyane_outcomes for grouped success, failover, cost and rating statistics; ratings never change routing. \
     Use vyane_workflow_plan to compile caller-supplied workflow sources without execution; its payload includes the supplied prompts, system text, and workdirs. \
@@ -530,6 +531,15 @@ pub struct WorkflowSubmitArgs {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Arguments for `vyane_session_inspect`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInspectArgs {
+    /// Saved session id in the local owner scope.
+    #[schemars(length(min = 1, max = 1024))]
+    pub session_id: String,
+}
+
 /// Arguments shared by workflow status and cancellation.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -618,6 +628,11 @@ struct SafeToolError {
 #[derive(Serialize)]
 struct ToolItems<T> {
     items: T,
+}
+
+#[derive(Serialize)]
+struct SessionInspectResponse {
+    session: SessionView,
 }
 
 #[derive(Serialize)]
@@ -757,6 +772,20 @@ impl SafeToolError {
         Self {
             code: PublicErrorCode::NotFound,
             message: "run was not found",
+        }
+    }
+
+    const fn session_not_found() -> Self {
+        Self {
+            code: PublicErrorCode::NotFound,
+            message: "session not found",
+        }
+    }
+
+    const fn session_storage_unavailable() -> Self {
+        Self {
+            code: PublicErrorCode::Internal,
+            message: "session storage unavailable",
         }
     }
 
@@ -1119,6 +1148,31 @@ impl VyaneMcpServer {
         match self.service.session_views().await {
             Ok(sessions) => Ok(success_json(&ToolItems { items: sessions })),
             Err(error) => Ok(error_json(classify_service_error(&error))),
+        }
+    }
+
+    /// Inspect one saved session. The payload is redacted metadata only.
+    #[tool(
+        description = "Inspect one saved session in the local owner scope. Returns { session } with redacted metadata only: no transcript, owner, native runtime id, workdir, or secrets.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<SessionInspectArgs>()
+    )]
+    async fn vyane_session_inspect(
+        &self,
+        arguments: JsonObject,
+    ) -> Result<CallToolResult, McpError> {
+        let args: SessionInspectArgs = match parse_arguments(arguments) {
+            Ok(args) => args,
+            Err(error) => return Ok(error_json(error)),
+        };
+        if vyane_core::SessionRef::try_new(&args.session_id).is_err() {
+            return Ok(error_json(SafeToolError::invalid_argument(
+                "invalid session id",
+            )));
+        }
+        match self.service.session(&args.session_id).await {
+            Ok(Some(session)) => Ok(success_json(&SessionInspectResponse { session })),
+            Ok(None) => Ok(error_json(SafeToolError::session_not_found())),
+            Err(_) => Ok(error_json(SafeToolError::session_storage_unavailable())),
         }
     }
 
@@ -2765,7 +2819,7 @@ mod tests {
             <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
 
         let tools = client.list_all_tools().await?;
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         for tool in &tools {
             let expected = match tool.name.as_ref() {
                 "vyane_dispatch" => rmcp::handler::server::tool::schema_for_type::<
@@ -2776,6 +2830,9 @@ mod tests {
                 >(),
                 "vyane_history" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<HistoryArgs>,
+                >(),
+                "vyane_session_inspect" => rmcp::handler::server::tool::schema_for_type::<
+                    rmcp::handler::server::wrapper::Parameters<SessionInspectArgs>,
                 >(),
                 "vyane_sessions" => {
                     rmcp::handler::server::tool::schema_for_type::<rmcp::model::EmptyObject>()

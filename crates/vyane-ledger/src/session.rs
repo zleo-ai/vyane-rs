@@ -13,6 +13,8 @@
 //! A load may migrate a legacy flat file only when its embedded owner and
 //! session id exactly match the requested pair; lossy filename inference is
 //! never trusted. Listing deliberately ignores all root-level JSON files.
+//! `inspect_snapshot` reads one matching record without creating directories,
+//! migrating legacy files, taking locks, or repairing permissions.
 //!
 //! Writes serialize through a per-session advisory lock and publish a private
 //! temp file with an atomic rename. Readers therefore observe either the old
@@ -35,8 +37,8 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::securefile::{
-    OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SecureFileError, fsync_directory, make_private,
-    make_private_fd, open_nofollow, replace,
+    OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SecureFileError, SecureTarget, fsync_directory,
+    make_private, make_private_fd, open_nofollow, private_problem, replace,
 };
 use vyane_core::{
     NativeSessionBinding, NativeSessionState, NativeSessionTransition, SessionExecutionLease,
@@ -415,6 +417,27 @@ impl FsSessionStore {
     ) -> Result<Option<SessionSnapshot>> {
         Ok(Self::load_envelope_blocking(root, owner, session_id)?
             .map(SessionEnvelope::into_snapshot))
+    }
+
+    fn inspect_snapshot_blocking(
+        root: &Path,
+        owner: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionSnapshot>> {
+        validate_identity(owner, session_id)?;
+        if !inspect_private_directory_exists(root)? {
+            return Ok(None);
+        }
+        let owner_root = owner_directory(root, owner);
+        if inspect_private_directory_exists(&owner_root)? {
+            let path = owner_root.join(format!("{}.json", session_key(session_id)));
+            if let Some(envelope) = read_envelope_with_permissions(&path, ReadPermissions::Verify)?
+            {
+                validate_record_identity(&envelope.record, owner, session_id, &path)?;
+                return Ok(Some(envelope.into_snapshot()));
+            }
+        }
+        Ok(inspect_legacy_envelope(root, owner, session_id)?.map(SessionEnvelope::into_snapshot))
     }
 
     fn acquire_execution_lease_blocking(
@@ -835,6 +858,21 @@ impl FsSessionStore {
 
 #[async_trait]
 impl SessionStore for FsSessionStore {
+    async fn inspect_snapshot(
+        &self,
+        owner: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionSnapshot>> {
+        let root = self.dir.clone();
+        let owner = owner.to_string();
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            Self::inspect_snapshot_blocking(&root, &owner, &session_id)
+        })
+        .await
+        .map_err(|join_err| VyaneError::new(ErrorKind::Io, join_err.to_string()))?
+    }
+
     async fn acquire_execution_lease(
         &self,
         owner: &str,
@@ -1218,6 +1256,88 @@ fn legacy_path(root: &Path, session_id: &str) -> PathBuf {
     root.join(format!("{}.json", legacy_safe_id(session_id)))
 }
 
+/// A legacy filename the process can address as one path component.
+///
+/// Ids longer than the historical 255-byte component limit, and Windows names
+/// the Win32 API cannot open without an extended-length prefix, are not legacy
+/// records. Callers must see not-found rather than an I/O error.
+fn legacy_component_is_probeable(root: &Path, safe_id: &str) -> bool {
+    const LEGACY_SUFFIX: &str = ".json";
+    if safe_id.len() > 255 - LEGACY_SUFFIX.len() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        if safe_id.chars().any(|character| {
+            matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*') || character.is_control()
+        }) || safe_id.ends_with([' ', '.'])
+        {
+            return false;
+        }
+        let filename = format!("{safe_id}{LEGACY_SUFFIX}");
+        let stem = filename.split('.').next().unwrap_or(filename.as_str());
+        if matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return false;
+        }
+        let path = root.join(filename);
+        // CreateFileW without the `\\?\` prefix rejects paths at MAX_PATH,
+        // including the terminating NUL. This store does not use that prefix.
+        if path.as_os_str().encode_wide().count() + 1 >= 260 {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = root;
+    true
+}
+
+fn inspect_legacy_envelope(
+    root: &Path,
+    owner: &str,
+    session_id: &str,
+) -> Result<Option<SessionEnvelope>> {
+    let safe_id = legacy_safe_id(session_id);
+    if !legacy_component_is_probeable(root, &safe_id) {
+        return Ok(None);
+    }
+    let path = root.join(format!("{safe_id}.json"));
+    let Some(envelope) = read_envelope_with_permissions(&path, ReadPermissions::Verify)? else {
+        return Ok(None);
+    };
+    // The old filename mapping was lossy and had no owner namespace.
+    if envelope.record.owner != owner || envelope.record.session_id != session_id {
+        return Ok(None);
+    }
+    validate_record_identity(&envelope.record, owner, session_id, &path)?;
+    Ok(Some(envelope))
+}
+
 fn migrate_matching_legacy_record(
     root: &Path,
     owner: &str,
@@ -1370,7 +1490,57 @@ fn private_directory_exists(path: &Path) -> Result<bool> {
     }
 }
 
+fn inspect_private_directory_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            verify_private_path(path)?;
+            Ok(true)
+        }
+        Ok(_) => Err(VyaneError::config(format!(
+            "session storage directory {} is not a real directory",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn verify_private_path(path: &Path) -> Result<()> {
+    match private_problem(SecureTarget::Path(path), None, false) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(VyaneError::config(format!(
+            "session storage entry {} is not private",
+            path.display()
+        ))),
+        Err(error) => Err(VyaneError::from(secure_file_error_to_io(error))),
+    }
+}
+
+fn verify_private_file(file: &File, path: &Path) -> Result<()> {
+    match private_problem(SecureTarget::File(file), None, false) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(VyaneError::config(format!(
+            "session storage entry {} is not private",
+            path.display()
+        ))),
+        Err(error) => Err(VyaneError::from(secure_file_error_to_io(error))),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadPermissions {
+    Repair,
+    Verify,
+}
+
 fn read_envelope(path: &Path) -> Result<Option<SessionEnvelope>> {
+    read_envelope_with_permissions(path, ReadPermissions::Repair)
+}
+
+fn read_envelope_with_permissions(
+    path: &Path,
+    permissions: ReadPermissions,
+) -> Result<Option<SessionEnvelope>> {
     let mut file = match open_nofollow(path, OpenFlags::RDONLY, 0) {
         Ok(file) => file,
         Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
@@ -1398,7 +1568,10 @@ fn read_envelope(path: &Path) -> Result<Option<SessionEnvelope>> {
             ),
         ));
     }
-    set_private_file_permissions(&file)?;
+    match permissions {
+        ReadPermissions::Repair => set_private_file_permissions(&file)?,
+        ReadPermissions::Verify => verify_private_file(&file, path)?,
+    }
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_SESSION_RECORD_BYTES.saturating_add(1))

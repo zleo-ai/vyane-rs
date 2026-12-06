@@ -167,7 +167,7 @@ fn mcp_http_loopback_end_to_end_initialize_tools_origin_and_body_cap() {
     assert_eq!(parsed["id"], 1);
     assert!(parsed["result"]["serverInfo"].is_object(), "{parsed}");
 
-    // 2. tools/list succeeds with an allowed loopback Origin header and exposes 12 tools.
+    // 2. tools/list succeeds with an allowed loopback Origin header and exposes 13 tools.
     let list_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -179,7 +179,7 @@ fn mcp_http_loopback_end_to_end_initialize_tools_origin_and_body_cap() {
     assert_eq!(status, 200, "body={body}");
     let parsed: Value = serde_json::from_str(&body).unwrap();
     let tools = parsed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 12, "{parsed}");
+    assert_eq!(tools.len(), 13, "{parsed}");
 
     // 3. Cross-origin request is rejected with 403.
     let (status, _, body) =

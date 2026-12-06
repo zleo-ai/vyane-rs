@@ -415,7 +415,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Verify local MCP stdio startup with a real MCP client\n\nUsage: vyane mcp-smoke [OPTIONS]\n\nOptions:\n      --config <PATH>      Config file to load instead of the default user + project files\n      --timeout <SECONDS>  MCP client read timeout in seconds (default: 10) [default: 10]\n      --tool-limit <N>     Maximum tool names to print (default: 12) [default: 12]\n      --json               Output as JSON (for scripts and CI)\n  -h, --help               Print help\n",
+    "stdout": "Verify local MCP stdio startup with a real MCP client\n\nUsage: vyane mcp-smoke [OPTIONS]\n\nOptions:\n      --config <PATH>      Config file to load instead of the default user + project files\n      --timeout <SECONDS>  MCP client read timeout in seconds (default: 10) [default: 10]\n      --tool-limit <N>     Maximum tool names to print (default: 13) [default: 13]\n      --json               Output as JSON (for scripts and CI)\n  -h, --help               Print help\n",
     "stderr": ""
   },
   {

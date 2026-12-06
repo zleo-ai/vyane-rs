@@ -1341,3 +1341,276 @@ async fn owner_namespaces_and_session_files_are_private() {
         );
     }
 }
+
+fn session_digest_path(
+    root: &std::path::Path,
+    owner: &str,
+    session_id: &str,
+) -> std::path::PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(b"vyane.session.v1\0");
+    digest.update(session_id.as_bytes());
+    let key = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    owner_dir(root, owner).join(format!("{key}.json"))
+}
+
+fn tree_bytes(root: &std::path::Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    fn visit(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                out.insert(relative, None);
+                visit(root, &path, out);
+            } else {
+                out.insert(relative, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        visit(root, root, &mut out);
+    }
+    out
+}
+
+fn write_private_bytes(path: &std::path::Path, bytes: &[u8]) {
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+    vyane_core::securefile::make_private(parent, Some(vyane_core::PRIVATE_DIR_MODE)).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    vyane_core::securefile::make_private(path, Some(vyane_core::PRIVATE_FILE_MODE)).unwrap();
+}
+
+#[tokio::test]
+async fn inspect_missing_root_returns_none_without_creating_it() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("absent-sessions");
+    let store = FsSessionStore::new(&missing);
+    assert!(
+        store
+            .inspect_snapshot("local", "missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!missing.exists());
+}
+
+#[tokio::test]
+async fn inspect_after_save_reads_the_digest_record_without_further_writes() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    store.save("local", &session("s1", "local")).await.unwrap();
+    let before = tree_bytes(dir.path());
+    let snapshot = store
+        .inspect_snapshot("local", "s1")
+        .await
+        .unwrap()
+        .expect("saved session");
+    assert_eq!(snapshot.record.session_id, "s1");
+    assert_eq!(snapshot.record.run_count, 1);
+    assert_eq!(snapshot.record.transcript.len(), 1);
+    assert_eq!(tree_bytes(dir.path()), before);
+}
+
+#[tokio::test]
+async fn inspect_reads_a_private_legacy_file_without_migrating_it() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    vyane_core::securefile::make_private(dir.path(), Some(vyane_core::PRIVATE_DIR_MODE)).unwrap();
+    let record = session("legacy-disk", "local");
+    let path = dir.path().join("legacy-disk.json");
+    write_private_bytes(&path, &serde_json::to_vec(&record).unwrap());
+    let before = tree_bytes(dir.path());
+    let snapshot = store
+        .inspect_snapshot("local", "legacy-disk")
+        .await
+        .unwrap()
+        .expect("legacy session");
+    assert_eq!(snapshot.record.session_id, "legacy-disk");
+    assert_eq!(snapshot.session_revision, 0);
+    assert!(matches!(
+        snapshot.native_session,
+        NativeSessionState::LegacyUnbound { .. }
+    ));
+    assert!(path.is_file());
+    assert!(!owner_dir(dir.path(), "local").exists());
+    assert_eq!(tree_bytes(dir.path()), before);
+}
+
+#[tokio::test]
+async fn inspect_unknown_legal_long_ids_are_not_found_and_create_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    vyane_core::securefile::make_private(dir.path(), Some(vyane_core::PRIVATE_DIR_MODE)).unwrap();
+    let before = tree_bytes(dir.path());
+    for id in [
+        "x".repeat(250),
+        "x".repeat(251),
+        "x".repeat(1024),
+        "界".repeat(341),
+    ] {
+        assert!(
+            store
+                .inspect_snapshot("local", &id)
+                .await
+                .unwrap()
+                .is_none(),
+            "{}-byte id",
+            id.len()
+        );
+    }
+    assert_eq!(tree_bytes(dir.path()), before);
+}
+
+#[tokio::test]
+async fn inspect_prefers_the_digest_record_and_does_not_fall_back_when_it_is_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    store.save("local", &session("s1", "local")).await.unwrap();
+    let mut legacy = session("s1", "local");
+    legacy.transcript = vec![ChatMessage::user("LEGACY_ONLY")];
+    let legacy_path = dir.path().join("s1.json");
+    write_private_bytes(&legacy_path, &serde_json::to_vec(&legacy).unwrap());
+    let inspected = store
+        .inspect_snapshot("local", "s1")
+        .await
+        .unwrap()
+        .expect("digest session");
+    assert_eq!(
+        inspected.record.transcript,
+        session("s1", "local").transcript
+    );
+
+    let digest_path = session_digest_path(dir.path(), "local", "s1");
+    write_private_bytes(&digest_path, b"{");
+    assert!(store.inspect_snapshot("local", "s1").await.is_err());
+    assert_eq!(
+        std::fs::read(&legacy_path).unwrap(),
+        serde_json::to_vec(&legacy).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn inspect_legacy_identity_mismatch_is_missing_and_bad_json_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    vyane_core::securefile::make_private(dir.path(), Some(vyane_core::PRIVATE_DIR_MODE)).unwrap();
+    let mismatched = session("s1", "other");
+    write_private_bytes(
+        &dir.path().join("s1.json"),
+        &serde_json::to_vec(&mismatched).unwrap(),
+    );
+    assert!(
+        store
+            .inspect_snapshot("local", "s1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!owner_dir(dir.path(), "local").exists());
+
+    write_private_bytes(&dir.path().join("bad.json"), b"{");
+    assert!(store.inspect_snapshot("local", "bad").await.is_err());
+}
+
+#[tokio::test]
+async fn inspect_rejects_empty_or_nul_identities() {
+    let dir = TempDir::new().unwrap();
+    let store = FsSessionStore::new(dir.path());
+    assert_eq!(
+        store.inspect_snapshot("", "s1").await.unwrap_err().kind,
+        ErrorKind::Config
+    );
+    assert_eq!(
+        store
+            .inspect_snapshot("local", "bad\0id")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Config
+    );
+    assert!(!dir.path().join("sessions").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_rejects_public_or_non_regular_storage_without_repairing_it() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = TempDir::new().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = FsSessionStore::new(dir.path());
+    assert_eq!(
+        store
+            .inspect_snapshot("local", "missing")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Config
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = session("s1", "local");
+    let path = dir.path().join("s1.json");
+    write_private_bytes(&path, &serde_json::to_vec(&record).unwrap());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        store
+            .inspect_snapshot("local", "s1")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Config
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let real = dir.path().join("real.json");
+    write_private_bytes(&real, &serde_json::to_vec(&record).unwrap());
+    let link = dir.path().join("linked.json");
+    symlink(&real, &link).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    assert_eq!(
+        store
+            .inspect_snapshot("local", "linked")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Config
+    );
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = store.inspect_snapshot("local", "missing").await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(denied.is_err());
+}

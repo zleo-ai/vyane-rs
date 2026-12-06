@@ -1049,7 +1049,8 @@ impl VyaneService {
     }
 
     /// Inspect one local session without exposing transcript or native binding
-    /// authority.
+    /// authority. The read does not migrate legacy files, create locks, or
+    /// repair permissions.
     pub async fn session(&self, session_id: &str) -> vyane_core::Result<Option<SessionView>> {
         self.scope(OwnerContext::single_user_local())
             .session(session_id)
@@ -1064,7 +1065,7 @@ impl VyaneService {
         Ok(self
             .runtime
             .sessions
-            .load_snapshot(owner, session_id)
+            .inspect_snapshot(owner, session_id)
             .await?
             .map(SessionView::from))
     }
