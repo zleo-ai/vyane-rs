@@ -17,6 +17,7 @@ path = "src/bin/vyane_harness_lifecycle.rs"
 vyane-core = { workspace = true }
 vyane-agent = { workspace = true }
 vyane-config = { workspace = true }
+vyane-provider = { workspace = true }
 vyane-protocol = { workspace = true }
 vyane-harness = { workspace = true }
 vyane-kernel = { workspace = true }
@@ -46,7 +47,6 @@ rustix = { workspace = true, features = ["param"] }
 [dev-dependencies]
 static_assertions = { workspace = true }
 tempfile = { workspace = true }
-vyane-provider = { workspace = true }
 
 [lints]
 # `unsafe_code` stays denied — the service layer never touches raw process control.

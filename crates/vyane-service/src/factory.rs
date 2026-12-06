@@ -4,6 +4,19 @@
 //! Lifted verbatim from the old `vyane-cli/src/factory.rs`. The service layer
 //! owns it because every front-end (CLI, REST, MCP) must wire the same
 //! `Protocol -> client` and `HarnessKind -> harness` mappings.
+//!
+//! Before an executor is built, [`AssemblerFactory`] runs two construction-time
+//! guards from `vyane-provider`:
+//!
+//! - an endpoint whose base URL carries authority userinfo is rejected with a
+//!   static error, so credentials embedded in a URL never reach an HTTP client
+//!   or a harness environment;
+//! - the adapter/transport pair is checked with
+//!   [`vyane_provider::adapter_can_handle_chat_transport`], so a mismatch fails
+//!   closed here instead of at run time.
+//!
+//! [`AssemblerFactory::endpoint_identity`] gives logs and status objects the
+//! credential-free [`EndpointIdentity`] of a target.
 
 use std::sync::Arc;
 
@@ -24,6 +37,21 @@ use vyane_protocol::{
     AnthropicMessagesClient, ClientOptions, OpenAiChatClient, OpenAiResponsesClient, RetryConfig,
     WebFetchClient,
 };
+use vyane_provider::{
+    EndpointIdentity, adapter_can_handle_chat_transport, normalize_chat_transport,
+};
+
+/// Provider `extra` key that names the adapter a provider runs through.
+///
+/// Optional. When it is absent, a CLI target uses the adapter of its harness
+/// and a direct HTTP target skips the adapter check.
+pub const ADAPTER_PROVIDER_EXTRA_KEY: &str = "adapter_provider";
+
+/// Provider `extra` key that declares the provider's chat transport.
+///
+/// Optional. Short spellings such as `responses` are accepted. When it is
+/// set, the resolved target must use the same canonical transport.
+pub const CHAT_TRANSPORT_EXTRA_KEY: &str = "chat_transport";
 
 #[derive(Clone)]
 pub struct AssemblerFactory {
@@ -33,6 +61,132 @@ pub struct AssemblerFactory {
 impl AssemblerFactory {
     pub fn new(config: ResolvedConfig) -> Self {
         Self { config }
+    }
+
+    /// Credential-free identity of `bound`, safe for logs and status objects.
+    ///
+    /// The base URL loses userinfo, query, and fragment, and `api_key_env`
+    /// keeps only an environment variable name. No secret value is read.
+    #[must_use]
+    pub fn endpoint_identity(&self, bound: &BoundTarget) -> EndpointIdentity {
+        let provider = self.provider_config(bound);
+        let base_url = bound
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.base_url.clone())
+            .or_else(|| provider.map(|provider| provider.base_url.clone()))
+            .unwrap_or_default();
+        EndpointIdentity {
+            provider: bound.target.provider.as_str().to_owned(),
+            adapter_provider: self.adapter_id(bound).ok().flatten().unwrap_or_default(),
+            chat_transport: chat_transport_token(bound).to_owned(),
+            runtime: bound.transport.as_str().to_owned(),
+            harness: bound
+                .target
+                .harness
+                .as_ref()
+                .map(|kind| kind.as_str().to_owned())
+                .unwrap_or_default(),
+            model_provider: String::new(),
+            base_url,
+            api_key_env: provider
+                .and_then(|provider| provider.api_key_env.clone())
+                .unwrap_or_default(),
+            wire_api: bound.target.protocol.as_str().to_owned(),
+        }
+        .normalized()
+    }
+
+    /// Construction-time guards shared by [`Self::make`] and
+    /// [`Self::make_explicit`].
+    ///
+    /// Fails closed when the endpoint base URL embeds userinfo, when the
+    /// provider declares a chat transport the target does not use, or when
+    /// the adapter cannot execute the target's transport. Error messages name
+    /// only canonical tokens and never echo a URL or a credential.
+    pub fn check_target_capability(&self, bound: &BoundTarget) -> Result<()> {
+        if bound
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| base_url_has_userinfo(&endpoint.base_url))
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                "endpoint base URL must not embed user credentials",
+            ));
+        }
+
+        let transport = chat_transport_token(bound);
+        if let Some(declared) = self.declared_extra(bound, CHAT_TRANSPORT_EXTRA_KEY)? {
+            let declared = normalize_chat_transport(declared);
+            if declared != transport {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    format!(
+                        "provider `{}` declares chat transport `{declared}` but the target \
+                         resolves to `{transport}`",
+                        bound.target.provider
+                    ),
+                ));
+            }
+        }
+
+        let Some(adapter) = self.adapter_id(bound)? else {
+            return Ok(());
+        };
+        if adapter_can_handle_chat_transport(&adapter, transport) {
+            return Ok(());
+        }
+        Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            format!(
+                "adapter `{}` cannot execute chat transport `{transport}` for provider `{}`",
+                display_token(&adapter),
+                bound.target.provider
+            ),
+        ))
+    }
+
+    fn provider_config(&self, bound: &BoundTarget) -> Option<&vyane_provider::Provider> {
+        self.config
+            .providers
+            .get(bound.target.provider.as_str())
+            .ok()
+    }
+
+    /// A string value from the provider's `extra` table.
+    ///
+    /// A missing provider or key is `None`. A present non-string value is a
+    /// config error, so a typo cannot silently disable a guard.
+    fn declared_extra(&self, bound: &BoundTarget, key: &'static str) -> Result<Option<&str>> {
+        let Some(value) = self
+            .provider_config(bound)
+            .and_then(|provider| provider.extra.get(key))
+        else {
+            return Ok(None);
+        };
+        match value.as_str() {
+            Some(text) if !text.trim().is_empty() => Ok(Some(text)),
+            _ => Err(VyaneError::new(
+                ErrorKind::Config,
+                format!(
+                    "provider `{}` has an invalid `{key}` value: expected a non-empty string",
+                    bound.target.provider
+                ),
+            )),
+        }
+    }
+
+    /// Adapter id used for the capability check: the provider's declared
+    /// `adapter_provider`, else the adapter of a known CLI harness.
+    fn adapter_id(&self, bound: &BoundTarget) -> Result<Option<String>> {
+        if let Some(declared) = self.declared_extra(bound, ADAPTER_PROVIDER_EXTRA_KEY)? {
+            return Ok(Some(declared.trim().to_ascii_lowercase()));
+        }
+        Ok(match (bound.transport, bound.target.harness.as_ref()) {
+            (AdapterTransport::CliWrap, Some(kind)) => harness_adapter_id(kind).map(str::to_owned),
+            _ => None,
+        })
     }
 
     /// Whether `bound` is supported by the explicit-only assembly seam
@@ -87,6 +241,8 @@ impl AssemblerFactory {
             bound.target.harness.as_ref(),
         )
         .map_err(assembler_support_error)?;
+        self.check_target_capability(bound)?;
+        trace_assembly(&self.endpoint_identity(bound));
 
         match bound.transport {
             AdapterTransport::DirectHttp => {
@@ -244,6 +400,8 @@ impl ExecutorFactory for AssemblerFactory {
             bound.target.harness.as_ref(),
         )
         .map_err(assembler_support_error)?;
+        self.check_target_capability(bound)?;
+        trace_assembly(&self.endpoint_identity(bound));
         match bound.transport {
             AdapterTransport::DirectHttp => {
                 let client = direct_http_client(bound)?;
@@ -443,6 +601,65 @@ fn validate_authorized_native_combo(
             "native model target transport is not supported",
         )),
     }
+}
+
+/// Canonical chat-transport token for `bound`, in the vocabulary of
+/// [`vyane_provider::normalize_chat_transport`].
+fn chat_transport_token(bound: &BoundTarget) -> &'static str {
+    match bound.transport {
+        AdapterTransport::CliWrap => "cli_wrap",
+        AdapterTransport::DirectHttp => normalize_chat_transport(bound.target.protocol.as_str()),
+        _ => "unknown",
+    }
+}
+
+/// Adapter id of a known CLI harness, in the capability predicate's vocabulary.
+fn harness_adapter_id(kind: &HarnessKind) -> Option<&'static str> {
+    match kind {
+        HarnessKind::ClaudeCode => Some("claude"),
+        HarnessKind::CodexCli => Some("codex"),
+        HarnessKind::OpenCode => Some("opencode"),
+        HarnessKind::Other(name) => match name.as_str() {
+            "opencode" => Some("opencode"),
+            "cursor-cli" => Some("cursor"),
+            "grok-build" => Some("grok-build"),
+            "kimi-code" => Some("kimi-code"),
+            "codebuddy" => Some("codebuddy"),
+            "agy" => Some("agy"),
+            _ => None,
+        },
+    }
+}
+
+/// Whether the authority of `base_url` carries userinfo (`user:secret@`).
+///
+/// The authority is the text after `://` up to the first `/`, `?`, or `#`.
+/// This mirrors the HTTP client's own rejection so a CLI harness, which never
+/// builds that client, cannot receive a credential-bearing URL either.
+fn base_url_has_userinfo(base_url: &str) -> bool {
+    base_url.split_once("://").is_some_and(|(_, rest)| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    })
+}
+
+/// A config token that is safe to echo in an error, or a fixed placeholder.
+fn display_token(value: &str) -> &str {
+    if !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        value
+    } else {
+        "<invalid>"
+    }
+}
+
+fn trace_assembly(identity: &EndpointIdentity) {
+    tracing::debug!(endpoint = ?identity.populated(), "assembling executor");
 }
 
 fn concrete_harness(kind: HarnessKind) -> Result<Arc<dyn Harness>> {
@@ -1179,5 +1396,310 @@ mod tests {
             panic!("explicit wrapper should build agy");
         };
         assert_eq!(agent.kind().as_str(), "agy");
+    }
+
+    const URL_PASSWORD_CANARY: &str = "TEST_URL_PASSWORD_CANARY";
+    const URL_QUERY_TOKEN_CANARY: &str = "TEST_URL_QUERY_TOKEN_CANARY";
+
+    fn config_with_provider(
+        protocol: Protocol,
+        api_key_env: Option<&str>,
+        extra: &[(&str, serde_json::Value)],
+    ) -> ResolvedConfig {
+        let mut config = ResolvedConfig::default();
+        config.providers.insert(
+            "test",
+            vyane_provider::Provider {
+                base_url: "https://provider.example.invalid/v1".to_owned(),
+                api_key_env: api_key_env.map(str::to_owned),
+                auth_style: AuthStyle::Bearer,
+                protocol,
+                default_model: None,
+                extra: extra
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+                env_inject: Default::default(),
+            },
+        );
+        config
+    }
+
+    fn credential_url() -> String {
+        format!(
+            "https://user:{URL_PASSWORD_CANARY}@api.example.invalid/v1/?key={URL_QUERY_TOKEN_CANARY}#frag"
+        )
+    }
+
+    fn assert_no_canary(text: &str) {
+        for canary in [
+            URL_PASSWORD_CANARY,
+            URL_QUERY_TOKEN_CANARY,
+            "TEST_FACTORY_SECRET_CANARY",
+            "user:",
+        ] {
+            assert!(!text.contains(canary), "{canary} leaked into {text}");
+        }
+    }
+
+    #[test]
+    fn endpoint_identity_drops_url_userinfo_query_and_raw_tokens() {
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            Some("TEST_API_KEY_ENV"),
+            &[],
+        ));
+        let bound = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiChat,
+            credential_url(),
+        );
+        let identity = factory.endpoint_identity(&bound);
+        assert_eq!(identity.base_url, "https://api.example.invalid/v1");
+        assert_eq!(identity.api_key_env, "TEST_API_KEY_ENV");
+        assert_eq!(identity.provider, "test");
+        assert_eq!(identity.chat_transport, "openai_chat");
+        assert_eq!(identity.runtime, "direct_http");
+        assert_eq!(identity.adapter_provider, "");
+        assert_no_canary(&format!("{identity:?}"));
+        assert_no_canary(&serde_json::to_string(&identity).unwrap());
+        assert_no_canary(&format!("{:?}", identity.populated()));
+
+        // A raw token pasted into `api_key_env` is not an env var name and
+        // never reaches the identity.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            Some("sk-TEST_RAW_TOKEN_CANARY.value"),
+            &[],
+        ));
+        let identity = factory.endpoint_identity(&bound);
+        assert_eq!(identity.api_key_env, "");
+        assert!(!format!("{identity:?}").contains("TEST_RAW_TOKEN_CANARY"));
+    }
+
+    #[test]
+    fn endpoint_identity_uses_harness_adapter_and_provider_base_url() {
+        let factory =
+            AssemblerFactory::new(config_with_provider(Protocol::AnthropicMessages, None, &[]));
+        let bound = bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::ClaudeCode),
+            Protocol::AnthropicMessages,
+        );
+        let identity = factory.endpoint_identity(&bound);
+        assert_eq!(identity.adapter_provider, "claude");
+        assert_eq!(identity.chat_transport, "cli_wrap");
+        assert_eq!(identity.harness, "claude-code");
+        assert_eq!(identity.base_url, "https://provider.example.invalid/v1");
+    }
+
+    #[test]
+    fn construction_rejects_userinfo_endpoint_on_every_path_without_echoing_it() {
+        for (transport, harness, protocol) in [
+            (AdapterTransport::DirectHttp, None, Protocol::OpenaiChat),
+            (
+                AdapterTransport::CliWrap,
+                Some(HarnessKind::ClaudeCode),
+                Protocol::AnthropicMessages,
+            ),
+            (
+                AdapterTransport::CliWrap,
+                Some(HarnessKind::Other("grok-build".into())),
+                Protocol::OpenaiChat,
+            ),
+        ] {
+            let factory = AssemblerFactory::new(config_with_provider(protocol, None, &[]));
+            let builtin = harness
+                .as_ref()
+                .is_none_or(|kind: &HarnessKind| kind.is_builtin_pool());
+            let bound = endpoint_bound_target(transport, harness, protocol, credential_url());
+            let explicit = factory.make_explicit(&bound).err().unwrap();
+            assert_eq!(explicit.kind, ErrorKind::Config);
+            assert_eq!(
+                explicit.message,
+                "endpoint base URL must not embed user credentials"
+            );
+            assert_no_canary(&format!("{explicit} {explicit:?}"));
+            if builtin {
+                let default = factory.make(&bound).err().unwrap();
+                assert_eq!(default.kind, ErrorKind::Config);
+                assert_no_canary(&format!("{default} {default:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn userinfo_detection_only_reads_the_authority() {
+        assert!(base_url_has_userinfo("https://u:p@host/v1"));
+        assert!(base_url_has_userinfo("https://token@host"));
+        assert!(!base_url_has_userinfo("https://host/v1/@scope"));
+        assert!(!base_url_has_userinfo("https://host/v1?next=a@b"));
+        assert!(!base_url_has_userinfo("https://host#a@b"));
+        assert!(!base_url_has_userinfo("https://host/v1"));
+    }
+
+    #[test]
+    fn declared_adapter_transport_mismatch_fails_closed_before_construction() {
+        // A direct-HTTP adapter cannot run a CLI harness target.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::AnthropicMessages,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("mimo"))],
+        ));
+        let bound = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(HarnessKind::ClaudeCode),
+            Protocol::AnthropicMessages,
+            "https://provider.example.invalid/v1",
+        );
+        let error = factory.make(&bound).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(
+            error.message,
+            "adapter `mimo` cannot execute chat transport `cli_wrap` for provider `test`"
+        );
+        assert!(factory.make_explicit(&bound).is_err());
+        assert!(factory.check_target_capability(&bound).is_err());
+
+        // No adapter is listed for direct `openai_responses`.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiResponses,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("openrouter"))],
+        ));
+        let responses = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiResponses,
+            "https://provider.example.invalid/v1",
+        );
+        assert_eq!(
+            factory.make(&responses).err().unwrap().kind,
+            ErrorKind::Unsupported
+        );
+
+        // The same adapter is listed for direct `openai_chat`.
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(
+                ADAPTER_PROVIDER_EXTRA_KEY,
+                serde_json::json!(" OpenRouter "),
+            )],
+        ));
+        let chat = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiChat,
+            "https://provider.example.invalid/v1",
+        );
+        assert!(matches!(factory.make(&chat), Ok(Executor::Chat(_))));
+        assert_eq!(
+            factory.endpoint_identity(&chat).adapter_provider,
+            "openrouter"
+        );
+    }
+
+    #[test]
+    fn declared_chat_transport_must_match_the_resolved_target() {
+        let bound = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiChat,
+            "https://provider.example.invalid/v1",
+        );
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(CHAT_TRANSPORT_EXTRA_KEY, serde_json::json!("responses"))],
+        ));
+        let error = factory.make(&bound).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Config);
+        assert_eq!(
+            error.message,
+            "provider `test` declares chat transport `openai_responses` but the target \
+             resolves to `openai_chat`"
+        );
+
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(
+                CHAT_TRANSPORT_EXTRA_KEY,
+                serde_json::json!("Chat-Completions"),
+            )],
+        ));
+        assert!(factory.make(&bound).is_ok());
+    }
+
+    #[test]
+    fn malformed_declarations_fail_closed_and_hostile_adapter_ids_are_not_echoed() {
+        let bound = endpoint_bound_target(
+            AdapterTransport::DirectHttp,
+            None,
+            Protocol::OpenaiChat,
+            "https://provider.example.invalid/v1",
+        );
+        for value in [
+            serde_json::json!(7),
+            serde_json::json!(""),
+            serde_json::json!(null),
+        ] {
+            let factory = AssemblerFactory::new(config_with_provider(
+                Protocol::OpenaiChat,
+                None,
+                &[(ADAPTER_PROVIDER_EXTRA_KEY, value)],
+            ));
+            assert_eq!(factory.make(&bound).err().unwrap().kind, ErrorKind::Config);
+        }
+
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(
+                ADAPTER_PROVIDER_EXTRA_KEY,
+                serde_json::json!("TEST_ADAPTER_CANARY\nforged log line"),
+            )],
+        ));
+        let error = factory.make(&bound).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("`<invalid>`"), "{}", error.message);
+        assert!(!error.message.contains("TEST_ADAPTER_CANARY"));
+    }
+
+    #[test]
+    fn undeclared_providers_keep_existing_construction_behavior() {
+        let factory = AssemblerFactory::new(config_with_provider(Protocol::OpenaiChat, None, &[]));
+        for protocol in [
+            Protocol::OpenaiChat,
+            Protocol::OpenaiResponses,
+            Protocol::AnthropicMessages,
+        ] {
+            let bound = endpoint_bound_target(
+                AdapterTransport::DirectHttp,
+                None,
+                protocol,
+                "https://provider.example.invalid/v1",
+            );
+            assert!(factory.check_target_capability(&bound).is_ok());
+            assert!(matches!(factory.make(&bound), Ok(Executor::Chat(_))));
+        }
+        for (harness, protocol) in [
+            (HarnessKind::ClaudeCode, Protocol::AnthropicMessages),
+            (HarnessKind::CodexCli, Protocol::OpenaiResponses),
+            (
+                HarnessKind::Other("cursor-cli".into()),
+                Protocol::OpenaiChat,
+            ),
+            (HarnessKind::Other("kimi-code".into()), Protocol::OpenaiChat),
+            (HarnessKind::Other("codebuddy".into()), Protocol::OpenaiChat),
+            (HarnessKind::Other("agy".into()), Protocol::OpenaiChat),
+            (HarnessKind::Other("opencode".into()), Protocol::OpenaiChat),
+            (HarnessKind::OpenCode, Protocol::OpenaiChat),
+        ] {
+            let bound = bound_target(AdapterTransport::CliWrap, Some(harness), protocol);
+            assert!(factory.check_target_capability(&bound).is_ok());
+        }
     }
 }

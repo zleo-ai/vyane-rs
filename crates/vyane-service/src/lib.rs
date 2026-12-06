@@ -23,6 +23,9 @@
 //! 6. **Safe diagnostics** — [`VyaneService::route_preview`] and
 //!    [`VyaneService::check_config`], which expose bounded, static-only DTOs
 //!    without serializing paths, endpoints, credentials, prompts, or raw errors.
+//! 7. **Opt-in rules manifest** — [`VyaneService::with_rules_manifest`] loads a
+//!    caller-supplied rules manifest and prepends the selected sections to each
+//!    task's system prompt. Without it, dispatch leaves the system prompt alone.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -57,6 +60,7 @@ mod quota_route;
 mod quota_snapshot_view;
 mod retry;
 mod routing;
+mod rules;
 mod selector;
 mod service;
 mod task;
@@ -116,8 +120,9 @@ pub use dogfood::{
     run_dogfood_with_hermetic_harness, run_successful_dogfood,
 };
 pub use factory::{
-    AssemblerFactory, authorized_native_client, authorized_web_fetch_client,
-    authorized_web_search_client, direct_http_client,
+    ADAPTER_PROVIDER_EXTRA_KEY, AssemblerFactory, CHAT_TRANSPORT_EXTRA_KEY,
+    authorized_native_client, authorized_web_fetch_client, authorized_web_search_client,
+    direct_http_client,
 };
 pub use goal::{
     GOAL_NEXT_ACTION_VIEW_SCHEMA, GoalNextActionKind, GoalNextActionView, GoalNextReasonCode,
@@ -189,6 +194,7 @@ pub use routing::{
     resolve_auto_route_candidate_chains, route_task, route_task_with_exclusions,
     validate_auto_route_candidates,
 };
+pub use rules::ServiceRulesConfig;
 pub use selector::{resolve_target_chain, split_targets};
 pub use service::{
     BroadcastParams, DispatchParams, HistoryFilter, OwnerScopedService, PreparedHarnessDispatch,
