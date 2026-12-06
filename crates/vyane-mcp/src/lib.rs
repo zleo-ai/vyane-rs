@@ -7,6 +7,9 @@
 //! and registers ten base tools (`vyane_dispatch`, `vyane_broadcast`,
 //! `vyane_history`, `vyane_sessions`, `vyane_session_inspect`, `vyane_route`,
 //! `vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, and `vyane_outcomes`).
+//! `vyane_check` accepts an optional `include_capabilities` flag that appends a
+//! path-free runtime capability summary (host sandbox backends, rules-manifest
+//! counts and digest, per-profile transport identity) to the static report.
 //! An embedding process may inject an authenticated [`WorkflowControl`] port to
 //! add workflow submit/status/cancel without giving this crate daemon discovery
 //! or credentials. The `vyane mcp` CLI injects that port and exposes thirteen tools.
@@ -30,7 +33,10 @@
 //! an `invalid_argument` envelope. Validation happens before the service is
 //! called.
 
+mod capabilities;
 pub mod http_server;
+
+pub use capabilities::RUNTIME_CAPABILITIES_SCOPE;
 
 pub use http_server::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MCP_HTTP_PATH, McpHttpServer,
@@ -73,7 +79,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     vyane_broadcast to fan one task out to several targets concurrently, \
     vyane_history to query the run ledger, vyane_sessions to list saved sessions, \
     vyane_session_inspect to inspect one saved session without transcript or native binding details, \
-    vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check. \
+    vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check (include_capabilities=true adds path-free sandbox, rules-manifest, and transport capability summaries). \
     Use vyane_feedback to rate one of your runs from 1 to 5 and vyane_outcomes for grouped success, failover, cost and rating statistics; ratings never change routing. \
     Use vyane_workflow_plan to compile caller-supplied workflow sources without execution; its payload includes the supplied prompts, system text, and workdirs. \
     A result with operation_status=completed is final even when detail_omitted=true; use its run receipt and never retry it as an execution failure.";
@@ -481,10 +487,17 @@ pub struct RouteArgs {
     pub allow_frontier: Option<bool>,
 }
 
-/// Strict empty arguments for `vyane_check`.
+/// Strict arguments for `vyane_check`. An empty object keeps the static-only
+/// report unchanged.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CheckArgs {}
+pub struct CheckArgs {
+    /// Also return a path-free `capabilities` object: host sandbox backends,
+    /// rules-manifest section counts and digest, and per-profile transport
+    /// identity tokens. Defaults to false.
+    #[serde(default)]
+    pub include_capabilities: bool,
+}
 
 /// One in-memory prompt source included in a workflow submission.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1206,18 +1219,28 @@ impl VyaneMcpServer {
     /// Return a static-only redacted configuration check. This does not make
     /// network requests, probe harness binaries, or spawn child processes.
     #[tool(
-        description = "Check the already-loaded configuration using static resolution only. Returns redacted readiness summaries; no paths, endpoint URLs, environment names, secrets, or raw errors.",
+        description = "Check the already-loaded configuration using static resolution only. Returns redacted readiness summaries; no paths, endpoint URLs, environment names, secrets, or raw errors. With include_capabilities=true the same report adds a read-only capabilities object (scope=runtime_capabilities): host sandbox backends, whether a rules manifest is attached with its section counts and combined digest, and per-profile transport identity tokens with transport_supported. It is equally path-free and secret-free, and never probes the network or spawns a process.",
         input_schema = rmcp::handler::server::tool::schema_for_type::<CheckArgs>()
     )]
     async fn vyane_check(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
-        let _: CheckArgs = match parse_arguments(arguments) {
+        let args: CheckArgs = match parse_arguments(arguments) {
             Ok(args) => args,
             Err(error) => return Ok(error_json(error)),
         };
-        match self.service.check_config() {
-            Ok(report) => Ok(diagnostic_success_json(&report)),
-            Err(error) => Ok(error_json(classify_service_error(&error))),
+        let report = match self.service.check_config() {
+            Ok(report) => report,
+            Err(error) => return Ok(error_json(classify_service_error(&error))),
+        };
+        if !args.include_capabilities {
+            return Ok(diagnostic_success_json(&report));
         }
+        let capabilities = capabilities::runtime_capabilities(&self.service, &report);
+        Ok(diagnostic_success_json(
+            &capabilities::CheckWithCapabilities {
+                report,
+                capabilities,
+            },
+        ))
     }
 
     /// Compile caller-owned sources without target resolution, template
@@ -2917,12 +2940,17 @@ mod tests {
                     tool.input_schema.get("additionalProperties"),
                     Some(&serde_json::json!(false))
                 );
+                let properties = tool.input_schema["properties"].as_object().unwrap();
+                assert_eq!(
+                    properties.keys().collect::<Vec<_>>(),
+                    ["include_capabilities"]
+                );
+                assert_eq!(properties["include_capabilities"]["type"], "boolean");
+                assert_eq!(properties["include_capabilities"]["default"], false);
                 assert!(
                     tool.input_schema
-                        .get("properties")
-                        .is_none_or(|properties| properties
-                            .as_object()
-                            .is_some_and(JsonObject::is_empty))
+                        .get("required")
+                        .is_none_or(|required| required.as_array().is_some_and(Vec::is_empty))
                 );
             }
         }
