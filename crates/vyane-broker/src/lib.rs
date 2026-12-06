@@ -14,7 +14,9 @@ mod projector;
 mod supervisor;
 #[cfg(test)]
 mod test_support;
+mod wake_delivery;
 mod wake_envelope;
+mod wake_http;
 pub mod wake_policy;
 
 pub use adapter::{
@@ -36,9 +38,18 @@ pub use supervisor::{
     DeliveryLane, DeliveryLoopExit, LoopExit, ResidentBrokerSupervisor, SupervisorExit,
     SupervisorOptions,
 };
+pub use wake_delivery::{
+    DEFAULT_WAKE_REPLAY_CAPACITY, DEFAULT_WAKE_RETRY_DELAY, WakeConsumer, WakeDecodeError,
+    WakeDeliveryAdapter, WakeDeliveryResult, WakeDeliveryStats, WakeDispatch, WakeSink,
+    WakeSinkError, WakeSinkReceipt, decode_wake, wake_payload,
+};
 pub use wake_envelope::{
     MAX_WAKE_SUMMARY_BYTES, MAX_WAKE_TEXT_BYTES, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND,
     WakeCategory, WakeEnvelope, WakeEnvelopeError, sanitize_wake_summary, validate_wake_envelope,
+};
+pub use wake_http::{
+    DEFAULT_WEBHOOK_MAX_RESPONSE_BYTES, DEFAULT_WEBHOOK_TIMEOUT, MAX_WEBHOOK_RESPONSE_BYTES,
+    MAX_WEBHOOK_RETRY_AFTER, WebhookConfigError, WebhookWakeSink, WebhookWakeSinkConfig,
 };
 pub use wake_policy::{
     WakeAllowlist, WakeDecision, WakeDenyReason, WakePolicy, WakePolicyConfig, WakePolicyError,
