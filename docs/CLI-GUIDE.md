@@ -13,7 +13,7 @@ exposes a different subset of operations; they are not interchangeable:
 |----------|---------|----------|
 | **CLI** | `vyane dispatch --target prod "task"` | interactive / scripted one-shot runs |
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
-| **MCP** | `vyane mcp` | let other agents (Claude, Codex, …) call vyane as a tool |
+| **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
 The production CLI MCP surface contains twelve tools: dispatch, broadcast,
 history, sessions, `vyane_route`, `vyane_check`, `vyane_workflow_plan`,
@@ -47,6 +47,43 @@ MCP parity.
 (start, text and reasoning deltas, tool use, usage, then one result or error),
 so another program can run `vyane` as a child process and show progress live.
 The schema and ordering rules are in [DISPATCH-EVENTS.md](DISPATCH-EVENTS.md).
+
+## Loopback HTTP MCP transport
+
+By default, `vyane mcp` serves JSON-RPC 2.0 over stdio. Pass `--http <ADDR>` to
+opt into the loopback HTTP/1.1 listener on `127.0.0.1:<port>` or
+`[::1]:<port>` (port `0` binds an ephemeral loopback port and prints the bound
+endpoint URL on stderr):
+
+```sh
+vyane mcp --http 127.0.0.1:8765
+VYANE_MCP_TOKEN="..." vyane mcp --http 127.0.0.1:8765 --bearer-env VYANE_MCP_TOKEN
+```
+
+Non-loopback bind addresses fail closed before opening a socket. Browser
+cross-origin requests are rejected with `403`, request bodies above 200,000
+bytes return `413`, and `--bearer-env <ENV_NAME>` reads the required Bearer
+token from the named environment variable (compared in constant time; raw
+tokens are never accepted on the command line or printed in logs). Pass
+`--http-path <PATH>` to override the default `/mcp` endpoint path.
+
+## Opt-in rules manifest
+
+`vyane dispatch`, `vyane broadcast`, and `vyane serve` accept an optional
+`--rules-manifest <PATH>` flag (or `VYANE_RULES_MANIFEST` environment variable)
+to load a schema-v1 declarative rules manifest and prepend matching prefix
+sections to each task's system prompt. Omit both (or leave
+`VYANE_RULES_MANIFEST` empty) to read nothing and keep existing behavior
+unchanged. Missing, malformed, or unsafe manifests fail closed with exit code 2
+before dispatching or binding a port. Pass `--rules-target <TARGET>` to select
+rules for an explicit target label (otherwise `dispatch` uses the resolved
+target and `broadcast`/`serve` use `default`).
+
+```sh
+vyane dispatch --target review --rules-manifest ./rules.yaml "check this diff"
+vyane broadcast --targets review,fast --rules-manifest ./rules.yaml --rules-target worker "compare options"
+vyane serve --addr 127.0.0.1:9721 --rules-manifest ./rules.yaml --rules-target worker
+```
 
 ## Local MCP stdio smoke
 

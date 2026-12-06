@@ -114,13 +114,29 @@ pub enum Command {
         #[command(subcommand)]
         command: LivenessCommand,
     },
-    /// Run the MCP server over stdio (for use as an MCP tool server).
-    Mcp,
+    /// Run the MCP server over stdio (default) or an opt-in loopback HTTP listener.
+    Mcp(McpArgs),
     /// Verify local MCP stdio startup with a real MCP client.
     McpSmoke(McpSmokeArgs),
     /// Internal: execute a detached run. Not for direct use.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
+}
+
+/// Arguments for `vyane mcp`.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Serve MCP JSON-RPC 2.0 over a loopback HTTP/1.1 listener (`127.0.0.1:<port>` or `[::1]:<port>`) instead of stdio. Non-loopback addresses are rejected.
+    #[arg(long, value_name = "ADDR")]
+    pub http: Option<String>,
+
+    /// Environment variable name holding the required Bearer token for `--http` requests. Never pass raw tokens on the command line.
+    #[arg(long, value_name = "ENV_NAME", requires = "http")]
+    pub bearer_env: Option<String>,
+
+    /// HTTP endpoint path for `--http` requests (default: `/mcp`).
+    #[arg(long, value_name = "PATH", requires = "http")]
+    pub http_path: Option<String>,
 }
 
 /// Arguments for `vyane mcp-smoke`.
@@ -1095,6 +1111,12 @@ pub struct ServeArgs {
     /// Loopback listen address. Non-loopback addresses are rejected.
     #[arg(long, default_value = "127.0.0.1:9721")]
     pub addr: String,
+    /// Optional rules manifest YAML file to prepend to each task's system prompt; falls back to `VYANE_RULES_MANIFEST`. Omitted or empty means no manifest is read.
+    #[arg(long, value_name = "PATH")]
+    pub rules_manifest: Option<PathBuf>,
+    /// Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to `default`.
+    #[arg(long, value_name = "TARGET")]
+    pub rules_target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1190,6 +1212,12 @@ pub struct DispatchArgs {
     /// System prompt for direct HTTP, appended instructions for harnesses.
     #[arg(long, value_name = "TEXT")]
     pub system: Option<String>,
+    /// Optional rules manifest YAML file to prepend to the task's system prompt; falls back to `VYANE_RULES_MANIFEST`. Omitted or empty means no manifest is read.
+    #[arg(long, value_name = "PATH")]
+    pub rules_manifest: Option<PathBuf>,
+    /// Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to the resolved dispatch target.
+    #[arg(long, value_name = "TARGET")]
+    pub rules_target: Option<String>,
     /// Attempt timeout in seconds; absent means no timeout.
     #[arg(long, value_name = "SECS")]
     pub timeout: Option<u64>,
@@ -1258,6 +1286,12 @@ pub struct BroadcastArgs {
     /// System prompt for direct HTTP, appended instructions for harnesses.
     #[arg(long, value_name = "TEXT")]
     pub system: Option<String>,
+    /// Optional rules manifest YAML file to prepend to each target's system prompt; falls back to `VYANE_RULES_MANIFEST`. Omitted or empty means no manifest is read.
+    #[arg(long, value_name = "PATH")]
+    pub rules_manifest: Option<PathBuf>,
+    /// Optional rule selection target for `--rules-manifest` / `VYANE_RULES_MANIFEST`; defaults to `default`.
+    #[arg(long, value_name = "TARGET")]
+    pub rules_target: Option<String>,
     /// Attempt timeout in seconds; absent means no timeout.
     #[arg(long, value_name = "SECS")]
     pub timeout: Option<u64>,
@@ -1992,5 +2026,104 @@ mod tests {
 
         assert!(Cli::try_parse_from(["vyane", "mcp-smoke", "--timeout", "fast"]).is_err());
         assert!(Cli::try_parse_from(["vyane", "mcp-smoke", "--tool-limit", "1.5"]).is_err());
+    }
+
+    #[test]
+    fn mcp_parser_defaults_to_stdio_and_gates_http_flags() {
+        let stdio = Cli::try_parse_from(["vyane", "mcp"]).unwrap();
+        let Command::Mcp(args) = stdio.command else {
+            panic!("expected mcp");
+        };
+        assert_eq!(args.http, None);
+        assert_eq!(args.bearer_env, None);
+        assert_eq!(args.http_path, None);
+
+        assert!(Cli::try_parse_from(["vyane", "mcp", "--bearer-env", "TOKEN_ENV"]).is_err());
+        assert!(Cli::try_parse_from(["vyane", "mcp", "--http-path", "/mcp"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vyane", "mcp", "--http", "127.0.0.1:0", "--bearer", "raw"])
+                .is_err()
+        );
+
+        let http = Cli::try_parse_from([
+            "vyane",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--bearer-env",
+            "VYANE_MCP_TOKEN",
+            "--http-path",
+            "/custom",
+        ])
+        .unwrap();
+        let Command::Mcp(args) = http.command else {
+            panic!("expected mcp");
+        };
+        assert_eq!(args.http.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(args.bearer_env.as_deref(), Some("VYANE_MCP_TOKEN"));
+        assert_eq!(args.http_path.as_deref(), Some("/custom"));
+    }
+
+    #[test]
+    fn rules_manifest_flags_parse_on_dispatch_broadcast_and_serve() {
+        let dispatch = Cli::try_parse_from([
+            "vyane",
+            "dispatch",
+            "--target",
+            "review",
+            "--rules-manifest",
+            "rules.yaml",
+            "--rules-target",
+            "worker",
+            "hello",
+        ])
+        .unwrap();
+        let Command::Dispatch(args) = dispatch.command else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(
+            args.rules_manifest.as_deref(),
+            Some(Path::new("rules.yaml"))
+        );
+        assert_eq!(args.rules_target.as_deref(), Some("worker"));
+
+        let broadcast = Cli::try_parse_from([
+            "vyane",
+            "broadcast",
+            "--targets",
+            "a,b",
+            "--rules-manifest",
+            "rules.yaml",
+            "--rules-target",
+            "worker",
+            "hello",
+        ])
+        .unwrap();
+        let Command::Broadcast(args) = broadcast.command else {
+            panic!("expected broadcast");
+        };
+        assert_eq!(
+            args.rules_manifest.as_deref(),
+            Some(Path::new("rules.yaml"))
+        );
+        assert_eq!(args.rules_target.as_deref(), Some("worker"));
+
+        let serve = Cli::try_parse_from([
+            "vyane",
+            "serve",
+            "--rules-manifest",
+            "rules.yaml",
+            "--rules-target",
+            "worker",
+        ])
+        .unwrap();
+        let Command::Serve(args) = serve.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            args.rules_manifest.as_deref(),
+            Some(Path::new("rules.yaml"))
+        );
+        assert_eq!(args.rules_target.as_deref(), Some("worker"));
     }
 }

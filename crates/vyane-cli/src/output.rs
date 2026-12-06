@@ -593,6 +593,14 @@ pub fn format_serve_starting_line(addr: impl std::fmt::Display) -> String {
     format!("vyane serve starting on {addr}")
 }
 
+/// Human `vyane mcp --http` listening banner (never prints bearer tokens).
+pub fn format_mcp_http_listening_line(endpoint_url: &str) -> String {
+    format!(
+        "vyane mcp HTTP listening on {}",
+        terminal_safe(endpoint_url)
+    )
+}
+
 /// Human daemon run listen banner.
 pub fn format_daemon_listening_line(addr: impl std::fmt::Display) -> String {
     format!("vyane daemon listening on {addr}")
@@ -2649,13 +2657,13 @@ mod tests {
         format_identity_mismatch_nested_cleanup_failed_line,
         format_identity_mismatch_refuse_signal_line, format_inprocess_agent_effect_line,
         format_journal_step_status_line, format_kill_delivered_unfinalized_line,
-        format_legacy_session_line, format_legacy_task_state_line, format_message_event_kind_line,
-        format_message_publication_status_line, format_message_store_error_kind_line,
-        format_nack_disposition_line, format_native_filesystem_policy_error_kind_line,
-        format_native_permission_axis_status_line, format_native_permission_set_error_kind_line,
-        format_native_session_state_line, format_native_session_transition_line,
-        format_native_side_effect_line, format_native_turn_stop_line,
-        format_nested_harness_controller_cleanup_failed_line,
+        format_legacy_session_line, format_legacy_task_state_line, format_mcp_http_listening_line,
+        format_message_event_kind_line, format_message_publication_status_line,
+        format_message_store_error_kind_line, format_nack_disposition_line,
+        format_native_filesystem_policy_error_kind_line, format_native_permission_axis_status_line,
+        format_native_permission_set_error_kind_line, format_native_session_state_line,
+        format_native_session_transition_line, format_native_side_effect_line,
+        format_native_turn_stop_line, format_nested_harness_controller_cleanup_failed_line,
         format_nested_harness_controller_write_failed_line,
         format_nested_harness_identity_unavailable_line, format_no_output_recorded_line,
         format_no_such_detached_run_line, format_not_local_detached_cancel_line,
@@ -3735,6 +3743,10 @@ mod tests {
         assert_eq!(
             format_serve_starting_line("127.0.0.1:8080"),
             "vyane serve starting on 127.0.0.1:8080"
+        );
+        assert_eq!(
+            format_mcp_http_listening_line("http://127.0.0.1:8765/mcp"),
+            "vyane mcp HTTP listening on http://127.0.0.1:8765/mcp"
         );
         assert_eq!(
             format_config_error_line("missing provider"),
