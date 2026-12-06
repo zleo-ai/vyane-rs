@@ -410,6 +410,10 @@ pub struct FeedbackListArgs {
     pub json: bool,
 }
 
+fn discard_raw_bearer_token(_: &str) -> Result<&'static str, String> {
+    Ok("discarded")
+}
+
 #[derive(Debug, Subcommand)]
 pub enum A2aCommand {
     /// Queue one local message for an agent mailbox.
@@ -418,6 +422,16 @@ pub enum A2aCommand {
     Inbox(A2aInboxArgs),
     /// Deliver one exact mailbox message, then acknowledge after stdout flushes.
     Read(A2aReadArgs),
+    /// Read an Agent Card over authenticated HTTP.
+    Discover(A2aDiscoverArgs),
+    /// Submit one task over authenticated HTTP.
+    HttpSend(A2aHttpSendArgs),
+    /// Read one task over authenticated HTTP.
+    HttpGet(A2aHttpGetArgs),
+    /// Cancel one task over authenticated HTTP.
+    HttpCancel(A2aHttpCancelArgs),
+    /// Serve authenticated A2A HTTP on a loopback address.
+    Serve(A2aServeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -926,6 +940,138 @@ pub struct A2aReadArgs {
     pub to: String,
     /// Exact message id to acknowledge.
     pub message_id: String,
+}
+
+/// Shared flags for authenticated HTTP A2A client commands.
+///
+/// The bearer token is read from the environment variable named by
+/// `--bearer-env`. A raw `--bearer` value is discarded and rejected.
+#[derive(Debug, Args)]
+pub struct A2aHttpAuthArgs {
+    /// Environment variable that holds the bearer token. The token value is not a command argument.
+    #[arg(long, value_name = "ENV_NAME")]
+    pub bearer_env: String,
+
+    /// Swallows a raw token argument so it is not echoed. The value is discarded.
+    #[arg(
+        long = "bearer",
+        hide = true,
+        value_name = "TOKEN",
+        value_parser = discard_raw_bearer_token
+    )]
+    pub raw_bearer: Option<&'static str>,
+
+    /// Exact host allowed over https. Repeatable. http stays limited to loopback.
+    #[arg(long = "allow-host", value_name = "HOST")]
+    pub allow_host: Vec<String>,
+
+    /// Request timeout in whole seconds. Zero is rejected.
+    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    pub timeout_seconds: u64,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aDiscoverArgs {
+    /// A2A HTTP endpoint. The Agent Card is read from /.well-known/agent.json on this origin.
+    #[arg(long, value_name = "URL")]
+    pub url: String,
+
+    #[command(flatten)]
+    pub auth: A2aHttpAuthArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aHttpSendArgs {
+    /// A2A JSON-RPC endpoint URL.
+    #[arg(long, value_name = "URL")]
+    pub http: String,
+
+    #[command(flatten)]
+    pub auth: A2aHttpAuthArgs,
+
+    /// Task id.
+    #[arg(long, value_name = "ID")]
+    pub id: String,
+
+    /// Optional conversation id sent with the task.
+    #[arg(long = "session-id", value_name = "ID")]
+    pub session_id: Option<String>,
+
+    /// User text for the task. Stdin is read when omitted.
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+
+    /// How many recent messages to include in the response.
+    #[arg(long, value_name = "N")]
+    pub history_length: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aHttpGetArgs {
+    /// A2A JSON-RPC endpoint URL.
+    #[arg(long, value_name = "URL")]
+    pub http: String,
+
+    #[command(flatten)]
+    pub auth: A2aHttpAuthArgs,
+
+    /// Task id.
+    #[arg(long, value_name = "ID")]
+    pub id: String,
+
+    /// How many recent messages to include in the response.
+    #[arg(long, value_name = "N")]
+    pub history_length: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aHttpCancelArgs {
+    /// A2A JSON-RPC endpoint URL.
+    #[arg(long, value_name = "URL")]
+    pub http: String,
+
+    #[command(flatten)]
+    pub auth: A2aHttpAuthArgs,
+
+    /// Task id.
+    #[arg(long, value_name = "ID")]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aServeArgs {
+    /// Loopback bind address: `127.0.0.1:<port>` or `[::1]:<port>`. Port 0 is ephemeral.
+    #[arg(long, value_name = "ADDR")]
+    pub bind: String,
+
+    /// Environment variable that holds the bearer token. The token value is not a command argument.
+    #[arg(long, value_name = "ENV_NAME")]
+    pub bearer_env: String,
+
+    /// Swallows a raw token argument so it is not echoed. The value is discarded.
+    #[arg(
+        long = "bearer",
+        hide = true,
+        value_name = "TOKEN",
+        value_parser = discard_raw_bearer_token
+    )]
+    pub raw_bearer: Option<&'static str>,
+
+    /// Agent Card name.
+    #[arg(long, default_value = "vyane")]
+    pub name: String,
+
+    /// Agent Card description.
+    #[arg(long, default_value = "Vyane loopback A2A task endpoint")]
+    pub description: String,
+
+    /// Agent Card version token.
+    #[arg(long = "agent-version", default_value = "0.1.0")]
+    pub agent_version: String,
 }
 
 /// Check in, heartbeat, leave, and list the local presence table.
@@ -2315,5 +2461,156 @@ mod tests {
             Some(Path::new("rules.yaml"))
         );
         assert_eq!(args.rules_target.as_deref(), Some("worker"));
+    }
+
+    #[test]
+    fn a2a_http_parser_accepts_bearer_env_and_discards_raw_tokens() {
+        let canary = "raw-token-canary-9f3a";
+        let discover = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "discover",
+            "--url",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--allow-host",
+            "agent.example",
+            "--timeout-seconds",
+            "5",
+            "--json",
+            "--bearer",
+            canary,
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::Discover(args)) = discover.command else {
+            panic!("expected a2a discover");
+        };
+        assert_eq!(args.url, "http://127.0.0.1:9/");
+        assert_eq!(args.auth.bearer_env, "VYANE_A2A_TOKEN");
+        assert_eq!(args.auth.allow_host, vec!["agent.example".to_string()]);
+        assert_eq!(args.auth.timeout_seconds, 5);
+        assert!(args.auth.json);
+        assert_eq!(args.auth.raw_bearer, Some("discarded"));
+        assert!(!format!("{args:?}").contains(canary));
+
+        assert!(
+            Cli::try_parse_from(["vyane", "a2a", "discover", "--url", "http://127.0.0.1:9/",])
+                .is_err()
+        );
+
+        let send = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "http-send",
+            "--http",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--id",
+            "task-1",
+            "--text",
+            "hello",
+            "--history-length",
+            "2",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::HttpSend(args)) = send.command else {
+            panic!("expected a2a http-send");
+        };
+        assert_eq!(args.http, "http://127.0.0.1:9/");
+        assert_eq!(args.auth.bearer_env, "VYANE_A2A_TOKEN");
+        assert_eq!(args.id, "task-1");
+        assert_eq!(args.text.as_deref(), Some("hello"));
+        assert_eq!(args.history_length, Some(2));
+        assert!(args.auth.raw_bearer.is_none());
+        assert!(!args.auth.json);
+
+        let get = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "http-get",
+            "--http",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--id",
+            "task-1",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::HttpGet(args)) = get.command else {
+            panic!("expected a2a http-get");
+        };
+        assert_eq!(args.auth.bearer_env, "VYANE_A2A_TOKEN");
+        assert_eq!(args.id, "task-1");
+        assert_eq!(args.history_length, None);
+
+        let cancel = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "http-cancel",
+            "--http",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--id",
+            "task-1",
+            "--json",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::HttpCancel(args)) = cancel.command else {
+            panic!("expected a2a http-cancel");
+        };
+        assert!(args.auth.json);
+        assert_eq!(args.id, "task-1");
+
+        let serve = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::Serve(args)) = serve.command else {
+            panic!("expected a2a serve");
+        };
+        assert_eq!(args.bind, "127.0.0.1:0");
+        assert_eq!(args.bearer_env, "VYANE_A2A_TOKEN");
+        assert_eq!(args.name, "vyane");
+        assert!(args.raw_bearer.is_none());
+
+        let local = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "send",
+            "--from",
+            "sender",
+            "recipient",
+            "body",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::Send(args)) = local.command else {
+            panic!("expected local a2a send");
+        };
+        assert_eq!(args.from, "sender");
+        assert_eq!(args.to, "recipient");
+        assert_eq!(args.body, vec!["body".to_string()]);
+        assert!(
+            Cli::try_parse_from([
+                "vyane",
+                "a2a",
+                "send",
+                "--http",
+                "http://127.0.0.1:9/",
+                "--from",
+                "sender",
+                "recipient",
+                "body",
+            ])
+            .is_err()
+        );
     }
 }

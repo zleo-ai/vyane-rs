@@ -601,6 +601,26 @@ pub fn format_mcp_http_listening_line(endpoint_url: &str) -> String {
     )
 }
 
+/// Human `vyane a2a serve` listening banner (never prints bearer tokens).
+pub fn format_a2a_http_listening_line(rpc_url: &str) -> String {
+    format!("vyane a2a HTTP listening on {}", terminal_safe(rpc_url))
+}
+
+/// Human one-line Agent Card summary. Fields are terminal-safe.
+pub fn format_a2a_http_card_line(name: &str, version: &str, url: &str) -> String {
+    format!(
+        "{} {} {}",
+        terminal_safe(name),
+        terminal_safe(version),
+        terminal_safe(url)
+    )
+}
+
+/// Human one-line HTTP A2A task result: id and state.
+pub fn format_a2a_http_task_line(id: &str, state: &str) -> String {
+    format!("{} {}", terminal_safe(id), terminal_safe(state))
+}
+
 /// Human daemon run listen banner.
 pub fn format_daemon_listening_line(addr: impl std::fmt::Display) -> String {
     format!("vyane daemon listening on {addr}")
@@ -2658,7 +2678,8 @@ mod tests {
     use vyane_harness::native::{NativeTurnStop, ToolInvocationStatus};
 
     use super::{
-        BroadcastRow, TaskRow, format_a2a_error_line, format_a2a_more_messages_line,
+        BroadcastRow, TaskRow, format_a2a_error_line, format_a2a_http_card_line,
+        format_a2a_http_listening_line, format_a2a_http_task_line, format_a2a_more_messages_line,
         format_adapter_failure_line, format_adapter_outcome_line, format_adapter_transport_line,
         format_agent_completion_projection_status_line,
         format_agent_completion_sink_observation_line,
@@ -3795,6 +3816,21 @@ mod tests {
             format_mcp_http_listening_line("http://127.0.0.1:8765/mcp"),
             "vyane mcp HTTP listening on http://127.0.0.1:8765/mcp"
         );
+        assert_eq!(
+            format_a2a_http_listening_line("http://127.0.0.1:9/"),
+            "vyane a2a HTTP listening on http://127.0.0.1:9/"
+        );
+        assert_eq!(
+            format_a2a_http_card_line("vyane", "0.1.0", "http://127.0.0.1:9/"),
+            "vyane 0.1.0 http://127.0.0.1:9/"
+        );
+        assert_eq!(
+            format_a2a_http_task_line("task-1", "submitted"),
+            "task-1 submitted"
+        );
+        let escaped = format_a2a_http_task_line("id\u{1b}[31m", "submitted\n");
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(!escaped.contains('\n'), "{escaped}");
         assert_eq!(
             format_config_error_line("missing provider"),
             "config error: missing provider"

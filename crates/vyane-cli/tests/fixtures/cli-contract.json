@@ -290,7 +290,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Use a local SQLite inbox; this is not authenticated A2A protocol transport\n\nUsage: vyane a2a [OPTIONS] <COMMAND>\n\nCommands:\n  send   Queue one local message for an agent mailbox\n  inbox  List one local agent mailbox without changing delivery state\n  read   Deliver one exact mailbox message, then acknowledge after stdout flushes\n  help   Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
+    "stdout": "Use a local SQLite inbox; this is not authenticated A2A protocol transport\n\nUsage: vyane a2a [OPTIONS] <COMMAND>\n\nCommands:\n  send         Queue one local message for an agent mailbox\n  inbox        List one local agent mailbox without changing delivery state\n  read         Deliver one exact mailbox message, then acknowledge after stdout flushes\n  discover     Read an Agent Card over authenticated HTTP\n  http-send    Submit one task over authenticated HTTP\n  http-get     Read one task over authenticated HTTP\n  http-cancel  Cancel one task over authenticated HTTP\n  serve        Serve authenticated A2A HTTP on a loopback address\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
     "stderr": ""
   },
   {
@@ -789,6 +789,61 @@
     ],
     "exit_code": 0,
     "stdout": "Deliver one exact mailbox message, then acknowledge after stdout flushes\n\nUsage: vyane a2a read [OPTIONS] <TO> <MESSAGE_ID>\n\nArguments:\n  <TO>          Recipient agent mailbox id. Required to prevent cross-mailbox reads\n  <MESSAGE_ID>  Exact message id to acknowledge\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --db <PATH>      SQLite message database; defaults to the standard Vyane data directory\n      --owner <OWNER>  Caller-selected local storage scope; not authenticated authority [default: local]\n      --json           Emit machine-readable JSON\n  -h, --help           Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-discover-help",
+    "args": [
+      "a2a",
+      "discover",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Read an Agent Card over authenticated HTTP\n\nUsage: vyane a2a discover [OPTIONS] --url <URL> --bearer-env <ENV_NAME>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --url <URL>                  A2A HTTP endpoint. The Agent Card is read from /.well-known/agent.json on this origin\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n  -h, --help                       Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-http-send-help",
+    "args": [
+      "a2a",
+      "http-send",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Submit one task over authenticated HTTP\n\nUsage: vyane a2a http-send [OPTIONS] --http <URL> --bearer-env <ENV_NAME> --id <ID>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --http <URL>                 A2A JSON-RPC endpoint URL\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n      --id <ID>                    Task id\n      --session-id <ID>            Optional conversation id sent with the task\n      --text <TEXT>                User text for the task. Stdin is read when omitted\n      --history-length <N>         How many recent messages to include in the response\n  -h, --help                       Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-http-get-help",
+    "args": [
+      "a2a",
+      "http-get",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Read one task over authenticated HTTP\n\nUsage: vyane a2a http-get [OPTIONS] --http <URL> --bearer-env <ENV_NAME> --id <ID>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --http <URL>                 A2A JSON-RPC endpoint URL\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n      --id <ID>                    Task id\n      --history-length <N>         How many recent messages to include in the response\n  -h, --help                       Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-http-cancel-help",
+    "args": [
+      "a2a",
+      "http-cancel",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Cancel one task over authenticated HTTP\n\nUsage: vyane a2a http-cancel [OPTIONS] --http <URL> --bearer-env <ENV_NAME> --id <ID>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --http <URL>                 A2A JSON-RPC endpoint URL\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n      --id <ID>                    Task id\n  -h, --help                       Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-serve-help",
+    "args": [
+      "a2a",
+      "serve",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Serve authenticated A2A HTTP on a loopback address\n\nUsage: vyane a2a serve [OPTIONS] --bind <ADDR> --bearer-env <ENV_NAME>\n\nOptions:\n      --bind <ADDR>                    Loopback bind address: `127.0.0.1:<port>` or `[::1]:<port>`. Port 0 is ephemeral\n      --config <PATH>                  Config file to load instead of the default user + project files\n      --bearer-env <ENV_NAME>          Environment variable that holds the bearer token. The token value is not a command argument\n      --name <NAME>                    Agent Card name [default: vyane]\n      --description <DESCRIPTION>      Agent Card description [default: \"Vyane loopback A2A task endpoint\"]\n      --agent-version <AGENT_VERSION>  Agent Card version token [default: 0.1.0]\n  -h, --help                           Print help\n",
     "stderr": ""
   },
   {

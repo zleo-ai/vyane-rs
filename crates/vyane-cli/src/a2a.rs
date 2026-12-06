@@ -67,9 +67,9 @@ struct ErrorOutput<'a> {
     error: &'a str,
 }
 
-pub fn run(command: A2aCommand) -> Result<ExitCode> {
-    let json = common(&command).json;
-    match run_inner(command) {
+pub async fn run(command: A2aCommand) -> Result<ExitCode> {
+    let json = json_requested(&command);
+    match run_inner(command).await {
         Ok(code) => Ok(code),
         Err(error) => {
             let message = format!("{error:#}");
@@ -93,11 +93,16 @@ pub fn run(command: A2aCommand) -> Result<ExitCode> {
     }
 }
 
-fn run_inner(command: A2aCommand) -> Result<ExitCode> {
+async fn run_inner(command: A2aCommand) -> Result<ExitCode> {
     match command {
         A2aCommand::Send(args) => send(args),
         A2aCommand::Inbox(args) => inbox(args),
         A2aCommand::Read(args) => read(args),
+        A2aCommand::Discover(args) => crate::a2a_http::discover(args).await,
+        A2aCommand::HttpSend(args) => crate::a2a_http::http_send(args).await,
+        A2aCommand::HttpGet(args) => crate::a2a_http::http_get(args).await,
+        A2aCommand::HttpCancel(args) => crate::a2a_http::http_cancel(args).await,
+        A2aCommand::Serve(args) => crate::a2a_http::serve(args).await,
     }
 }
 
@@ -276,11 +281,16 @@ fn open_store(common: &A2aCommonArgs) -> Result<(SqliteMessageStore, PathBuf)> {
     Ok((store, path))
 }
 
-fn common(command: &A2aCommand) -> &A2aCommonArgs {
+fn json_requested(command: &A2aCommand) -> bool {
     match command {
-        A2aCommand::Send(args) => &args.common,
-        A2aCommand::Inbox(args) => &args.common,
-        A2aCommand::Read(args) => &args.common,
+        A2aCommand::Send(args) => args.common.json,
+        A2aCommand::Inbox(args) => args.common.json,
+        A2aCommand::Read(args) => args.common.json,
+        A2aCommand::Discover(args) => args.auth.json,
+        A2aCommand::HttpSend(args) => args.auth.json,
+        A2aCommand::HttpGet(args) => args.auth.json,
+        A2aCommand::HttpCancel(args) => args.auth.json,
+        A2aCommand::Serve(_) => false,
     }
 }
 
@@ -360,7 +370,7 @@ fn message_view(message: &MessageRecord, delivery: &DeliveryRecord) -> MessageVi
     }
 }
 
-fn print_json(value: &impl Serialize) -> Result<()> {
+pub(crate) fn print_json(value: &impl Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     write_json(&mut stdout, value)
