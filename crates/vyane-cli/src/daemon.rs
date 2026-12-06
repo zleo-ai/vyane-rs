@@ -1429,8 +1429,20 @@ pub(crate) fn tick_due_schedules_for(
     now: DateTime<Utc>,
     limit: usize,
 ) -> vyane_task::Result<ScheduleTick> {
+    let due = store.due_schedules(owner, now, limit)?;
+    trigger_due_snapshot(store, owner, due, now)
+}
+
+/// Trigger each schedule of a due list read earlier, skipping any that another
+/// scheduler advanced (or that filled up) since that read.
+fn trigger_due_snapshot(
+    store: &vyane_task::SqliteDispatchStore,
+    owner: &str,
+    due: Vec<vyane_task::ScheduleRecord>,
+    now: DateTime<Utc>,
+) -> vyane_task::Result<ScheduleTick> {
     let mut tick = ScheduleTick::default();
-    for schedule in store.due_schedules(owner, now, limit)? {
+    for schedule in due {
         match store.mark_triggered(owner, &schedule.id, schedule.revision, now) {
             Ok(record) => tick.triggered.push(record),
             Err(
@@ -1552,7 +1564,7 @@ mod schedule_tick_tests {
 
     #[test]
     fn competing_ticks_trigger_each_slot_once() {
-        let (dir, store) = store();
+        let (_dir, store) = store();
         store
             .create_schedule(
                 LOCAL_TASK_OWNER,
@@ -1560,19 +1572,15 @@ mod schedule_tick_tests {
                 at(0),
             )
             .unwrap();
-        let path = dir.path().join("dispatch.db");
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let path = path.clone();
-                std::thread::spawn(move || {
-                    let store = SqliteDispatchStore::open(path).unwrap();
-                    tick_due_schedules(&store, at(5)).unwrap()
-                })
-            })
-            .collect();
-        let ticks: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let triggered: usize = ticks.iter().map(|tick| tick.triggered.len()).sum();
-        assert_eq!(triggered, 1);
+        // Two schedulers read the same due list before either writes.
+        let first_read = store.due_schedules(LOCAL_TASK_OWNER, at(5), 10).unwrap();
+        let second_read = store.due_schedules(LOCAL_TASK_OWNER, at(5), 10).unwrap();
+        let first = trigger_due_snapshot(&store, LOCAL_TASK_OWNER, first_read, at(5)).unwrap();
+        let second = trigger_due_snapshot(&store, LOCAL_TASK_OWNER, second_read, at(5)).unwrap();
+        assert_eq!(first.triggered.len(), 1);
+        assert!(first.skipped.is_empty());
+        assert!(second.triggered.is_empty());
+        assert_eq!(second.skipped, ["race"]);
         let record = store
             .get_schedule(LOCAL_TASK_OWNER, "race")
             .unwrap()
