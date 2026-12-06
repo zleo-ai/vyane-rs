@@ -9,6 +9,8 @@
 //! spawns no processes. It also provides the standalone [`caller_exclusion`]
 //! library, which is not yet wired into `vyane-router`, `vyane-service`, or
 //! the CLI. It also loads a caller-supplied declarative rules manifest.
+//! The standalone [`secret_broker`] keeps single-use secret bytes in process
+//! memory, wipes them on release, and never writes those bytes to disk or logs.
 //! See `docs/plan/WP-01.md` for the work-package plan.
 
 pub mod caller_exclusion;
@@ -20,6 +22,7 @@ pub mod profile_activation;
 pub mod profile_writer;
 mod resolve;
 pub mod rules_manifest;
+pub mod secret_broker;
 mod secrets;
 pub mod security;
 
@@ -57,6 +60,11 @@ pub use resolve::ResolvedConfig;
 pub use rules_manifest::{
     CacheStability, Layer, ResolvedRules, ResolvedSection, RuleFragment, RulesLoad, RulesManifest,
     RulesManifestError, SCHEMA_VERSION, SECTION_SEPARATOR, SelectQuery, load, load_optional,
+};
+pub use secret_broker::{
+    BrokerAudit, BrokerError, BrokerState, CallerId, ConsumedSecret, MAX_BROKER_CAPACITY,
+    MAX_BROKER_TTL, MAX_CALLER_LEN, MAX_SCOPE_LEN, MAX_SECRET_LEN, ManualBrokerClock, RequestId,
+    SecretBroker, SecretMaterial, SecretScope, SecretTicket,
 };
 pub use secrets::{env_lookup_with_secrets, load_secrets_file};
 pub use security::{
