@@ -481,7 +481,7 @@ pub fn normalize_posix(raw: &str, what: &str) -> Result<String, SandboxPolicyErr
 mod tests {
     use super::*;
 
-    const HOME: &str = "/home/sample";
+    const HOME: &str = "/home/alice";
 
     fn policy(workspace: &str) -> LandlockPolicy {
         LandlockPolicy::new(workspace, 4).home_dir(HOME)
@@ -515,8 +515,8 @@ mod tests {
         assert_eq!(ruleset.access_at("/srv/work/src/main.rs"), READ_ACCESS);
         assert_eq!(ruleset.access_at("/usr/bin/env"), READ_ACCESS);
         assert_eq!(ruleset.access_at("/var/lib/secret"), 0);
-        assert_eq!(ruleset.access_at("/home/sample/.ssh/id_ed25519"), 0);
-        assert!(ruleset.protected.contains(&"/home/sample/.aws".to_string()));
+        assert_eq!(ruleset.access_at("/home/alice/.ssh/id_ed25519"), 0);
+        assert!(ruleset.protected.contains(&"/home/alice/.aws".to_string()));
     }
 
     #[test]
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn protected_paths_cannot_be_carved_out_of_granted_roots() {
         for (builder, needle) in [
-            (policy("/home/sample"), "lies under granted root"),
+            (policy("/home/alice"), "lies under granted root"),
             (
                 policy("/srv/work").read_root("/home"),
                 "lies under granted root",
@@ -581,7 +581,7 @@ mod tests {
                 policy("/srv/work").read_root("/"),
                 "lies under granted root",
             ),
-            (policy("/home/sample/.ssh/keys"), "inside protected path"),
+            (policy("/home/alice/.ssh/keys"), "inside protected path"),
             (
                 policy("/srv/work").protect("/srv/work/.git"),
                 "lies under granted root",

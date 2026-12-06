@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn sensitive_paths_cover_standard_credential_locations() {
-        let home = Path::new("/home/sample");
+        let home = Path::new("/home/alice");
         let paths = sensitive_paths_under(home);
         assert!(paths.contains(&home.join(".ssh")));
         assert!(paths.contains(&home.join(".aws")));
