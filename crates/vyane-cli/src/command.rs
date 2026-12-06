@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +28,7 @@ use vyane_workflow::{
 use crate::app::{LoadedConfig, Runtime, StoragePaths, load_config};
 use crate::cli::{
     BroadcastArgs, CheckArgs, Cli, Command, DaemonCommand, DispatchArgs, FeedbackCommand,
-    FeedbackListArgs, FeedbackRateArgs, HistoryArgs, ReviewArgs, RouteArgs, ServeArgs,
+    FeedbackListArgs, FeedbackRateArgs, HistoryArgs, McpArgs, ReviewArgs, RouteArgs, ServeArgs,
     SessionCommand, SessionInspectArgs, SessionResetNativeArgs, SessionsArgs, TaskCancelArgs,
     TaskCommand, TaskListArgs, TaskStatusArgs, WorkerArgs, WorkflowCancelArgs, WorkflowCommand,
     WorkflowPlanArgs, WorkflowReplayArgs, WorkflowResumeArgs, WorkflowRunArgs, WorkflowStatusArgs,
@@ -108,7 +109,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Acp(args) => crate::acp::run(args.stub).await,
         Command::Waiting(args) => crate::waiting::run(args),
         Command::Liveness { json, command } => crate::liveness::run(json, command),
-        Command::Mcp => run_mcp(cli.config).await,
+        Command::Mcp(args) => run_mcp(cli.config, args).await,
         Command::McpSmoke(args) => crate::mcp_smoke::run(args).await,
         Command::Worker(args) => run_worker(cli.config, args).await,
     }
@@ -122,22 +123,197 @@ async fn run_task(command: TaskCommand) -> Result<ExitCode> {
     }
 }
 
+const RULES_MANIFEST_ENV: &str = "VYANE_RULES_MANIFEST";
+const DEFAULT_RULES_TARGET: &str = "default";
+
+fn resolve_rules_manifest_request(
+    cli_manifest: Option<&Path>,
+    env_manifest: Option<OsString>,
+    cli_target: Option<&str>,
+) -> Result<Option<(PathBuf, Option<String>)>> {
+    let manifest_path = match cli_manifest {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                bail!("--rules-manifest must not be empty");
+            }
+            Some(path.to_path_buf())
+        }
+        None => env_manifest
+            .filter(|raw| !raw.is_empty())
+            .map(PathBuf::from),
+    };
+    let explicit_target = match cli_target {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--rules-target must not be empty");
+            }
+            if manifest_path.is_none() {
+                bail!("--rules-target requires --rules-manifest or {RULES_MANIFEST_ENV}");
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    Ok(manifest_path.map(|path| (path, explicit_target)))
+}
+
+fn precheck_rules_manifest(request: Option<&(PathBuf, Option<String>)>) -> Result<()> {
+    if let Some((manifest_path, _)) = request {
+        let _ = vyane_config::load(manifest_path).context("load rules manifest")?;
+    }
+    Ok(())
+}
+
+fn validate_env_var_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 256
+        || name
+            .bytes()
+            .any(|byte| !matches!(byte, 0x21..=0x7e) || byte == b'=')
+    {
+        bail!("invalid --bearer-env variable name");
+    }
+    Ok(())
+}
+
+fn build_mcp_http_config_with<F>(
+    raw_addr: &str,
+    bearer_env: Option<&str>,
+    http_path: Option<&str>,
+    env_lookup: F,
+) -> Result<vyane_mcp::McpHttpServerConfig>
+where
+    F: Fn(&str) -> std::result::Result<String, std::env::VarError>,
+{
+    let addr: SocketAddr = raw_addr.parse().context(
+        "invalid --http address; expected loopback socket address like 127.0.0.1:8765 or [::1]:8765",
+    )?;
+    let mut config =
+        vyane_mcp::McpHttpServerConfig::new(addr).map_err(|error| anyhow!("{error}"))?;
+    if let Some(path) = http_path {
+        config = config.with_path(path).map_err(|error| anyhow!("{error}"))?;
+    }
+    if let Some(env_name) = bearer_env {
+        validate_env_var_name(env_name)?;
+        let token = match env_lookup(env_name) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => {
+                bail!("MCP HTTP bearer token environment variable `{env_name}` is not set");
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("MCP HTTP bearer token environment variable `{env_name}` is not valid UTF-8");
+            }
+        };
+        let result = config.with_bearer_token(&token);
+        drop(token);
+        config = result.map_err(|error| anyhow!("{error}"))?;
+    }
+    Ok(config)
+}
+
 async fn run_serve(config_path: Option<PathBuf>, args: ServeArgs) -> Result<ExitCode> {
     let addr: SocketAddr = args.addr.parse().context("invalid --addr")?;
     if !addr.ip().is_loopback() {
         eprintln!("{}", crate::output::format_serve_loopback_only_line());
         return Ok(ExitCode::from(2));
     }
-    let service = VyaneService::load(config_path.as_deref())?;
+    let rules_request = match resolve_rules_manifest_request(
+        args.rules_manifest.as_deref(),
+        std::env::var_os(RULES_MANIFEST_ENV),
+        args.rules_target.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::output::format_config_error_line(&format!("{error:#}"))
+            );
+            return Ok(ExitCode::from(2));
+        }
+    };
+    if let Err(error) = precheck_rules_manifest(rules_request.as_ref()) {
+        eprintln!(
+            "{}",
+            crate::output::format_config_error_line(&format!("{error:#}"))
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let mut service = VyaneService::load(config_path.as_deref())?;
+    if let Some((manifest_path, explicit_target)) = rules_request {
+        let rules_target = explicit_target.as_deref().unwrap_or(DEFAULT_RULES_TARGET);
+        let rules_config = vyane_service::ServiceRulesConfig::new(&manifest_path, rules_target);
+        service = match service.with_rules_manifest(&rules_config) {
+            Ok(service) => service,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    crate::output::format_config_error_line(&format!("{error:#}"))
+                );
+                return Ok(ExitCode::from(2));
+            }
+        };
+    }
     eprintln!("{}", crate::output::format_serve_starting_line(addr));
     crate::api::run_server(service, addr).await?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// Run the MCP server over stdio. The server speaks JSON-RPC on stdin/stdout,
-/// so any client output (status lines, errors) belongs on stderr to keep the
-/// transport stream clean.
-async fn run_mcp(config_path: Option<PathBuf>) -> Result<ExitCode> {
+/// Run the MCP server over stdio (default) or an opt-in loopback HTTP listener.
+/// In stdio mode the server speaks JSON-RPC on stdin/stdout, so any status or
+/// error output belongs on stderr.
+async fn run_mcp(config_path: Option<PathBuf>, args: McpArgs) -> Result<ExitCode> {
+    if let Some(raw_addr) = args.http.as_deref() {
+        let http_config = match build_mcp_http_config_with(
+            raw_addr,
+            args.bearer_env.as_deref(),
+            args.http_path.as_deref(),
+            |name| std::env::var(name),
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    crate::output::format_config_error_line(&format!("{error:#}"))
+                );
+                return Ok(ExitCode::from(2));
+            }
+        };
+        let service = VyaneService::load(config_path.as_deref())?;
+        let execution_cwd = canonical_workflow_submission_cwd()?;
+        let workflow_control = Arc::new(crate::mcp_workflow::AuthenticatedWorkflowControl::new(
+            execution_cwd,
+        ));
+        let server = vyane_mcp::McpHttpServer::bind(
+            vyane_mcp::VyaneMcpServer::with_workflow_control(service, workflow_control),
+            http_config,
+        )
+        .await?;
+        let shutdown = CancellationToken::new();
+        let shutdown_signal = crate::supervisor::PreparedShutdownSignal::install();
+        let shutdown_trigger = shutdown.clone();
+        tokio::spawn(async move {
+            match shutdown_signal {
+                Ok(signal) => {
+                    signal.wait().await;
+                    shutdown_trigger.cancel();
+                }
+                Err(_) => {
+                    tracing::error!(
+                        error = "install_failed",
+                        "failed to install MCP HTTP shutdown handlers"
+                    );
+                }
+            }
+        });
+        eprintln!(
+            "{}",
+            crate::output::format_mcp_http_listening_line(&server.endpoint_url())
+        );
+        server.serve(shutdown).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let service = VyaneService::load(config_path.as_deref())?;
     let execution_cwd = canonical_workflow_submission_cwd()?;
     let workflow_control = Arc::new(crate::mcp_workflow::AuthenticatedWorkflowControl::new(
@@ -479,6 +655,17 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
     if let Some(code) = explicit_harness_flag_rejection(&args) {
         return Ok(code);
     }
+    let rules_request = match resolve_rules_manifest_request(
+        args.rules_manifest.as_deref(),
+        std::env::var_os(RULES_MANIFEST_ENV),
+        args.rules_target.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            return Ok(ExitCode::from(2));
+        }
+    };
     // Input-phase failures exit 2 (mirroring `check`), so wrappers can tell
     // "fix your invocation/config" apart from "the run failed" (exit 1). This
     // validation runs FIRST — before `--detach` spawns anything — so bad input
@@ -486,50 +673,84 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
     // target resolution AND the full TaskSpec (crucially, `--label` parsing:
     // `--label bad` with no `=` is rejected here, in the parent, not deferred
     // into a worker that would otherwise briefly exist as a task dir).
-    let phase = load_config(config_path.as_deref()).and_then(|loaded| {
-        // Build once so auto-routing sees the exact labels/task that the kernel
-        // will record. Explicit selectors pass through the same plan boundary.
-        let mut task = vyane_service::build_task_spec(
-            args.task.clone(),
-            args.workdir.clone(),
-            args.sandbox.into(),
-            args.system.clone(),
-            args.timeout,
-            args.label.clone(),
-        )?;
-        vyane_service::validate_user_routing_labels(&task.labels)?;
-        if args.no_frontier {
-            // Command-line policy wins over both accepted label spellings. In
-            // particular, `--label allow_frontier=true --no-frontier` must not
-            // let the generic alias shadow the canonical false value.
-            task.labels.remove("allow_frontier");
-            task.labels
-                .insert("routing.allow_frontier".into(), "false".into());
-        }
-        if let Some(session) = args.session.as_ref() {
-            task.session = Some(SessionRef::try_new(session.clone())?);
-        }
-        task.native_resume = args.resume.clone();
-        let plan = vyane_service::plan_dispatch_with(
-            &loaded,
-            &args.target,
-            &mut task,
-            args.quota_snapshot.as_deref(),
-        )?;
-        vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
-        if explicit_harness_failover_rejected(&args, &plan.chain) {
-            bail!(
-                "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
-            );
-        }
-        Ok((loaded, plan, task))
-    });
-    let (loaded, plan, task) = match phase {
+    let phase = precheck_rules_manifest(rules_request.as_ref())
+        .and_then(|()| load_config(config_path.as_deref()))
+        .and_then(|loaded| {
+            // Build once so auto-routing sees the exact labels/task that the kernel
+            // will record. Explicit selectors pass through the same plan boundary.
+            let mut task = vyane_service::build_task_spec(
+                args.task.clone(),
+                args.workdir.clone(),
+                args.sandbox.into(),
+                args.system.clone(),
+                args.timeout,
+                args.label.clone(),
+            )?;
+            vyane_service::validate_user_routing_labels(&task.labels)?;
+            if args.no_frontier {
+                // Command-line policy wins over both accepted label spellings. In
+                // particular, `--label allow_frontier=true --no-frontier` must not
+                // let the generic alias shadow the canonical false value.
+                task.labels.remove("allow_frontier");
+                task.labels
+                    .insert("routing.allow_frontier".into(), "false".into());
+            }
+            if let Some(session) = args.session.as_ref() {
+                task.session = Some(SessionRef::try_new(session.clone())?);
+            }
+            task.native_resume = args.resume.clone();
+            let plan = vyane_service::plan_dispatch_with(
+                &loaded,
+                &args.target,
+                &mut task,
+                args.quota_snapshot.as_deref(),
+            )?;
+            vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
+            if explicit_harness_failover_rejected(&args, &plan.chain) {
+                bail!(
+                    "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
+                );
+            }
+            Ok((loaded, plan, task))
+        });
+    let (loaded, plan, mut task) = match phase {
         Ok(value) => value,
         Err(error) => {
             report_input_error(args.events.is_some(), &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
+    };
+
+    let existing_runtime = if let Some((manifest_path, explicit_target)) = rules_request {
+        let rules_target = explicit_target.as_deref().unwrap_or(plan.selector.as_str());
+        let rules_config = vyane_service::ServiceRulesConfig::new(&manifest_path, rules_target);
+        let applied = VyaneService::from_loaded(loaded.clone())
+            .and_then(|service| service.with_rules_manifest(&rules_config))
+            .and_then(|service| {
+                let ruled = service.task_from_dispatch(vyane_service::DispatchParams {
+                    task: task.prompt.clone(),
+                    target: plan.selector.clone(),
+                    workdir: task.workdir.clone(),
+                    sandbox: task.sandbox,
+                    session: None,
+                    system: task.system.clone(),
+                    timeout_secs: task.timeout.map(|duration| duration.as_secs()),
+                    labels: Vec::new(),
+                })?;
+                Ok((service.runtime().clone(), ruled.system))
+            });
+        match applied {
+            Ok((runtime, ruled_system)) => {
+                task.system = ruled_system;
+                Some(runtime)
+            }
+            Err(error) => {
+                report_input_error(args.events.is_some(), &format!("{error:#}"));
+                return Ok(ExitCode::from(2));
+            }
+        }
+    } else {
+        None
     };
 
     // Detached path: freeze the request and hand it to a re-exec'd worker, then
@@ -541,7 +762,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         // task row or worker process exists. The worker independently repeats
         // admission and compares this serializable snapshot.
         let prepared: Result<vyane_kernel::PreparedDispatch> = async {
-            let runtime = Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?;
+            let runtime = match existing_runtime {
+                Some(runtime) => runtime,
+                None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
+            };
             let prepared = runtime.dispatcher.prepare(&task, plan.chain.clone())?;
             runtime
                 .dispatcher
@@ -567,6 +791,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
             .collect::<Result<Vec<_>>>()?;
         let mut frozen = args;
         frozen.target = plan.selector;
+        frozen.system = task.system.clone();
         frozen.label = task
             .labels
             .iter()
@@ -576,7 +801,8 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
     }
 
     let mode = DispatchOutputMode::from_args(&args);
-    let result = run_foreground_dispatch(loaded, plan.chain, task, &args, mode).await;
+    let result =
+        run_foreground_dispatch(loaded, existing_runtime, plan.chain, task, &args, mode).await;
     if mode == DispatchOutputMode::Events
         && let Err(error) = &result
     {
@@ -589,6 +815,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
 
 async fn run_foreground_dispatch(
     loaded: LoadedConfig,
+    existing_runtime: Option<Runtime>,
     chain: Vec<BoundTarget>,
     task: TaskSpec,
     args: &DispatchArgs,
@@ -596,7 +823,10 @@ async fn run_foreground_dispatch(
 ) -> Result<ExitCode> {
     // Events mode streams whenever the target can, without needing --stream.
     let want_stream = args.stream || mode == DispatchOutputMode::Events;
-    let runtime = Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?;
+    let runtime = match existing_runtime {
+        Some(runtime) => runtime,
+        None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
+    };
     let explicit = args
         .allow_explicit_harness
         .then(|| explicit_harness_dispatcher(loaded.config, &runtime));
@@ -2661,15 +2891,31 @@ fn worker_cancellation_token() -> Result<CancellationToken> {
 }
 
 async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Result<ExitCode> {
-    // Same config-phase exit-code contract as `run_dispatch`.
-    let phase = load_config(config_path.as_deref()).and_then(|loaded| {
-        let targets = split_targets(&args.targets)?;
-        let mut chains = Vec::with_capacity(targets.len());
-        for target in &targets {
-            chains.push(resolve_target_chain(&loaded, target)?);
+    let rules_request = match resolve_rules_manifest_request(
+        args.rules_manifest.as_deref(),
+        std::env::var_os(RULES_MANIFEST_ENV),
+        args.rules_target.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::output::format_config_error_line(&format!("{error:#}"))
+            );
+            return Ok(ExitCode::from(2));
         }
-        Ok((loaded, targets, chains))
-    });
+    };
+    // Same config-phase exit-code contract as `run_dispatch`.
+    let phase = precheck_rules_manifest(rules_request.as_ref())
+        .and_then(|()| load_config(config_path.as_deref()))
+        .and_then(|loaded| {
+            let targets = split_targets(&args.targets)?;
+            let mut chains = Vec::with_capacity(targets.len());
+            for target in &targets {
+                chains.push(resolve_target_chain(&loaded, target)?);
+            }
+            Ok((loaded, targets, chains))
+        });
     let (loaded, targets, chains) = match phase {
         Ok(value) => value,
         Err(error) => {
@@ -2681,9 +2927,42 @@ async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Res
         }
     };
     let json = args.json;
-    let task = task_from_broadcast(args)?;
+    let mut task = task_from_broadcast(args)?;
     vyane_service::validate_user_routing_labels(&task.labels)?;
-    let runtime = Runtime::new(loaded.config, StoragePaths::resolve()?)?;
+    let runtime = if let Some((manifest_path, explicit_target)) = rules_request {
+        let rules_target = explicit_target.as_deref().unwrap_or(DEFAULT_RULES_TARGET);
+        let rules_config = vyane_service::ServiceRulesConfig::new(&manifest_path, rules_target);
+        let applied = VyaneService::from_loaded(loaded)
+            .and_then(|service| service.with_rules_manifest(&rules_config))
+            .and_then(|service| {
+                let ruled = service.task_from_dispatch(vyane_service::DispatchParams {
+                    task: task.prompt.clone(),
+                    target: rules_target.to_owned(),
+                    workdir: task.workdir.clone(),
+                    sandbox: task.sandbox,
+                    session: None,
+                    system: task.system.clone(),
+                    timeout_secs: task.timeout.map(|duration| duration.as_secs()),
+                    labels: Vec::new(),
+                })?;
+                Ok((service.runtime().clone(), ruled.system))
+            });
+        match applied {
+            Ok((runtime, ruled_system)) => {
+                task.system = ruled_system;
+                runtime
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    crate::output::format_config_error_line(&format!("{error:#}"))
+                );
+                return Ok(ExitCode::from(2));
+            }
+        }
+    } else {
+        Runtime::new(loaded.config, StoragePaths::resolve()?)?
+    };
     let cancel = cancellation_token();
     let results = runtime.dispatcher.broadcast(&task, chains, cancel).await;
 
@@ -4263,11 +4542,108 @@ mod tests {
             Some(missing_config),
             ServeArgs {
                 addr: "0.0.0.0:0".into(),
+                rules_manifest: None,
+                rules_target: None,
             },
         )
         .await
         .unwrap();
         assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
+    fn mcp_http_config_enforces_loopback_and_safe_bearer_env() {
+        let ok = build_mcp_http_config_with("127.0.0.1:0", None, None, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .unwrap();
+        assert_eq!(ok.path(), "/mcp");
+        assert!(!ok.has_bearer_token());
+
+        let with_bearer = build_mcp_http_config_with(
+            "[::1]:8765",
+            Some("VYANE_TEST_TOKEN"),
+            Some("/custom-mcp"),
+            |name| {
+                assert_eq!(name, "VYANE_TEST_TOKEN");
+                Ok("secret-token-value-123".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(with_bearer.path(), "/custom-mcp");
+        assert!(with_bearer.has_bearer_token());
+        assert!(!format!("{with_bearer:?}").contains("secret-token-value-123"));
+
+        for bad_addr in [
+            "0.0.0.0:8765",
+            "192.0.2.1:8765",
+            "127.0.0.2:8765",
+            "not-an-addr",
+        ] {
+            assert!(
+                build_mcp_http_config_with(bad_addr, None, None, |_| {
+                    Err(std::env::VarError::NotPresent)
+                })
+                .is_err(),
+                "{bad_addr} must fail closed"
+            );
+        }
+
+        let missing = build_mcp_http_config_with("127.0.0.1:0", Some("MISSING_ENV"), None, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .unwrap_err();
+        assert!(format!("{missing:#}").contains("MISSING_ENV"));
+
+        let bad_name =
+            build_mcp_http_config_with("127.0.0.1:0", Some("RAW=secret-value"), None, |_| {
+                Ok("unused".to_owned())
+            })
+            .unwrap_err();
+        assert!(!format!("{bad_name:#}").contains("secret-value"));
+
+        let bad_token =
+            build_mcp_http_config_with("127.0.0.1:0", Some("BAD_TOKEN_ENV"), None, |_| {
+                Ok("token with space".to_owned())
+            })
+            .unwrap_err();
+        assert!(!format!("{bad_token:#}").contains("token with space"));
+    }
+
+    #[test]
+    fn rules_manifest_request_prefers_cli_and_ignores_empty_env() {
+        assert_eq!(
+            resolve_rules_manifest_request(None, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_rules_manifest_request(None, Some(OsString::from("")), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_rules_manifest_request(
+                None,
+                Some(OsString::from("env-rules.yaml")),
+                Some(" worker "),
+            )
+            .unwrap(),
+            Some((PathBuf::from("env-rules.yaml"), Some("worker".to_owned())))
+        );
+        assert_eq!(
+            resolve_rules_manifest_request(
+                Some(Path::new("cli-rules.yaml")),
+                Some(OsString::from("env-rules.yaml")),
+                None,
+            )
+            .unwrap(),
+            Some((PathBuf::from("cli-rules.yaml"), None))
+        );
+        assert!(resolve_rules_manifest_request(Some(Path::new("")), None, None).is_err());
+        assert!(resolve_rules_manifest_request(None, None, Some("worker")).is_err());
+        assert!(
+            resolve_rules_manifest_request(Some(Path::new("rules.yaml")), None, Some("   "))
+                .is_err()
+        );
     }
 
     #[test]
