@@ -12,10 +12,16 @@
 //! (`accept` or `decline`), which is the app-server reply shape.
 //!
 //! Text copied out of an inbound frame is masked and then cut on a UTF-8
-//! character boundary. A malformed frame, an unknown method, an overlong line
-//! or payload, or a repeated or missing id fails closed and poisons the
-//! session. Later reads and writes on that session return the same error.
-//! Outbound validation failures leave the session usable.
+//! character boundary. A malformed frame, an unknown request method, an
+//! overlong line or payload, or a repeated or missing id fails closed and
+//! poisons the session. Later reads and writes on that session return the
+//! same error. Outbound validation failures leave the session usable.
+//!
+//! A notification (a method frame without an id) whose method is well formed
+//! but not one this codec models decodes to [`ServerNotice::Unknown`] instead
+//! of failing, so a newer server can add auxiliary notifications without
+//! ending a live session. Only the masked, capped method name is kept; the
+//! params are bounded like any other frame and then dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -42,6 +48,7 @@ pub const MAX_PLAN_STEP_BYTES: usize = 512;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_LABEL_BYTES: usize = 128;
+const MAX_METHOD_BYTES: usize = 128;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_TOKEN_BYTES: usize = 128;
 const MAX_PENDING: usize = 64;
@@ -380,6 +387,11 @@ pub enum ServerNotice {
         will_retry: bool,
     },
     Item(ItemEvent),
+    /// Notification whose method this codec does not model. The method is
+    /// masked and capped; the params are not kept.
+    Unknown {
+        method: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,7 +735,26 @@ impl CodexAppServerSession {
             }
             return self.notification(method, message);
         }
-        Err(CodexAppServerError::UnknownMethod)
+        if has_id {
+            return Err(CodexAppServerError::UnknownMethod);
+        }
+        self.unknown_notification(method)
+    }
+
+    fn unknown_notification(&mut self, method: &str) -> Result<DecodedFrame, CodexAppServerError> {
+        if self.phase != Phase::Ready {
+            return Err(CodexAppServerError::InvalidState);
+        }
+        if method.is_empty()
+            || method
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(CodexAppServerError::InvalidFrame);
+        }
+        Ok(DecodedFrame::Notice(ServerNotice::Unknown {
+            method: bounded_text(method, MAX_METHOD_BYTES)?,
+        }))
     }
 
     fn interpret_response(
