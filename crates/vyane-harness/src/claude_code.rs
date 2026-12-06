@@ -343,39 +343,20 @@ fn json_summary(value: &serde_json::Value) -> String {
 ///
 /// Tool-use blocks are nested inside an `assistant.message.content` array in
 /// the real CLI schema. A top-level `tool_use` arm is retained for older or
-/// relay-specific emitters.
+/// relay-specific emitters. Thinking and tool-result blocks on those same
+/// objects become [`HarnessStreamEvent::ReasoningDelta`] and
+/// [`HarnessStreamEvent::ToolResult`]. Empty thinking text and an empty
+/// tool-result summary are dropped. Text deltas and tool-use events keep
+/// their previous shape. A `user` message contributes tool results only, so
+/// the prompt text is not reported as an answer delta.
 fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
     let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
     };
 
     match event.get("type").and_then(serde_json::Value::as_str) {
-        Some("assistant") => event
-            .pointer("/message/content")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(
-                |block| match block.get("type").and_then(serde_json::Value::as_str) {
-                    Some("text") => block
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|text| !text.is_empty())
-                        .map(|text| HarnessStreamEvent::Delta(text.to_string())),
-                    Some("tool_use") => Some(HarnessStreamEvent::ToolUse {
-                        name: block
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        summary: json_summary(
-                            block.get("input").unwrap_or(&serde_json::Value::Null),
-                        ),
-                    }),
-                    _ => None,
-                },
-            )
-            .collect(),
+        Some("assistant") => content_events(event.pointer("/message/content"), true),
+        Some("user") => content_events(event.pointer("/message/content"), false),
         Some("tool_use") => vec![HarnessStreamEvent::ToolUse {
             name: event
                 .get("name")
@@ -384,7 +365,43 @@ fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
                 .to_string(),
             summary: json_summary(event.get("input").unwrap_or(&serde_json::Value::Null)),
         }],
+        Some("tool_result") => crate::agent_stream::tool_result_event(&event, None)
+            .into_iter()
+            .collect(),
+        Some("thinking") | Some("reasoning") => crate::agent_stream::reasoning_delta(&event)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn content_events(content: Option<&serde_json::Value>, assistant: bool) -> Vec<HarnessStreamEvent> {
+    content
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|block| content_block(block, assistant))
+        .collect()
+}
+
+fn content_block(block: &serde_json::Value, assistant: bool) -> Option<HarnessStreamEvent> {
+    match block.get("type").and_then(serde_json::Value::as_str) {
+        Some("text") if assistant => block
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| HarnessStreamEvent::Delta(text.to_string())),
+        Some("tool_use") if assistant => Some(HarnessStreamEvent::ToolUse {
+            name: block
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            summary: json_summary(block.get("input").unwrap_or(&serde_json::Value::Null)),
+        }),
+        Some("thinking") | Some("reasoning") => crate::agent_stream::reasoning_delta(block),
+        Some("tool_result") => crate::agent_stream::tool_result_event(block, None),
+        _ => None,
     }
 }
 
@@ -781,6 +798,78 @@ mod tests {
                 if name == "Read" && summary == r#"{"path":"src/lib.rs"}"#
         ));
         assert!(matches!(&events[2], HarnessStreamEvent::Delta(text) if text == "done"));
+    }
+
+    #[test]
+    fn stream_line_emits_thinking_and_drops_empty_blocks() {
+        let line = r#"{
+            "type":"assistant",
+            "message":{"content":[
+                {"type":"thinking","thinking":"","signature":"hidden-signature"},
+                {"type":"thinking","thinking":"look first","signature":"hidden-signature"},
+                {"type":"text","text":"working"},
+                {"type":"tool_use","name":"Read","input":{"path":"src/lib.rs"}},
+                {"type":"tool_result","content":"","is_error":false},
+                {"type":"text","text":"done"}
+            ]}
+        }"#;
+        let events = parse_stream_line(line);
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(
+            matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "look first")
+        );
+        assert!(matches!(&events[1], HarnessStreamEvent::Delta(text) if text == "working"));
+        assert!(matches!(
+            &events[2],
+            HarnessStreamEvent::ToolUse { name, summary }
+                if name == "Read" && summary == r#"{"path":"src/lib.rs"}"#
+        ));
+        assert!(matches!(&events[3], HarnessStreamEvent::Delta(text) if text == "done"));
+        assert!(
+            !format!("{events:?}").contains("hidden-signature"),
+            "thinking signature must not be copied into events"
+        );
+    }
+
+    #[test]
+    fn stream_line_bounds_user_tool_results_and_ignores_user_text() {
+        let long = "x".repeat(500);
+        let line = format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"the prompt"}},{{"type":"tool_result","name":"Read","content":"{long}\nmore","is_error":true}}]}}}}"#
+        );
+        let events = parse_stream_line(&line);
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            HarnessStreamEvent::ToolResult {
+                name,
+                summary,
+                is_error,
+            } => {
+                assert_eq!(name, "Read");
+                assert!(*is_error);
+                assert_eq!(summary.chars().count(), 203);
+                assert!(summary.ends_with("..."));
+                assert!(!summary.contains('\n'));
+                assert!(!summary.contains("more"));
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert!(
+            parse_stream_line(
+                r#"{"type":"user","message":{"content":[{"type":"text","text":"the prompt"}]}}"#
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_stream_line(r#"{"type":"tool_result","content":"   ","is_error":false}"#)
+                .is_empty()
+        );
+        let top = parse_stream_line(
+            r#"{"type":"thinking","thinking":"top level","signature":"hidden-signature"}"#,
+        );
+        assert!(
+            matches!(&top[..], [HarnessStreamEvent::ReasoningDelta(text)] if text == "top level")
+        );
     }
 
     #[test]

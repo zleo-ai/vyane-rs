@@ -305,6 +305,18 @@ fn tool_event(name: &str, summary: Option<&serde_json::Value>) -> HarnessStreamE
     }
 }
 
+fn finish_tool(
+    start: HarnessStreamEvent,
+    item: &serde_json::Value,
+    name: &str,
+) -> Vec<HarnessStreamEvent> {
+    let mut events = vec![start];
+    if let Some(result) = crate::agent_stream::tool_result_event(item, Some(name)) {
+        events.push(result);
+    }
+    events
+}
+
 fn codex_item_events(item: &serde_json::Value) -> Vec<HarnessStreamEvent> {
     match item.get("type").and_then(serde_json::Value::as_str) {
         Some("agent_message") => item
@@ -313,31 +325,66 @@ fn codex_item_events(item: &serde_json::Value) -> Vec<HarnessStreamEvent> {
             .filter(|text| !text.is_empty())
             .map(|text| vec![HarnessStreamEvent::Delta(text.to_string())])
             .unwrap_or_default(),
-        Some("command_execution") => vec![tool_event("command_execution", item.get("command"))],
-        Some("file_change") => vec![tool_event("file_change", item.get("changes"))],
+        Some("reasoning") | Some("thinking") => crate::agent_stream::reasoning_delta(item)
+            .into_iter()
+            .collect(),
+        Some("tool_result") => crate::agent_stream::tool_result_event(item, None)
+            .into_iter()
+            .collect(),
+        Some("command_execution") => finish_tool(
+            tool_event("command_execution", item.get("command")),
+            item,
+            "command_execution",
+        ),
+        Some("file_change") => finish_tool(
+            tool_event("file_change", item.get("changes")),
+            item,
+            "file_change",
+        ),
         Some("mcp_tool_call") => {
             let name = item
                 .get("tool")
                 .or_else(|| item.get("name"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("mcp_tool_call");
-            vec![tool_event(
+            finish_tool(
+                tool_event(name, item.get("arguments").or_else(|| item.get("input"))),
+                item,
                 name,
-                item.get("arguments").or_else(|| item.get("input")),
-            )]
+            )
         }
-        Some("web_search") => vec![tool_event("web_search", item.get("query"))],
+        Some("web_search") => finish_tool(
+            tool_event("web_search", item.get("query")),
+            item,
+            "web_search",
+        ),
         Some("function_call") | Some("tool_call") | Some("custom_tool_call") => {
             let name = item
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
-            vec![tool_event(
+            finish_tool(
+                tool_event(name, item.get("arguments").or_else(|| item.get("input"))),
+                item,
                 name,
-                item.get("arguments").or_else(|| item.get("input")),
-            )]
+            )
         }
         _ => Vec::new(),
+    }
+}
+
+fn response_content_part(part: &serde_json::Value) -> Option<HarnessStreamEvent> {
+    match part.get("type").and_then(serde_json::Value::as_str) {
+        Some("output_text" | "text") => part
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| HarnessStreamEvent::Delta(text.to_string())),
+        Some("thinking" | "reasoning" | "reasoning_text") => {
+            crate::agent_stream::reasoning_delta(part)
+        }
+        Some("tool_result") => crate::agent_stream::tool_result_event(part, None),
+        _ => None,
     }
 }
 
@@ -348,35 +395,48 @@ fn response_item_events(payload: &serde_json::Value) -> Vec<HarnessStreamEvent> 
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|part| {
-                matches!(
-                    part.get("type").and_then(serde_json::Value::as_str),
-                    Some("output_text" | "text")
-                )
-                .then(|| part.get("text").and_then(serde_json::Value::as_str))
-                .flatten()
-                .filter(|text| !text.is_empty())
-                .map(|text| HarnessStreamEvent::Delta(text.to_string()))
-            })
+            .filter_map(response_content_part)
             .collect(),
+        Some("reasoning") | Some("reasoning_text") | Some("thinking") => {
+            crate::agent_stream::reasoning_delta(payload)
+                .into_iter()
+                .collect()
+        }
+        Some("function_call_output") | Some("tool_result") | Some("custom_tool_call_output") => {
+            crate::agent_stream::tool_result_event(payload, None)
+                .into_iter()
+                .collect()
+        }
         Some("function_call") | Some("custom_tool_call") | Some("tool_call") => {
             let name = payload
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
-            vec![tool_event(
+            finish_tool(
+                tool_event(
+                    name,
+                    payload.get("arguments").or_else(|| payload.get("input")),
+                ),
+                payload,
                 name,
-                payload.get("arguments").or_else(|| payload.get("input")),
-            )]
+            )
         }
-        Some("web_search_call") => vec![tool_event(
+        Some("web_search_call") => finish_tool(
+            tool_event(
+                "web_search",
+                payload.get("action").or_else(|| payload.get("query")),
+            ),
+            payload,
             "web_search",
-            payload.get("action").or_else(|| payload.get("query")),
-        )],
-        Some("tool_search_call") => vec![tool_event(
+        ),
+        Some("tool_search_call") => finish_tool(
+            tool_event(
+                "tool_search",
+                payload.get("arguments").or_else(|| payload.get("query")),
+            ),
+            payload,
             "tool_search",
-            payload.get("arguments").or_else(|| payload.get("query")),
-        )],
+        ),
         _ => Vec::new(),
     }
 }
@@ -386,7 +446,10 @@ fn response_item_events(payload: &serde_json::Value) -> Vec<HarnessStreamEvent> 
 /// Current Codex emits completed items as `{ type: "item.completed", item:
 /// {...} }`. Compatibility arms cover older internal `event_msg` and
 /// `response_item` envelopes without changing the authoritative final-answer
-/// path (`--output-last-message`).
+/// path (`--output-last-message`). A reasoning item becomes
+/// [`HarnessStreamEvent::ReasoningDelta`]. A completed tool item keeps its
+/// tool-use event and, when the same object carries a non-empty result,
+/// also emits [`HarnessStreamEvent::ToolResult`]. Empty text is dropped.
 fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
     let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
@@ -406,19 +469,37 @@ fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
                     .filter(|text| !text.is_empty())
                     .map(|text| vec![HarnessStreamEvent::Delta(text.to_string())])
                     .unwrap_or_default(),
+                Some("agent_reasoning") | Some("reasoning") | Some("thinking") => {
+                    crate::agent_stream::reasoning_delta(payload)
+                        .into_iter()
+                        .collect()
+                }
                 Some("exec_command_begin") => {
                     vec![tool_event("exec_command", payload.get("command"))]
                 }
+                Some("exec_command_end") => {
+                    crate::agent_stream::tool_result_event(payload, Some("exec_command"))
+                        .into_iter()
+                        .collect()
+                }
                 Some("patch_apply_begin") => {
                     vec![tool_event("apply_patch", payload.get("changes"))]
+                }
+                Some("patch_apply_end") => {
+                    crate::agent_stream::tool_result_event(payload, Some("apply_patch"))
+                        .into_iter()
+                        .collect()
                 }
                 Some("function_call") | Some("tool_call") => {
                     let name = payload
                         .get("name")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("unknown");
-                    vec![tool_event(name, payload.get("arguments"))]
+                    finish_tool(tool_event(name, payload.get("arguments")), payload, name)
                 }
+                Some("tool_result") => crate::agent_stream::tool_result_event(payload, None)
+                    .into_iter()
+                    .collect(),
                 _ => Vec::new(),
             }
         }
@@ -431,8 +512,14 @@ fn parse_stream_line(line: &str) -> Vec<HarnessStreamEvent> {
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
-            vec![tool_event(name, event.get("arguments"))]
+            finish_tool(tool_event(name, event.get("arguments")), &event, name)
         }
+        Some("reasoning") | Some("thinking") => crate::agent_stream::reasoning_delta(&event)
+            .into_iter()
+            .collect(),
+        Some("tool_result") => crate::agent_stream::tool_result_event(&event, None)
+            .into_iter()
+            .collect(),
         // Compatibility with early emitters that exposed the item directly.
         Some("item") | Some("message") => codex_item_events(&event),
         _ => Vec::new(),
@@ -1019,5 +1106,70 @@ mod tests {
             [HarnessStreamEvent::ToolUse { name, summary }]
                 if name == "exec_command" && summary == "rg TODO"
         ));
+    }
+
+    #[test]
+    fn stream_line_emits_reasoning_and_a_bounded_tool_result_after_tool_use() {
+        let empty = parse_stream_line(
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"   "}}"#,
+        );
+        assert!(empty.is_empty(), "{empty:?}");
+
+        let reasoning = parse_stream_line(
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"","summary":[{"type":"summary_text","text":"plan the edit"}]}}"#,
+        );
+        assert!(
+            matches!(&reasoning[..], [HarnessStreamEvent::ReasoningDelta(text)] if text == "plan the edit")
+        );
+
+        let command = parse_stream_line(
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","aggregated_output":"ok\n","exit_code":0}}"#,
+        );
+        assert_eq!(command.len(), 2, "{command:?}");
+        assert!(matches!(
+            &command[0],
+            HarnessStreamEvent::ToolUse { name, summary }
+                if name == "command_execution" && summary == "cargo test"
+        ));
+        assert!(matches!(
+            &command[1],
+            HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+                if name == "command_execution" && summary == "ok"
+        ));
+
+        let long = "y".repeat(500);
+        let failed = parse_stream_line(&format!(
+            r#"{{"type":"event_msg","payload":{{"type":"exec_command_end","stdout":"{long}\ntrail","exit_code":2}}}}"#
+        ));
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        match &failed[0] {
+            HarnessStreamEvent::ToolResult {
+                name,
+                summary,
+                is_error,
+            } => {
+                assert_eq!(name, "exec_command");
+                assert!(*is_error);
+                assert_eq!(summary.chars().count(), 203);
+                assert!(summary.ends_with("..."));
+                assert!(!summary.contains("trail"));
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert!(
+            parse_stream_line(
+                r#"{"type":"event_msg","payload":{"type":"exec_command_end","stdout":"","exit_code":0}}"#,
+            )
+            .is_empty()
+        );
+
+        let response = parse_stream_line(
+            r#"{"type":"response_item","payload":{"type":"message","content":[{"type":"reasoning_text","text":"think"},{"type":"output_text","text":"hello"}]}}"#,
+        );
+        assert_eq!(response.len(), 2, "{response:?}");
+        assert!(
+            matches!(&response[0], HarnessStreamEvent::ReasoningDelta(text) if text == "think")
+        );
+        assert!(matches!(&response[1], HarnessStreamEvent::Delta(text) if text == "hello"));
     }
 }

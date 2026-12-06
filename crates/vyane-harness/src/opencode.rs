@@ -9,6 +9,9 @@
 //! ```
 //!
 //! The prompt is an argv token. Stdin stays closed. There is no `--` separator.
+//! When the working directory has project instructions, a bounded `AGENTS.md`
+//! preamble is prepended to that token. No qualifying file leaves the prompt
+//! unchanged.
 //!
 //! * `--model` is the job model when that id is non-empty, otherwise
 //!   `params.extra["model"]`. A non-empty `params.extra["provider"]` is joined
@@ -153,7 +156,7 @@ fn unsupported(message: impl Into<String>) -> VyaneError {
     VyaneError::unsupported(message)
 }
 
-fn build_args(job: &HarnessJob) -> Result<Vec<String>> {
+pub(crate) fn build_args(job: &HarnessJob) -> Result<Vec<String>> {
     let mut extra = sanitize_extra(&job.params.extra);
     extra.remove("format");
     let provider = take_optional_string(&mut extra, "provider")?;
@@ -163,7 +166,7 @@ fn build_args(job: &HarnessJob) -> Result<Vec<String>> {
 
     let mut args = vec![
         "run".to_string(),
-        job.prompt.clone(),
+        crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref()),
         "--format".to_string(),
         "json".to_string(),
     ];

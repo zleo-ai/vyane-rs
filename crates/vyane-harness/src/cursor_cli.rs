@@ -30,7 +30,10 @@
 //!   line, read with the same rules as the one-round document; its `usage`
 //!   object is kept. The CLI has no permission-request event in print mode.
 //! * The prompt is one positional argument after `--`, so task text that
-//!   starts with `-` cannot be parsed as a CLI flag.
+//!   starts with `-` cannot be parsed as a CLI flag. When the working
+//!   directory has project instructions, a bounded `AGENTS.md` preamble is
+//!   prepended to that same argument. No qualifying file leaves the prompt
+//!   unchanged.
 //! * [`Sandbox::ReadOnly`] passes `--mode ask` and does not pass `--force`,
 //!   `--sandbox`, or `--trust`. Ask mode is the read-only switch for this
 //!   one-shot. It does not mean the vendor binary ignores a global
@@ -261,13 +264,13 @@ fn strip_subscription_overrides(env: &mut BTreeMap<String, String>) {
 /// Returns [`ErrorKind::Unsupported`] for [`Sandbox::Write`] or a custom
 /// endpoint. Callers must not spawn after that error. The program name is
 /// [`BIN`], not an `agent` subcommand in this vector.
-fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
+pub(crate) fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
     build_argv_with_format(job, "json")
 }
 
 /// [`build_argv`] for [`Harness::run_stream`]: the same flags with
 /// `--output-format stream-json`.
-fn build_stream_argv(job: &HarnessJob) -> Result<Vec<String>> {
+pub(crate) fn build_stream_argv(job: &HarnessJob) -> Result<Vec<String>> {
     build_argv_with_format(job, "stream-json")
 }
 
@@ -304,7 +307,10 @@ fn build_argv_with_format(job: &HarnessJob, format: &str) -> Result<Vec<String>>
     }
 
     args.push("--".into());
-    args.push(job.prompt.clone());
+    args.push(crate::agents_md::compose_prompt_with_agents_md(
+        &job.prompt,
+        job.workdir.as_deref(),
+    ));
     Ok(args)
 }
 

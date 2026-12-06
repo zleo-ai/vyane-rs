@@ -185,6 +185,216 @@ fn bounded(text: &str) -> String {
     format!("{head}...")
 }
 
+/// One-line summary of a tool outcome, capped at [`SUMMARY_LIMIT`] characters.
+///
+/// Newlines become spaces. A value that is empty after that flattening
+/// returns an empty string so the caller can drop the event.
+#[must_use]
+pub(crate) fn bounded_outcome_summary(text: &str) -> String {
+    let flat = text.replace('\n', " ");
+    let flat = flat.trim();
+    if flat.is_empty() {
+        return String::new();
+    }
+    bounded(flat)
+}
+
+/// Thinking text from a stream object, or `None` when nothing readable remains.
+///
+/// Direct `thinking`, `reasoning`, and `text` fields win. A `summary` string
+/// or array is used only when those fields are empty. Whitespace-only text
+/// is discarded. A `signature` is never treated as thinking text.
+#[must_use]
+pub(crate) fn reasoning_delta(value: &Value) -> Option<HarnessStreamEvent> {
+    reasoning_text(value).map(HarnessStreamEvent::ReasoningDelta)
+}
+
+/// Tool-result event from a stream object, or `None` when it has no summary.
+///
+/// `name_override` is the tool name already used for the matching tool-use
+/// event. Without it, the name comes from `name`, `tool`, `tool_name`,
+/// `tool_use_id`, or `call_id`. The summary is [`bounded_outcome_summary`].
+#[must_use]
+pub(crate) fn tool_result_event(
+    value: &Value,
+    name_override: Option<&str>,
+) -> Option<HarnessStreamEvent> {
+    let summary = tool_result_summary_text(value)?;
+    let summary = bounded_outcome_summary(&summary);
+    if summary.is_empty() {
+        return None;
+    }
+    let name = name_override
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| tool_result_name(value));
+    Some(HarnessStreamEvent::ToolResult {
+        name,
+        summary,
+        is_error: tool_result_is_error(value),
+    })
+}
+
+fn reasoning_text(value: &Value) -> Option<String> {
+    if let Some(text) = first_nonempty_str(value, &["thinking", "reasoning", "text"]) {
+        return Some(text.to_string());
+    }
+    match value.get("summary") {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(Value::Array(parts)) => {
+            let joined = parts
+                .iter()
+                .filter_map(|part| {
+                    part.as_str()
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            part.get("text")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .map(str::to_string)
+                        })
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn tool_result_name(value: &Value) -> String {
+    first_nonempty_str(
+        value,
+        &["name", "tool", "tool_name", "tool_use_id", "call_id"],
+    )
+    .unwrap_or("unknown")
+    .to_string()
+}
+
+fn tool_result_is_error(value: &Value) -> bool {
+    if let Some(flag) = value.get("is_error").and_then(Value::as_bool) {
+        return flag;
+    }
+    if value
+        .get("error")
+        .is_some_and(|error| !matches!(error, Value::Null | Value::Bool(false)))
+    {
+        return true;
+    }
+    if value
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| matches!(status, "failed" | "error" | "incomplete"))
+    {
+        return true;
+    }
+    value
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+        || value
+            .get("exit_code")
+            .and_then(Value::as_u64)
+            .is_some_and(|code| code != 0)
+}
+
+fn tool_result_summary_text(value: &Value) -> Option<String> {
+    for key in [
+        "content",
+        "output",
+        "result",
+        "aggregated_output",
+        "stdout",
+        "stderr",
+    ] {
+        let Some(piece) = value.get(key) else {
+            continue;
+        };
+        if let Some(rendered) = render_result_piece(piece)
+            && !rendered.trim().is_empty()
+        {
+            return Some(rendered);
+        }
+    }
+    error_message(value.get("error")?)
+}
+
+fn error_message(error: &Value) -> Option<String> {
+    match error {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Object(_) => {
+            first_nonempty_str(error, &["message", "errorMessage", "error"]).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+fn render_result_piece(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::Bool(_) => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Array(items) => render_result_array(items),
+        Value::Object(map) if map.is_empty() => None,
+        Value::Object(_) => {
+            if let Some(text) = first_nonempty_str(value, &["text", "message", "errorMessage"]) {
+                return Some(text.to_string());
+            }
+            if let Some(Value::Array(items)) = value.get("content")
+                && let Some(rendered) = render_result_array(items)
+            {
+                return Some(rendered);
+            }
+            Some(value.to_string())
+        }
+    }
+}
+
+fn render_result_array(items: &[Value]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    let mut saw_text = false;
+    for item in items {
+        if let Some(text) = item.as_str() {
+            saw_text = true;
+            if !text.trim().is_empty() {
+                texts.push(text.trim());
+            }
+            continue;
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            saw_text = true;
+            if !text.trim().is_empty() {
+                texts.push(text.trim());
+            }
+        }
+    }
+    if !saw_text {
+        return Some(Value::Array(items.to_vec()).to_string());
+    }
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join(" "))
+    }
+}
+
+fn first_nonempty_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
