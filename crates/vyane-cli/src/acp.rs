@@ -3,26 +3,39 @@
 //! `vyane acp` speaks newline-delimited JSON-RPC on stdin and stdout. It
 //! answers `initialize`, remembers `session/new` only in this process, and
 //! streams one canned `session/prompt` turn: a plan, framed echo chunks, and
-//! a demo tool call. `session/cancel` during that turn stops it. Closing
-//! stdin ends the process with status 0. `initialize` leaves
-//! `sessionCapabilities` empty: omitted fields do not advertise support.
-//! `session/load`, `session/resume`, `session/fork`, and
-//! `session/set_config_option` are not implemented. Each request is method
-//! not found and does not create a session.
+//! a demo tool call. `session/cancel` during that turn stops it and records
+//! the cancel so an orphan-reap decision can run. Closing stdin ends the
+//! process with status 0. `initialize` leaves `sessionCapabilities` empty:
+//! omitted fields do not advertise support. `session/load`, `session/resume`,
+//! and `session/fork` are not implemented.
 //!
-//! With `VYANE_ACP_PERMISSION=ask` the turn first sends the client a
-//! `session/request_permission` request and runs the demo tool call only on an
-//! explicit allow. Unset, `deny`, or any other value never asks and leaves the
-//! stream above unchanged. See `acp_permission` for the fail-closed rules.
+//! Every gate below is opt-in. With the variables unset, `initialize`
+//! advertises `mcpCapabilities` `{http:false,sse:false}`, `session/new`
+//! accepts any JSON array of servers without dialing, `session/set_config_option`
+//! is method not found, and the canned echo stream is unchanged.
+//!
+//! * `VYANE_ACP_PERMISSION=ask` sends `session/request_permission` and runs the
+//!   demo tool only on an explicit allow. Any other value never asks.
+//! * `VYANE_ACP_MCP_HTTP=1` (also `true` or `yes`) advertises `http: true` and
+//!   `sse: false`, validates `session/new` `mcpServers` as loopback HTTP, and
+//!   dials them. The bit matches the gate in both directions.
+//! * `VYANE_ACP_WARM_IDLE` as a positive millisecond count keeps one child per
+//!   session and applies Keep, Recycle, and HoldForTool. Unset or empty leaves
+//!   the child out. Any other value refuses to start.
+//! * `VYANE_ACP_JOB=0` stops only the direct child when a cancel reaps orphans.
+//!   Every other value, including unset, closes the job tree.
+//! * `VYANE_ACP_CONFIG=1` (also `true` or `yes`) accepts `session/set_config_option`
+//!   for `model`, `thought_level`, and `mode` and stores the value on the session.
 //!
 //! `--stub` selects this same stub and is the default. This module does not
-//! load configuration, read credentials, dispatch a target, call a model,
-//! connect MCP servers, or create a state database. It does not import the
-//! config, service, harness, or provider crates.
+//! load configuration files, read credentials, dispatch a target, call a model,
+//! or create a state database. It does not import the config, service, harness,
+//! or provider crates.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -33,6 +46,19 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use vyane_core::proc::{OrphanReapPolicy, reap_orphan_descendants};
+use vyane_kernel::warm_session::{
+    InstantClock, WARM_IDLE_ENV, WarmIdleBudget, WarmSessionError, WarmSessionManager,
+};
+use vyane_protocol::{
+    AcpMcpBridge, AcpMcpBridgeError, AcpMcpCapabilities, mcp_http_enabled,
+    mcp_http_enabled_from_env_value,
+};
+
+#[cfg(windows)]
+use vyane_core::proc::JobObject;
+#[cfg(test)]
+use vyane_kernel::warm_session::ManualClock;
 
 #[path = "acp_permission.rs"]
 mod acp_permission;
@@ -46,6 +72,9 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const MCP_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const CONFIG_ENV: &str = "VYANE_ACP_CONFIG";
+const MODEL_VALUE_MAX: usize = 128;
 
 /// Gap between streamed frames so a cancel can land before the turn ends.
 const STREAM_STEP: Duration = Duration::from_millis(30);
@@ -68,10 +97,125 @@ const PLAN_STOP: &str = "Return a stopReason";
 
 struct Shell {
     initialized: bool,
-    sessions: HashSet<String>,
+    sessions: HashMap<String, SessionState>,
     inflight: Option<Inflight>,
     permission: Policy,
     pending_permission: Option<PendingPermission>,
+    mcp_http: bool,
+    warm: WarmSlot,
+    job_policy: OrphanReapPolicy,
+    config_enabled: bool,
+}
+
+struct SessionState {
+    cancels: u64,
+    config: BTreeMap<String, String>,
+    /// Initialized loopback clients stay with the session. Nothing in this
+    /// stub calls them again after `session/new`.
+    #[allow(dead_code)]
+    bridge: Option<AcpMcpBridge>,
+    direct_exited: bool,
+    active_processes: u32,
+    job_closed: bool,
+    #[cfg(test)]
+    force_active: Option<u32>,
+    #[cfg(windows)]
+    job: Option<JobObject>,
+}
+
+impl SessionState {
+    fn new(bridge: Option<AcpMcpBridge>) -> Self {
+        Self {
+            cancels: 0,
+            config: BTreeMap::new(),
+            bridge,
+            direct_exited: false,
+            active_processes: 0,
+            job_closed: false,
+            #[cfg(test)]
+            force_active: None,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+}
+
+/// Opt-in switches read once when the process starts.
+struct Gates {
+    permission: Policy,
+    mcp_http: bool,
+    /// `None` keeps warm sessions off. `Some` is a positive millisecond budget.
+    warm_ms: Option<f64>,
+    job: OrphanReapPolicy,
+    config: bool,
+}
+
+impl Gates {
+    fn from_env() -> Result<Self> {
+        let warm = WarmIdleBudget::parse(std::env::var(WARM_IDLE_ENV).ok().as_deref())
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let warm_ms = match warm {
+            WarmIdleBudget::KeepUntilClosed => None,
+            WarmIdleBudget::Milliseconds(millis) => Some(millis),
+        };
+        Ok(Self {
+            permission: Policy::from_env(),
+            mcp_http: mcp_http_enabled(),
+            warm_ms,
+            job: OrphanReapPolicy::from_env(),
+            config: flag_enabled(std::env::var(CONFIG_ENV).ok().as_deref()),
+        })
+    }
+
+    #[cfg(test)]
+    fn closed() -> Self {
+        Self {
+            permission: Policy::deny(),
+            mcp_http: false,
+            warm_ms: None,
+            job: OrphanReapPolicy::job_tree(),
+            config: false,
+        }
+    }
+}
+
+enum WarmSlot {
+    Off,
+    Live(WarmSessionManager<InstantClock>),
+    #[cfg(test)]
+    Manual(WarmSessionManager<ManualClock>),
+}
+
+impl WarmSlot {
+    fn from_budget(warm_ms: Option<f64>) -> Self {
+        match warm_ms {
+            Some(millis) => Self::Live(WarmSessionManager::new(
+                WarmIdleBudget::Milliseconds(millis),
+                InstantClock::new(),
+            )),
+            None => Self::Off,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl Shell {
+    fn from_gates(gates: Gates) -> Self {
+        Self {
+            initialized: false,
+            sessions: HashMap::new(),
+            inflight: None,
+            permission: gates.permission,
+            pending_permission: None,
+            mcp_http: gates.mcp_http,
+            warm: WarmSlot::from_budget(gates.warm_ms),
+            job_policy: gates.job,
+            config_enabled: gates.config,
+        }
+    }
 }
 
 struct Inflight {
@@ -123,33 +267,40 @@ impl CancelGate {
 
 struct Fail {
     code: i64,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl Fail {
     fn not_found() -> Self {
         Self {
             code: METHOD_NOT_FOUND,
-            message: "method not found",
+            message: Cow::Borrowed("method not found"),
         }
     }
 
     fn request(message: &'static str) -> Self {
         Self {
             code: INVALID_REQUEST,
-            message,
+            message: Cow::Borrowed(message),
         }
     }
 
     fn params(message: &'static str) -> Self {
         Self {
             code: INVALID_PARAMS,
-            message,
+            message: Cow::Borrowed(message),
+        }
+    }
+
+    fn params_owned(message: String) -> Self {
+        Self {
+            code: INVALID_PARAMS,
+            message: Cow::Owned(message),
         }
     }
 
     fn response(self, id: Value) -> Value {
-        error_response(id, self.code, self.message)
+        error_response(id, self.code, self.message.as_ref())
     }
 }
 
@@ -164,6 +315,11 @@ enum Step {
     Cancel {
         session_id: String,
         messages: Vec<Value>,
+    },
+    Dial {
+        id: Value,
+        session_id: String,
+        bridge: AcpMcpBridge,
     },
 }
 
@@ -195,9 +351,10 @@ impl Drop for AbortOnDrop {
 /// selects this same canned stub.
 pub async fn run(explicit_stub: bool) -> Result<ExitCode> {
     let _explicit_stub = explicit_stub;
+    let gates = Gates::from_env()?;
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    serve_with(stdin, stdout, Policy::from_env()).await?;
+    serve_with(stdin, stdout, gates).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -207,10 +364,10 @@ where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    serve_with(reader, writer, Policy::deny()).await
+    serve_with(reader, writer, Gates::closed()).await
 }
 
-async fn serve_with<R, W>(mut reader: R, mut writer: W, permission: Policy) -> io::Result<()>
+async fn serve_with<R, W>(mut reader: R, mut writer: W, gates: Gates) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
@@ -235,28 +392,32 @@ where
     // returning `None` while no prompt is running.
     let _keep_frames = frame_tx.clone();
 
-    let mut shell = Shell {
-        initialized: false,
-        sessions: HashSet::new(),
-        inflight: None,
-        permission,
-        pending_permission: None,
-    };
+    let mut shell = Shell::from_gates(gates);
     let mut turn_task: Option<AbortOnDrop> = None;
     let outcome = loop {
         tokio::select! {
             biased;
             frame = frame_rx.recv() => {
                 match frame {
-                    Some(TurnMsg::Frame(value)) => write_message(&mut writer, &value).await?,
+                    Some(TurnMsg::Frame(value)) => {
+                        warm_note_frame(&mut shell, &value);
+                        write_message(&mut writer, &value).await?;
+                    }
                     Some(TurnMsg::Finished { id, stop_reason })
                         if shell
                             .inflight
                             .as_ref()
                             .is_some_and(|inflight| inflight.request_id == id) =>
                     {
+                        let session_id = shell
+                            .inflight
+                            .as_ref()
+                            .map(|inflight| inflight.session_id.clone());
                         shell.inflight = None;
                         shell.pending_permission = None;
+                        if let Some(session_id) = session_id {
+                            warm_finish_turn(&mut shell, &session_id);
+                        }
                         write_message(
                             &mut writer,
                             &success(id, json!({ "stopReason": stop_reason })),
@@ -318,8 +479,14 @@ where
             {
                 inflight.gate.cancel();
             }
+            note_cancel(shell, &session_id);
             write_messages(writer, &messages).await
         }
+        Step::Dial {
+            id,
+            session_id,
+            bridge,
+        } => dial_session(shell, writer, id, session_id, bridge).await,
         Step::Prompt {
             id,
             session_id,
@@ -343,6 +510,7 @@ fn start_turn(
     session_id: String,
     text: String,
 ) {
+    warm_begin_prompt(shell, &session_id, &text);
     let gate = CancelGate::new();
     shell.inflight = Some(Inflight {
         request_id: id.clone(),
@@ -607,7 +775,7 @@ fn step(shell: &mut Shell, line: &str) -> Step {
     }
     match method {
         "initialize" => Step::Messages(result_messages(id, on_initialize(shell, &params))),
-        "session/new" => Step::Messages(result_messages(id, on_new_session(shell, &params))),
+        "session/new" => prepare_new_session(shell, id, &params),
         "session/prompt" => match prepare_prompt(shell, &params) {
             Ok((session_id, text)) => Step::Prompt {
                 id,
@@ -623,8 +791,12 @@ fn step(shell: &mut Shell, line: &str) -> Step {
             },
             Err(fail) => Step::Messages(vec![fail.response(id)]),
         },
+        "session/set_config_option" if shell.config_enabled => {
+            Step::Messages(result_messages(id, on_set_config(shell, &params)))
+        }
         // Includes session/load, session/resume, session/fork, and
-        // session/set_config_option. Do not create a session or start a turn.
+        // session/set_config_option while VYANE_ACP_CONFIG is off. Do not
+        // create a session or start a turn.
         _ => Step::Messages(vec![Fail::not_found().response(id)]),
     }
 }
@@ -651,10 +823,15 @@ fn on_initialize(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
         return Err(Fail::params("invalid params"));
     }
     shell.initialized = true;
-    Ok(initialize_result())
+    Ok(initialize_result(shell.mcp_http))
 }
 
-fn initialize_result() -> Value {
+fn initialize_result(mcp_http: bool) -> Value {
+    // The advertised bit is the gate: true only when HTTP MCP is enabled, and
+    // false whenever it is not. SSE stays off either way.
+    let mcp = AcpMcpCapabilities::with_http(mcp_http).to_json();
+    debug_assert_eq!(mcp["http"], json!(mcp_http));
+    debug_assert_eq!(mcp["sse"], json!(false));
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
@@ -664,10 +841,7 @@ fn initialize_result() -> Value {
                 "audio": false,
                 "embeddedContext": false
             },
-            "mcpCapabilities": {
-                "http": false,
-                "sse": false
-            },
+            "mcpCapabilities": mcp,
             "sessionCapabilities": {}
         },
         "authMethods": [],
@@ -678,7 +852,27 @@ fn initialize_result() -> Value {
     })
 }
 
-fn on_new_session(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
+fn prepare_new_session(shell: &mut Shell, id: Value, params: &Value) -> Step {
+    match begin_session(shell, params) {
+        Ok(BegunSession::Ready(result)) => Step::Messages(vec![success(id, result)]),
+        Ok(BegunSession::Dial { session_id, bridge }) => Step::Dial {
+            id,
+            session_id,
+            bridge,
+        },
+        Err(fail) => Step::Messages(vec![fail.response(id)]),
+    }
+}
+
+enum BegunSession {
+    Ready(Value),
+    Dial {
+        session_id: String,
+        bridge: AcpMcpBridge,
+    },
+}
+
+fn begin_session(shell: &mut Shell, params: &Value) -> Result<BegunSession, Fail> {
     if !shell.initialized {
         return Err(Fail::request("initialize required"));
     }
@@ -693,14 +887,119 @@ fn on_new_session(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
     let servers = params
         .get("mcpServers")
         .ok_or(Fail::params("invalid params"))?;
-    if !servers.is_array() {
-        return Err(Fail::params("invalid params"));
+    if !shell.mcp_http {
+        // The gate is off: any JSON array is accepted and nothing is dialed,
+        // including the historical `{name, command}` entries.
+        if !servers.is_array() {
+            return Err(Fail::params("invalid params"));
+        }
+        let session_id = Uuid::now_v7().to_string();
+        return admit_session(shell, session_id, None).map(BegunSession::Ready);
     }
-    // `cwd` and `mcpServers` are acknowledged and unused. The shell does not
-    // open the directory or connect any named server.
-    let session_id = Uuid::now_v7().to_string();
-    shell.sessions.insert(session_id.clone());
+    match AcpMcpBridge::for_session_new_with_enabled(true, servers, MCP_HTTP_TIMEOUT) {
+        Ok(None) => {
+            let session_id = Uuid::now_v7().to_string();
+            admit_session(shell, session_id, None).map(BegunSession::Ready)
+        }
+        Ok(Some(bridge)) => {
+            let session_id = Uuid::now_v7().to_string();
+            Ok(BegunSession::Dial { session_id, bridge })
+        }
+        Err(error) => Err(bridge_failure(&error)),
+    }
+}
+
+fn admit_session(
+    shell: &mut Shell,
+    session_id: String,
+    bridge: Option<AcpMcpBridge>,
+) -> Result<Value, Fail> {
+    let _ = shell
+        .sessions
+        .insert(session_id.clone(), SessionState::new(bridge));
+    if let Err(fail) = open_warm(shell, &session_id) {
+        let _ = shell.sessions.remove(&session_id);
+        return Err(fail);
+    }
     Ok(json!({ "sessionId": session_id }))
+}
+
+async fn dial_session<W>(
+    shell: &mut Shell,
+    writer: &mut W,
+    id: Value,
+    session_id: String,
+    bridge: AcpMcpBridge,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if let Err(error) = bridge.initialize_all().await {
+        return write_message(writer, &bridge_failure(&error).response(id)).await;
+    }
+    match admit_session(shell, session_id, Some(bridge)) {
+        Ok(result) => write_message(writer, &success(id, result)).await,
+        Err(fail) => write_message(writer, &fail.response(id)).await,
+    }
+}
+
+fn bridge_failure(error: &AcpMcpBridgeError) -> Fail {
+    // `Display` names the failure class and server index only.
+    Fail::params_owned(error.to_string())
+}
+
+fn on_set_config(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
+    if !shell.initialized {
+        return Err(Fail::request("initialize required"));
+    }
+    let params = params_object(params)?;
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or(Fail::params("invalid params"))?;
+    let Some(session) = shell.sessions.get_mut(session_id) else {
+        return Err(Fail::params("unknown session"));
+    };
+    let config_id = params
+        .get("configId")
+        .and_then(Value::as_str)
+        .ok_or(Fail::params("invalid params"))?;
+    let value = params
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or(Fail::params("invalid config value"))?;
+    validate_config_value(config_id, value)?;
+    session
+        .config
+        .insert(config_id.to_string(), value.to_string());
+    Ok(stored_config(&session.config))
+}
+
+fn validate_config_value(config_id: &str, value: &str) -> Result<(), Fail> {
+    let accepted = match config_id {
+        "model" => {
+            !value.is_empty()
+                && value.len() <= MODEL_VALUE_MAX
+                && value.trim() == value
+                && !value.chars().any(char::is_control)
+        }
+        "thought_level" => matches!(value, "low" | "medium" | "high"),
+        "mode" => matches!(value, "ask" | "code" | "plan" | "architect"),
+        _ => return Err(Fail::params("unknown config option")),
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err(Fail::params("invalid config value"))
+    }
+}
+
+fn stored_config(config: &BTreeMap<String, String>) -> Value {
+    let options: Vec<Value> = config
+        .iter()
+        .map(|(id, value)| json!({ "id": id, "value": value }))
+        .collect();
+    json!({ "configOptions": options })
 }
 
 fn prepare_prompt(shell: &Shell, params: &Value) -> Result<(String, String), Fail> {
@@ -712,7 +1011,7 @@ fn prepare_prompt(shell: &Shell, params: &Value) -> Result<(String, String), Fai
         .get("sessionId")
         .and_then(Value::as_str)
         .ok_or(Fail::params("invalid params"))?;
-    if !shell.sessions.contains(session_id) {
+    if !shell.sessions.contains_key(session_id) {
         return Err(Fail::params("unknown session"));
     }
     let blocks = params
@@ -732,10 +1031,286 @@ fn cancel(shell: &Shell, params: &Value) -> Result<String, Fail> {
         .get("sessionId")
         .and_then(Value::as_str)
         .ok_or(Fail::params("invalid params"))?;
-    if !shell.sessions.contains(session_id) {
+    if !shell.sessions.contains_key(session_id) {
         return Err(Fail::params("unknown session"));
     }
     Ok(session_id.to_string())
+}
+
+fn flag_enabled(value: Option<&str>) -> bool {
+    mcp_http_enabled_from_env_value(value)
+}
+
+enum DirectStop {
+    Stopped,
+    Absent,
+    Failed,
+}
+
+fn note_cancel(shell: &mut Shell, session_id: &str) {
+    let direct_exited = match stop_direct_child(shell, session_id) {
+        DirectStop::Stopped | DirectStop::Absent => true,
+        DirectStop::Failed => false,
+    };
+    let policy = shell.job_policy;
+    let Some(session) = shell.sessions.get_mut(session_id) else {
+        return;
+    };
+    session.cancels = session.cancels.saturating_add(1);
+    session.direct_exited = direct_exited;
+    let active = observed_active(session);
+    let mut close_job = false;
+    let _outcome = reap_orphan_descendants(policy, direct_exited, active, || close_job = true);
+    if close_job {
+        session.job_closed = true;
+        #[cfg(windows)]
+        if let Some(job) = session.job.take() {
+            job.close();
+        }
+    }
+}
+
+fn observed_active(session: &SessionState) -> u32 {
+    #[cfg(test)]
+    if let Some(count) = session.force_active {
+        return count;
+    }
+    #[cfg(windows)]
+    if let Some(job) = &session.job
+        && let Ok(count) = job.active_processes()
+    {
+        return count;
+    }
+    session.active_processes
+}
+
+fn stop_direct_child(shell: &mut Shell, key: &str) -> DirectStop {
+    if !shell.warm.is_enabled() {
+        return DirectStop::Absent;
+    }
+    match close_warm(&mut shell.warm, key) {
+        Ok(()) => DirectStop::Stopped,
+        Err(WarmSessionError::NotOpen { .. }) => DirectStop::Absent,
+        Err(_) => DirectStop::Failed,
+    }
+}
+
+fn open_warm(shell: &mut Shell, key: &str) -> Result<(), Fail> {
+    if !shell.warm.is_enabled() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let job = JobObject::new().ok();
+    let opened = {
+        #[cfg(windows)]
+        {
+            open_sleeper(&mut shell.warm, key, job.as_ref())
+        }
+        #[cfg(not(windows))]
+        {
+            open_sleeper(&mut shell.warm, key)
+        }
+    };
+    if opened.is_err() {
+        return Err(Fail::request("warm session could not start"));
+    }
+    #[cfg(windows)]
+    if let Some(session) = shell.sessions.get_mut(key) {
+        session.job = job;
+    }
+    Ok(())
+}
+
+fn warm_begin_prompt(shell: &mut Shell, key: &str, text: &str) {
+    if !shell.warm.is_enabled() {
+        return;
+    }
+    // Recycle reaps the child inside the poll. A replacement is opened below.
+    let _ = poll_warm(&mut shell.warm, key);
+    if !warm_running(&mut shell.warm, key) {
+        let _ = open_warm(shell, key);
+    }
+    let _ = submit_warm(&mut shell.warm, key, text);
+}
+
+fn warm_note_frame(shell: &mut Shell, frame: &Value) {
+    if !shell.warm.is_enabled() {
+        return;
+    }
+    let Some(session_id) = frame["params"]["sessionId"].as_str() else {
+        return;
+    };
+    let update = &frame["params"]["update"];
+    let in_flight = match update["sessionUpdate"].as_str() {
+        Some("tool_call") => update["status"].as_str() == Some("in_progress"),
+        Some("tool_call_update") => false,
+        _ => return,
+    };
+    let _ = set_warm_tool(&mut shell.warm, session_id, in_flight);
+}
+
+fn warm_finish_turn(shell: &mut Shell, key: &str) {
+    if !shell.warm.is_enabled() {
+        return;
+    }
+    let _ = set_warm_tool(&mut shell.warm, key, false);
+    let _ = finish_warm(&mut shell.warm, key);
+    let _ = poll_warm(&mut shell.warm, key);
+}
+
+fn open_sleeper(
+    slot: &mut WarmSlot,
+    key: &str,
+    #[cfg(windows)] job: Option<&JobObject>,
+) -> Result<(), WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Ok(()),
+        WarmSlot::Live(manager) => {
+            let _pid = manager.open_with(key, || {
+                spawn_sleeper(
+                    #[cfg(windows)]
+                    job,
+                )
+            })?;
+            Ok(())
+        }
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => {
+            let _pid = manager.open_with(key, || {
+                spawn_sleeper(
+                    #[cfg(windows)]
+                    job,
+                )
+            })?;
+            Ok(())
+        }
+    }
+}
+
+fn spawn_sleeper(#[cfg(windows)] job: Option<&JobObject>) -> io::Result<std::process::Child> {
+    let mut command = sleeper_command();
+    let child = command.spawn()?;
+    #[cfg(windows)]
+    if let Some(job) = job {
+        use std::os::windows::io::AsRawHandle;
+        // A host that already put this process in a job can refuse assignment.
+        // The child still belongs to the warm manager, which stops it directly.
+        let _ = job.assign(child.as_raw_handle());
+    }
+    Ok(child)
+}
+
+fn sleeper_command() -> Command {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("sleep");
+        command.arg("120");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ping = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("ping.exe");
+        let mut command = Command::new(ping);
+        command
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        compile_error!("ACP warm sessions spawn a child on Unix or Windows");
+    }
+}
+
+fn poll_warm(
+    slot: &mut WarmSlot,
+    key: &str,
+) -> Result<vyane_kernel::warm_session::IdlePoll, WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Err(WarmSessionError::NotOpen {
+            key: key.to_owned(),
+        }),
+        WarmSlot::Live(manager) => manager.poll_idle(key),
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => manager.poll_idle(key),
+    }
+}
+
+fn submit_warm(slot: &mut WarmSlot, key: &str, text: &str) -> Result<(), WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Ok(()),
+        WarmSlot::Live(manager) => {
+            let _placement = manager.submit_prompt(key, text)?;
+            Ok(())
+        }
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => {
+            let _placement = manager.submit_prompt(key, text)?;
+            Ok(())
+        }
+    }
+}
+
+fn set_warm_tool(slot: &mut WarmSlot, key: &str, in_flight: bool) -> Result<(), WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Ok(()),
+        WarmSlot::Live(manager) => manager.set_tool_in_flight(key, in_flight),
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => manager.set_tool_in_flight(key, in_flight),
+    }
+}
+
+fn finish_warm(slot: &mut WarmSlot, key: &str) -> Result<(), WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Ok(()),
+        WarmSlot::Live(manager) => {
+            let _advance = manager.finish_prompt(key)?;
+            Ok(())
+        }
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => {
+            let _advance = manager.finish_prompt(key)?;
+            Ok(())
+        }
+    }
+}
+
+fn close_warm(slot: &mut WarmSlot, key: &str) -> Result<(), WarmSessionError> {
+    match slot {
+        WarmSlot::Off => Err(WarmSessionError::NotOpen {
+            key: key.to_owned(),
+        }),
+        WarmSlot::Live(manager) => {
+            let _status = manager.close(key)?;
+            Ok(())
+        }
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => {
+            let _status = manager.close(key)?;
+            Ok(())
+        }
+    }
+}
+
+fn warm_running(slot: &mut WarmSlot, key: &str) -> bool {
+    match slot {
+        WarmSlot::Off => false,
+        WarmSlot::Live(manager) => manager.is_child_running(key).unwrap_or(false),
+        #[cfg(test)]
+        WarmSlot::Manual(manager) => manager.is_child_running(key).unwrap_or(false),
+    }
 }
 
 /// Concatenate `text` blocks in order. Resource blocks are accepted and not
@@ -822,20 +1397,14 @@ mod tests {
     };
 
     fn shell() -> Shell {
-        Shell {
-            initialized: false,
-            sessions: Default::default(),
-            inflight: None,
-            permission: super::Policy::deny(),
-            pending_permission: None,
-        }
+        Shell::from_gates(super::Gates::closed())
     }
 
     fn messages(shell: &mut Shell, message: serde_json::Value) -> Vec<serde_json::Value> {
         match step(shell, &message.to_string()) {
             Step::Messages(messages) => messages,
             Step::Cancel { messages, .. } => messages,
-            Step::Prompt { .. } => panic!("expected an immediate reply"),
+            Step::Prompt { .. } | Step::Dial { .. } => panic!("expected an immediate reply"),
         }
     }
 
@@ -893,7 +1462,9 @@ mod tests {
                 text,
             } => (id, session_id, text),
             Step::Messages(messages) => panic!("prompt failed: {messages:?}"),
-            Step::Cancel { .. } => panic!("prompt was classified as cancel"),
+            Step::Cancel { .. } | Step::Dial { .. } => {
+                panic!("prompt was classified as cancel")
+            }
         }
     }
 
@@ -1562,5 +2133,373 @@ mod tests {
             .expect_err("oversized");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         let _ = writer.await;
+    }
+
+    fn manual_shell(now_ms: u64, budget_ms: f64) -> Shell {
+        let mut shell = shell();
+        shell.warm = super::WarmSlot::Manual(super::WarmSessionManager::new(
+            super::WarmIdleBudget::Milliseconds(budget_ms),
+            super::ManualClock::new(now_ms),
+        ));
+        shell
+    }
+
+    fn set_manual_clock(shell: &mut Shell, now_ms: u64) {
+        match &mut shell.warm {
+            super::WarmSlot::Manual(manager) => manager.clock_mut().set(now_ms),
+            _ => panic!("expected a manual warm-session clock"),
+        }
+    }
+
+    fn warm_pid(shell: &Shell, key: &str) -> u32 {
+        match &shell.warm {
+            super::WarmSlot::Manual(manager) => manager.child_id(key).expect("warm child"),
+            _ => panic!("expected a manual warm-session clock"),
+        }
+    }
+
+    fn process_running(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("kill -0")
+                .success()
+        }
+        #[cfg(windows)]
+        {
+            let root = std::env::var("SystemRoot").expect("SystemRoot");
+            let tasklist = std::path::PathBuf::from(root)
+                .join("System32")
+                .join("tasklist.exe");
+            let output = std::process::Command::new(tasklist)
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .expect("tasklist");
+            assert!(output.status.success(), "tasklist {}", output.status);
+            let text = String::from_utf8_lossy(&output.stdout);
+            let needle = format!("\"{pid}\"");
+            text.lines().any(|line| {
+                line.split(',')
+                    .nth(1)
+                    .is_some_and(|field| field.trim() == needle)
+            })
+        }
+    }
+
+    fn bearer_header(token: &str) -> serde_json::Value {
+        json!({ "name": "Authorization", "value": format!("Bearer {token}") })
+    }
+
+    #[test]
+    fn mcp_http_bit_matches_the_gate_in_both_directions() {
+        let samples = [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("YES"), true),
+            (Some(" yes "), true),
+        ];
+        for (raw, enabled) in samples {
+            let gate = super::mcp_http_enabled_from_env_value(raw);
+            assert_eq!(gate, enabled, "{raw:?}");
+            let caps = super::AcpMcpCapabilities::with_http(gate);
+            assert_eq!(caps.http, enabled, "{raw:?}");
+            assert!(!caps.sse, "{raw:?}");
+            let mut shell = shell();
+            shell.mcp_http = gate;
+            let response = initialize(&mut shell);
+            assert_eq!(
+                response[0]["result"]["agentCapabilities"]["mcpCapabilities"],
+                json!({ "http": enabled, "sse": false }),
+                "{raw:?}"
+            );
+            assert_eq!(
+                response[0]["result"]["agentCapabilities"]["sessionCapabilities"],
+                json!({})
+            );
+        }
+    }
+
+    #[test]
+    fn http_gate_off_still_accepts_legacy_mcp_servers() {
+        let mut shell = shell();
+        initialize(&mut shell);
+        let response = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/work",
+                    "mcpServers": [{ "name": "unused", "command": "do-not-spawn" }]
+                }
+            }),
+        );
+        assert!(response[0].get("error").is_none(), "{response:?}");
+        assert!(
+            !response[0]["result"]["sessionId"]
+                .as_str()
+                .expect("session id")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn http_gate_rejects_non_loopback_https_empty_bearer_and_over_limit() {
+        let mut shell = shell();
+        shell.mcp_http = true;
+        initialize(&mut shell);
+        let token = "canary-bearer-token-9f3a";
+        let header = bearer_header(token);
+        let mut too_many = Vec::new();
+        for _ in 0..65 {
+            too_many.push(json!({}));
+        }
+        let rejected = [
+            json!([{
+                "type": "http",
+                "name": "local",
+                "url": "https://127.0.0.1/mcp",
+                "headers": [header.clone()]
+            }]),
+            json!([{
+                "type": "http",
+                "name": "local",
+                "url": "http://example.com/mcp",
+                "headers": [header.clone()]
+            }]),
+            json!([{
+                "type": "http",
+                "name": "local",
+                "url": "http://127.0.0.1:9/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer " }]
+            }]),
+            json!(too_many),
+        ];
+        for servers in rejected {
+            let response = messages(
+                &mut shell,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": { "cwd": "/work", "mcpServers": servers }
+                }),
+            );
+            assert_eq!(response[0]["error"]["code"], -32602, "{response:?}");
+            let rendered = response[0].to_string();
+            assert!(!rendered.contains(token), "{rendered}");
+            assert!(!rendered.contains("example.com"), "{rendered}");
+            assert!(response[0].pointer("/result/sessionId").is_none());
+            assert!(shell.sessions.is_empty(), "{response:?}");
+        }
+    }
+
+    #[test]
+    fn warm_idle_keeps_holds_and_recycles_on_a_fake_clock() {
+        let mut shell = manual_shell(1_000, 1_000.0);
+        initialize(&mut shell);
+        let session_id = new_session(&mut shell);
+        let pid = warm_pid(&shell, &session_id);
+        super::warm_begin_prompt(&mut shell, &session_id, "draft");
+
+        set_manual_clock(&mut shell, 1_999);
+        let kept = super::poll_warm(&mut shell.warm, &session_id).expect("poll");
+        assert_eq!(
+            kept.action,
+            vyane_kernel::warm_session::SessionIdleAction::Keep
+        );
+        assert!(process_running(pid), "child died inside the budget");
+
+        super::set_warm_tool(&mut shell.warm, &session_id, true).expect("tool");
+        set_manual_clock(&mut shell, 2_999);
+        let held = super::poll_warm(&mut shell.warm, &session_id).expect("poll");
+        assert_eq!(
+            held.action,
+            vyane_kernel::warm_session::SessionIdleAction::HoldForTool
+        );
+        assert!(
+            process_running(pid),
+            "child died while a tool was in flight"
+        );
+
+        super::set_warm_tool(&mut shell.warm, &session_id, false).expect("tool");
+        set_manual_clock(&mut shell, 3_999);
+        let recycled = super::poll_warm(&mut shell.warm, &session_id).expect("poll");
+        assert_eq!(
+            recycled.action,
+            vyane_kernel::warm_session::SessionIdleAction::Recycle
+        );
+        assert!(!process_running(pid), "recycled child is still running");
+    }
+
+    #[tokio::test]
+    async fn start_turn_submits_the_prompt_to_the_warm_manager() {
+        let mut shell = manual_shell(0, 60_000.0);
+        initialize(&mut shell);
+        let session_id = new_session(&mut shell);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = None;
+        super::start_turn(
+            &mut shell,
+            &tx,
+            &mut turn,
+            json!(3),
+            session_id.clone(),
+            "hello".to_string(),
+        );
+        match &shell.warm {
+            super::WarmSlot::Manual(manager) => {
+                assert_eq!(
+                    manager.active_prompt(&session_id).expect("session"),
+                    Some("hello")
+                );
+            }
+            _ => panic!("expected a manual warm session"),
+        }
+        drop(turn);
+    }
+
+    #[tokio::test]
+    async fn cancel_reaps_orphans_according_to_the_job_switch() {
+        let cases = [
+            (vyane_core::proc::OrphanReapPolicy::job_tree(), true),
+            (vyane_core::proc::OrphanReapPolicy::direct_only(), false),
+        ];
+        for (policy, closes) in cases {
+            let mut shell = manual_shell(0, 60_000.0);
+            shell.job_policy = policy;
+            initialize(&mut shell);
+            let session_id = new_session(&mut shell);
+            let pid = warm_pid(&shell, &session_id);
+            shell
+                .sessions
+                .get_mut(&session_id)
+                .expect("session")
+                .force_active = Some(2);
+            let line = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session_id }
+            })
+            .to_string();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut turn = None;
+            let mut writer = tokio::io::sink();
+            super::handle_line(&mut shell, &line, &tx, &mut turn, &mut writer)
+                .await
+                .expect("cancel");
+            let session = shell.sessions.get(&session_id).expect("session");
+            assert_eq!(session.cancels, 1, "{policy:?}");
+            assert!(session.direct_exited, "{policy:?}");
+            assert_eq!(session.job_closed, closes, "{policy:?}");
+            assert!(
+                !process_running(pid),
+                "{policy:?} left the direct child running"
+            );
+        }
+    }
+
+    #[test]
+    fn config_options_round_trip_and_bad_values_are_not_echoed() {
+        let mut shell = shell();
+        shell.config_enabled = true;
+        initialize(&mut shell);
+        let session_id = new_session(&mut shell);
+        for (config_id, value) in [
+            ("model", "demo-model"),
+            ("thought_level", "high"),
+            ("mode", "plan"),
+        ] {
+            let response = messages(
+                &mut shell,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value
+                    }
+                }),
+            );
+            assert!(response[0].get("error").is_none(), "{response:?}");
+        }
+        assert_eq!(
+            shell.sessions[&session_id]
+                .config
+                .get("model")
+                .map(String::as_str),
+            Some("demo-model")
+        );
+        assert_eq!(
+            shell.sessions[&session_id]
+                .config
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            shell.sessions[&session_id]
+                .config
+                .get("mode")
+                .map(String::as_str),
+            Some("plan")
+        );
+
+        let secret = "sk-live-canary-token-value";
+        let rejected = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": "thought_level",
+                    "value": secret
+                }
+            }),
+        );
+        assert_eq!(rejected[0]["error"]["code"], -32602);
+        assert_eq!(rejected[0]["error"]["message"], "invalid config value");
+        assert!(!rejected[0].to_string().contains(secret));
+        assert_eq!(
+            shell.sessions[&session_id]
+                .config
+                .get("thought_level")
+                .map(String::as_str),
+            Some("high")
+        );
+
+        let unknown = messages(
+            &mut shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": "api_token",
+                    "value": secret
+                }
+            }),
+        );
+        assert_eq!(unknown[0]["error"]["message"], "unknown config option");
+        assert!(!unknown[0].to_string().contains(secret));
+        assert!(!shell.sessions[&session_id].config.contains_key("api_token"));
     }
 }
