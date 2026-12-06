@@ -11,7 +11,9 @@
 //! ```
 //!
 //! The prompt is an argument. Stdin stays closed. There is no prompt file and
-//! no capture wrapper.
+//! no capture wrapper. When the working directory has project instructions, a
+//! bounded `AGENTS.md` preamble is prepended to that argument. No qualifying
+//! file leaves the prompt unchanged.
 //!
 //! * `--model` is the job model when that id is non-empty, otherwise a
 //!   non-empty string `params.extra["model"]`, otherwise `deepseek-v4.1-flash`.
@@ -203,11 +205,11 @@ fn prepare_launch(job: &HarnessJob, bin: &str, windows: bool, path_env: &str) ->
     })
 }
 
-fn build_args(job: &HarnessJob) -> Result<Vec<String>> {
+pub(crate) fn build_args(job: &HarnessJob) -> Result<Vec<String>> {
     let model = requested_model(job);
     let mut args = vec![
         "-p".to_string(),
-        job.prompt.clone(),
+        crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref()),
         "--model".to_string(),
         model,
         "--output-format".to_string(),

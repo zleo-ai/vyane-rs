@@ -6,9 +6,13 @@
 //! empty string when none qualify.
 //!
 //! Discovery only reads file bytes. It does not execute file contents. A
-//! missing or unreadable file is skipped. The `claude_code` and `codex_cli`
-//! adapters place a bounded preamble from this module on the positional
-//! prompt. Other harness adapters do not read it yet.
+//! missing or unreadable file is skipped. Every named harness adapter places
+//! a bounded preamble from this module on the prompt it passes to the CLI.
+//! `claude_code`, `codex_cli`, and `cursor_cli` keep that preamble in the
+//! single positional after `--`. `kimi_code`, `opencode`, and `codebuddy`
+//! keep it in their prompt argument. `grok_build` keeps it in the stdin or
+//! prompt-file payload, never in argv. No qualifying instructions leaves
+//! that prompt unchanged.
 //!
 //! Codex CLI also loads `AGENTS.md` from the working directory up to the git
 //! root, and Claude Code can import the same file through project settings,
@@ -38,7 +42,7 @@ pub const TOTAL_LIMIT_BYTES: usize = 256 * 1024;
 /// Maximum UTF-8 bytes of the preamble placed on a harness argv.
 ///
 /// [`TOTAL_LIMIT_BYTES`] is far above the Windows command-line limit, so
-/// `claude_code` and `codex_cli` keep only this many bytes. When the rendered
+/// every named harness adapter keeps only this many bytes. When the rendered
 /// instructions do not fit, nearer files are kept first and outer files use
 /// the budget that remains. Sections are still emitted outermost first. The
 /// truncation marker is included in this budget, and every cut stays on a
@@ -755,7 +759,12 @@ mod argv_preamble_tests {
 
     use super::{ARGV_PREAMBLE_TRUNCATION_MARKER, bound_argv_preamble, collect_agents_md};
     use crate::claude_code::{build_argv as claude_argv, build_stream_argv as claude_stream_argv};
+    use crate::codebuddy::build_args as codebuddy_args;
     use crate::codex_cli::build_argv as codex_argv;
+    use crate::cursor_cli::{build_argv as cursor_argv, build_stream_argv as cursor_stream_argv};
+    use crate::grok_build::delivered_prompt as grok_prompt;
+    use crate::kimi_code::build_argv as kimi_argv;
+    use crate::opencode::build_args as opencode_args;
 
     fn claude_job(prompt: &str, workdir: Option<PathBuf>) -> HarnessJob {
         HarnessJob {
@@ -1089,5 +1098,84 @@ mod argv_preamble_tests {
         let carried = args.last().unwrap().strip_suffix(prompt).unwrap();
         assert!(carried.len() <= 4096, "preamble is {} bytes", carried.len());
         assert!(carried.contains("INNER_OVERRIDE_RULE"));
+    }
+
+    fn named_prompts(job: &HarnessJob) -> Vec<String> {
+        vec![
+            cursor_argv(job).unwrap().last().unwrap().clone(),
+            cursor_stream_argv(job).unwrap().last().unwrap().clone(),
+            kimi_argv(job).unwrap()[1].clone(),
+            opencode_args(job).unwrap()[1].clone(),
+            codebuddy_args(job).unwrap()[1].clone(),
+            grok_prompt(job),
+        ]
+    }
+
+    #[test]
+    fn remaining_named_adapters_prepend_a_bounded_preamble_or_stay_silent() {
+        let root = tempfile::tempdir().unwrap();
+        let _stop = super::bind_preamble_stop(root.path());
+        let prompt = "--help";
+        let missing = claude_job(prompt, Some(root.path().to_path_buf()));
+        let bare = claude_job(prompt, None);
+        let empty_dir = claude_job(prompt, Some(PathBuf::new()));
+
+        for job in [&missing, &bare, &empty_dir] {
+            for positional in named_prompts(job) {
+                assert_eq!(positional, prompt, "{positional}");
+            }
+        }
+        write_agents(root.path(), b" \n\t\n");
+        for positional in named_prompts(&missing) {
+            assert_eq!(positional, prompt, "{positional}");
+        }
+
+        write_agents(root.path(), b"Prefer small patches.\n");
+        let preamble = super::agents_md_argv_preamble(root.path()).unwrap();
+        assert!(preamble.len() <= 4096, "{}", preamble.len());
+        assert!(!preamble.contains("[AGENTS.md argv preamble truncated]"));
+        let expected = format!("{preamble}{prompt}");
+        let cursor = cursor_argv(&missing).unwrap();
+        assert_eq!(cursor[cursor.len() - 2], "--");
+        assert_eq!(cursor.last().unwrap(), &expected);
+        assert_eq!(
+            cursor_stream_argv(&missing).unwrap().last().unwrap(),
+            &expected
+        );
+        let kimi = kimi_argv(&missing).unwrap();
+        assert_eq!(kimi[0], "-p");
+        assert_eq!(kimi[1], expected);
+        let opencode = opencode_args(&missing).unwrap();
+        assert_eq!(opencode[0], "run");
+        assert_eq!(opencode[1], expected);
+        let codebuddy = codebuddy_args(&missing).unwrap();
+        assert_eq!(codebuddy[0], "-p");
+        assert_eq!(codebuddy[1], expected);
+        assert_eq!(grok_prompt(&missing), expected);
+        for args in [&kimi, &opencode, &codebuddy] {
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| arg.contains("Prefer small patches."))
+                    .count(),
+                1,
+                "{args:?}"
+            );
+        }
+
+        let tail = "UNIQUE_ARGV_TAIL_MUST_BE_ABSENT";
+        let mut body = String::from("规则😀");
+        body.push_str(&"A".repeat(8_000));
+        body.push_str(tail);
+        write_agents(root.path(), body.as_bytes());
+        for positional in named_prompts(&missing) {
+            let carried = positional.strip_suffix(prompt).unwrap();
+            assert!(carried.len() <= 4096, "preamble is {} bytes", carried.len());
+            assert!(carried.contains("[AGENTS.md argv preamble truncated]"));
+            assert!(carried.contains('规'));
+            assert!(carried.contains('😀'));
+            assert!(!carried.contains('\u{FFFD}'));
+            assert!(!carried.contains(tail), "{carried}");
+            assert!(carried.ends_with(ARGV_PREAMBLE_TRUNCATION_MARKER));
+        }
     }
 }

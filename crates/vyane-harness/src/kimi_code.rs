@@ -13,7 +13,9 @@
 //! * The prompt is the value of `-p`. This CLI has no stdin prompt channel and
 //!   no `--prompt-file` flag. A `-` prompt is literal text, so this adapter
 //!   does not open a prompt pipe. Stdin stays closed unless the shared spawn
-//!   path is using it as a lifecycle start gate.
+//!   path is using it as a lifecycle start gate. When the working directory
+//!   has project instructions, a bounded `AGENTS.md` preamble is prepended to
+//!   that same argument. No qualifying file leaves the prompt unchanged.
 //! * `-m` is the job model id when that id is non-empty. A string `model` in
 //!   [`vyane_core::GenParams::extra`] is used only when the job model id is
 //!   empty. `-S` is `job.resume` when that id is non-empty. Resume does not
@@ -183,7 +185,7 @@ fn build_launch(job: &HarnessJob, program: &str) -> Result<Launch> {
     })
 }
 
-fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
+pub(crate) fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
     // Every sandbox tier is accepted and none of them becomes a flag.
     match job.sandbox {
         Sandbox::ReadOnly | Sandbox::Write | Sandbox::Full => {}
@@ -195,7 +197,10 @@ fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
     let model = take_model(&mut extra, job.model.as_str())?;
     let passthrough = extra_flags(&extra)?;
 
-    let mut args = vec!["-p".to_string(), job.prompt.clone()];
+    let mut args = vec![
+        "-p".to_string(),
+        crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref()),
+    ];
     if let Some(format) = output_format {
         args.push("--output-format".into());
         args.push(format);

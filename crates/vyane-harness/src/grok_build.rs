@@ -11,9 +11,12 @@
 //! ```
 //!
 //! The prompt is never an argv token. On POSIX it is the child stdin payload,
-//! read through `--prompt-file /dev/stdin`. On native Windows that path does
-//! not exist, so `Write` and `Full` write a private UTF-8 LF file in a fresh
-//! directory under the system temp (`std::env::temp_dir`, prefix
+//! read through `--prompt-file /dev/stdin`. When the working directory has
+//! project instructions, a bounded `AGENTS.md` preamble is prepended to that
+//! payload on every host. No qualifying file leaves the bytes unchanged. On
+//! native Windows `/dev/stdin` does not exist, so `Write` and `Full` write a
+//! private UTF-8 LF file in a fresh directory under the system temp
+//! (`std::env::temp_dir`, prefix
 //! `vyane-grok-prompt-`). `VYANE_RUN_TMP_BASE` is not consulted. Git must report
 //! that this directory is outside every work tree before the file is written;
 //! repository-location variables are removed from both the probe and the child,
@@ -1156,6 +1159,10 @@ fn components_equal(left: &OsStr, right: &OsStr, case_insensitive: bool) -> bool
     }
 }
 
+pub(crate) fn delivered_prompt(job: &HarnessJob) -> String {
+    crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref())
+}
+
 fn prompt_file_bytes(prompt: &str) -> Vec<u8> {
     prompt
         .replace("\r\n", "\n")
@@ -1448,7 +1455,8 @@ impl GrokBuildHarness {
             return self.run_windows(&job, launch, prepared, cancel, sink).await;
         }
 
-        let stdin = job.prompt.clone();
+        let stdin = delivered_prompt(&job);
+        assert_prompt_not_in_argv(&launch.args, &stdin)?;
         tracing::debug!(
             harness = KIND,
             stream,
@@ -1512,7 +1520,8 @@ impl GrokBuildHarness {
             Ok(true) => return Err(release_guard(guard, io_error(OUTSIDE_EVERY_WORKTREE))),
             Err(err) => return Err(release_guard(guard, err)),
         }
-        let path = match write_prompt_file(&dir, &job.prompt) {
+        let prompt = delivered_prompt(job);
+        let path = match write_prompt_file(&dir, &prompt) {
             Ok(path) => path,
             Err(err) => return Err(release_guard(guard, err)),
         };
@@ -1521,7 +1530,9 @@ impl GrokBuildHarness {
             Ok(args) => args,
             Err(err) => return Err(release_guard(guard, err)),
         };
-        if let Err(err) = assert_prompt_not_in_argv(&args, &job.prompt) {
+        if let Err(err) = assert_prompt_not_in_argv(&args, &job.prompt)
+            .and_then(|()| assert_prompt_not_in_argv(&args, &prompt))
+        {
             return Err(release_guard(guard, err));
         }
 

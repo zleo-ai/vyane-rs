@@ -632,6 +632,104 @@ printf '%s' '{{"type":"turn.completed","usage":{{"input_tokens":11,"output_token
 }
 
 #[tokio::test]
+async fn claude_stream_fake_cli_emits_thinking_and_tool_result() {
+    let dir = TempDir::new().unwrap();
+    let bin = write_script(
+        &dir,
+        "fake-claude-stream",
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"hidden-signature"},{"type":"thinking","thinking":"look first","signature":"hidden-signature"},{"type":"text","text":"working "},{"type":"tool_use","name":"Read","input":{"path":"src/lib.rs"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"text","text":"the prompt"},{"type":"tool_result","name":"Read","content":"file body","is_error":false}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"claude final","session_id":"claude-session","usage":{"input_tokens":2,"output_tokens":7}}'
+"#,
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<HarnessStreamEvent>::new()));
+    let callback_events = Arc::clone(&events);
+    let outcome = ClaudeCodeHarness::with_binary(bin.to_string_lossy())
+        .run_stream(
+            base_job("stream this"),
+            CancellationToken::new(),
+            Box::new(move |event| callback_events.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.text, "claude final");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert!(matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "look first"));
+    assert!(matches!(&events[1], HarnessStreamEvent::Delta(text) if text == "working "));
+    assert!(matches!(
+        &events[2],
+        HarnessStreamEvent::ToolUse { name, summary }
+            if name == "Read" && summary == r#"{"path":"src/lib.rs"}"#
+    ));
+    assert!(matches!(
+        &events[3],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "Read" && summary == "file body"
+    ));
+    assert!(matches!(&events[4], HarnessStreamEvent::Delta(text) if text == "done"));
+    assert!(!format!("{events:?}").contains("hidden-signature"));
+    assert!(!format!("{events:?}").contains("the prompt"));
+}
+
+#[tokio::test]
+async fn codex_stream_fake_cli_emits_reasoning_and_tool_result() {
+    let dir = TempDir::new().unwrap();
+    let bin = write_script(
+        &dir,
+        "fake-codex-stream",
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' 'codex final' > "$out"
+printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"plan the edit"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","aggregated_output":"ok","exit_code":0}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex final"}}'
+printf '%s' '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":13}}'
+"#,
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<HarnessStreamEvent>::new()));
+    let callback_events = Arc::clone(&events);
+    let outcome = CodexCliHarness::with_binary(bin.to_string_lossy())
+        .run_stream(
+            base_job("stream this"),
+            CancellationToken::new(),
+            Box::new(move |event| callback_events.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.text, "codex final");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        matches!(&events[0], HarnessStreamEvent::ReasoningDelta(text) if text == "plan the edit")
+    );
+    assert!(matches!(
+        &events[1],
+        HarnessStreamEvent::ToolUse { name, summary }
+            if name == "command_execution" && summary == "cargo test"
+    ));
+    assert!(matches!(
+        &events[2],
+        HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "command_execution" && summary == "ok"
+    ));
+    assert!(matches!(&events[3], HarnessStreamEvent::Delta(text) if text == "codex final"));
+}
+
+#[tokio::test]
 async fn codex_anthropic_messages_protocol_is_unsupported_before_spawn() {
     let dir = TempDir::new().unwrap();
     let argv_file = dir.path().join("argv.txt");

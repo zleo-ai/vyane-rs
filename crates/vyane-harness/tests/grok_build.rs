@@ -1434,6 +1434,85 @@ fn main() {
         assert!(prompt_dirs_under(&base).is_empty());
     }
 
+    #[tokio::test]
+    async fn agents_md_preamble_is_written_to_the_prompt_file() {
+        let _guard = WINDOWS_LOCK.lock().await;
+        let _bin = fake_grok_exe();
+        let root = TempDir::new().unwrap();
+        let workdir = root.path().join("work");
+        fs::create_dir(&workdir).unwrap();
+        let parent = with_git_noise(baseline_parent());
+
+        let absent_dir = root.path().join("absent");
+        fs::create_dir(&absent_dir).unwrap();
+        let mut absent = spawning_job("keep-this", workdir.clone());
+        absent.env.inject.insert(
+            "GROK_RECEIPT_DIR".into(),
+            Secret::new(absent_dir.display().to_string()),
+        );
+        let outcome = harness(parent.clone())
+            .run(absent, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.text, "ok");
+        assert_eq!(
+            fs::read(absent_dir.join("prompt.bin")).unwrap(),
+            b"keep-this"
+        );
+
+        fs::write(workdir.join("AGENTS.md"), b"Prefer small patches.\n").unwrap();
+        let present_dir = root.path().join("present");
+        fs::create_dir(&present_dir).unwrap();
+        let mut present = spawning_job("keep-this", workdir.clone());
+        present.env.inject.insert(
+            "GROK_RECEIPT_DIR".into(),
+            Secret::new(present_dir.display().to_string()),
+        );
+        harness(parent.clone())
+            .run(present, CancellationToken::new())
+            .await
+            .unwrap();
+        let text = fs::read_to_string(present_dir.join("prompt.bin")).unwrap();
+        let carried = text.strip_suffix("keep-this").expect(&text);
+        assert!(carried.len() <= 4096, "preamble is {} bytes", carried.len());
+        assert!(carried.contains("Prefer small patches."));
+        assert!(carried.contains("--- BEGIN AGENTS.md:"));
+        let receipt = read_receipt(&present_dir);
+        assert!(
+            receipt
+                .argv
+                .iter()
+                .all(|arg| !arg.contains("Prefer small patches.") && !arg.contains("keep-this"))
+        );
+
+        let tail = "UNIQUE_ARGV_TAIL_MUST_BE_ABSENT";
+        let mut body = String::from("规则");
+        body.push_str(&"A".repeat(8_000));
+        body.push_str(tail);
+        fs::write(workdir.join("AGENTS.md"), body.as_bytes()).unwrap();
+        let bounded_dir = root.path().join("bounded");
+        fs::create_dir(&bounded_dir).unwrap();
+        let mut bounded = spawning_job("keep-this", workdir);
+        bounded.env.inject.insert(
+            "GROK_RECEIPT_DIR".into(),
+            Secret::new(bounded_dir.display().to_string()),
+        );
+        harness(parent)
+            .run(bounded, CancellationToken::new())
+            .await
+            .unwrap();
+        let bounded_text = fs::read_to_string(bounded_dir.join("prompt.bin")).unwrap();
+        let bounded_preamble = bounded_text.strip_suffix("keep-this").expect(&bounded_text);
+        assert!(
+            bounded_preamble.len() <= 4096,
+            "preamble is {} bytes",
+            bounded_preamble.len()
+        );
+        assert!(bounded_preamble.contains("[AGENTS.md argv preamble truncated]"));
+        assert!(bounded_preamble.contains('规'));
+        assert!(!bounded_preamble.contains(tail), "{bounded_preamble}");
+    }
+
     fn prompt_dirs_under(base: &Path) -> Vec<PathBuf> {
         fs::read_dir(base)
             .unwrap()
