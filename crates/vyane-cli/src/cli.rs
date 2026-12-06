@@ -151,12 +151,12 @@ pub struct McpSmokeArgs {
     )]
     pub timeout: f64,
 
-    /// Maximum tool names to print (default: 12).
+    /// Maximum tool names to print (default: 13).
     #[arg(
         long,
         value_name = "N",
         allow_negative_numbers = true,
-        default_value_t = 12
+        default_value_t = 13
     )]
     pub tool_limit: i64,
 
@@ -1992,7 +1992,7 @@ mod tests {
             panic!("expected mcp-smoke");
         };
         assert_eq!(args.timeout, 10.0);
-        assert_eq!(args.tool_limit, 12);
+        assert_eq!(args.tool_limit, 13);
         assert!(!args.json);
 
         let parsed = Cli::try_parse_from([

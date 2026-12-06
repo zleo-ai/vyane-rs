@@ -121,8 +121,8 @@ Two consequences:
 | `vyane-router` | — (independent leaf crate; `serde` only) | target selection / routing policy |
 | `vyane-workflow` | `vyane-kernel` | declarative DAG execution, bounded source bundles, atomic journals, and explicit resume |
 | `vyane-service` | `vyane-agent`, `vyane-broker`, `vyane-config`, `vyane-goal`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-message`, `vyane-protocol`, `vyane-router` | shared facade plus principal-derived `OwnerScopedService`, allowlisted run/session views, owner-scoped session control, explicit projection construction, the fresh-sessionless authority bridge, fixed-owner one-shot drivers, a paired in-process backend and its resident library supervisor; ordinary dispatch constructs none of the optional AgentRun components. When automatic routing omits a quota snapshot path, it reads `$XDG_STATE_HOME/aios/quota-snapshot.json` or `~/.local/state/aios/quota-snapshot.json` and may drop a busy subscription profile; a missing or unreadable file matches the unfiltered route, and a named target is not filtered. `vyane quota-snapshot` prints a read-only freshness view of that same file and does not change the filter. `vyane-quota` does not make that decision |
-| `vyane-mcp` | `vyane-service`, `vyane-workflow`, `rmcp` 3.3 | nine base tools plus an object-safe workflow-control port; it owns no daemon descriptor or credential; stdio dual-era handshake keeps `initialize` on 2025-11-25 and advertises MCP 2026-07-28 through discovery |
-| `vyane-cli` | every other workspace crate except `vyane-provider` (reached through `vyane-config`), plus `axum` | assembler: CLI + bearer-authenticated loopback-only REST API + authenticated local workflow daemon + twelve-tool MCP launcher with a verified daemon adapter. `vyane acp` is a separate stdio canned stub (`--stub` is optional and is the default) and does not load config, dispatch, or open storage |
+| `vyane-mcp` | `vyane-service`, `vyane-workflow`, `rmcp` 3.3 | ten base tools plus an object-safe workflow-control port; it owns no daemon descriptor or credential; stdio dual-era handshake keeps `initialize` on 2025-11-25 and advertises MCP 2026-07-28 through discovery |
+| `vyane-cli` | every other workspace crate except `vyane-provider` (reached through `vyane-config`), plus `axum` | assembler: CLI + bearer-authenticated loopback-only REST API + authenticated local workflow daemon + thirteen-tool MCP launcher with a verified daemon adapter. `vyane acp` is a separate stdio canned stub (`--stub` is optional and is the default) and does not load config, dispatch, or open storage |
 
 `ChatClient::complete_turn` is an additive typed boundary. Its default fallback
 keeps text-only clients source-compatible but delegates only when the request
@@ -722,9 +722,9 @@ policy remain open.
 
 ## Static MCP diagnostics
 
-The MCP library exposes nine base tools. Four execute or query the established
-service surface (`vyane_dispatch`, `vyane_broadcast`, `vyane_history`, and
-`vyane_sessions`). `vyane_feedback` records an owner-scoped 1-5 rating for one
+The MCP library exposes ten base tools. Five execute or query the established
+service surface (`vyane_dispatch`, `vyane_broadcast`, `vyane_history`,
+`vyane_sessions`, and `vyane_session_inspect`). `vyane_feedback` records an owner-scoped 1-5 rating for one
 of the caller's runs and `vyane_outcomes` returns read-only grouped outcome
 statistics; neither changes routing. `vyane_workflow_plan` compiles a
 caller-supplied source bundle into a static plan without contacting the daemon

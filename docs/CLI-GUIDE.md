@@ -15,11 +15,11 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains twelve tools: dispatch, broadcast,
-history, sessions, `vyane_route`, `vyane_check`, `vyane_workflow_plan`,
-`vyane_feedback`, `vyane_outcomes`, and authenticated durable workflow
-submit/status/cancel. The library's base server contains nine tools; only
-submit/status/cancel require an injected control port.
+The production CLI MCP surface contains thirteen tools: dispatch, broadcast,
+history, sessions, session inspect, `vyane_route`, `vyane_check`,
+`vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
+durable workflow submit/status/cancel. The library's base server contains ten
+tools; only submit/status/cancel require an injected control port.
 Generic success payloads have a 1 MiB cap;
 the two new diagnostics use stricter, smaller bounds. `vyane_route` is a
 Rust-side deterministic preview extension, not a same-name parity claim
@@ -129,7 +129,7 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 12. A limit of zero or less keeps an empty `tools` list; `tool_count` is
+is 13. A limit of zero or less keeps an empty `tools` list; `tool_count` is
 still the number of names the server advertised. `--json` prints one JSON
 object for scripts.
 
@@ -142,7 +142,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 12,
+  "tool_count": 13,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -154,7 +154,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 12 tool(s), 40ms
+MCP stdio smoke OK: 13 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
@@ -533,6 +533,17 @@ support:
 | `GET` | `/v1/feedback` | list your ratings, most recent first (`run_id`, `limit`) |
 | `GET` | `/v1/outcomes` | grouped outcome statistics (`group_by`, provider/status/time filters) |
 | `GET` | `/v1/sessions` | list saved sessions |
+| `GET` | `/v1/sessions/:id` | inspect one saved session |
+
+`GET /v1/sessions/:id` returns one redacted `SessionView` for the local owner.
+The body is `{ "session": ... }` and never includes the transcript, owner,
+native runtime id, workdir, or secrets. `native_resume_available` stays false.
+A missing session is `404` with `{"error":"session not found"}`. An invalid id,
+query string, or request body is `400`. Unreadable or malformed storage is
+`500` with `{"error":"session storage unavailable"}` and no storage detail.
+Inspection does not migrate legacy files, create locks, or repair permissions.
+Custom session stores must opt into read-only inspection. The same view is
+available as the MCP tool `vyane_session_inspect`.
 
 History accepts an inclusive start-time cutoff through
 `vyane history --since 2026-01-01T12:00:00Z`, the REST query parameter

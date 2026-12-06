@@ -20,6 +20,7 @@ const TOOLS: &[&str] = &[
     "vyane_history",
     "vyane_outcomes",
     "vyane_route",
+    "vyane_session_inspect",
     "vyane_sessions",
     "vyane_workflow_cancel",
     "vyane_workflow_plan",
@@ -200,7 +201,7 @@ fn mcp_smoke_human_output_lists_sorted_names() {
     let mut lines = text.lines();
     let first = lines.next().expect("status line");
     let millis = first
-        .strip_prefix("MCP stdio smoke OK: 12 tool(s), ")
+        .strip_prefix("MCP stdio smoke OK: 13 tool(s), ")
         .and_then(|rest| rest.strip_suffix("ms"))
         .expect(first);
     assert!(millis.chars().all(|ch| ch.is_ascii_digit()), "{first}");
@@ -230,7 +231,7 @@ fn mcp_smoke_zero_tool_limit_omits_the_name_line() {
     let mut lines = text.lines();
     let first = lines.next().expect("status line");
     assert!(
-        first.starts_with("MCP stdio smoke OK: 12 tool(s), ") && first.ends_with("ms"),
+        first.starts_with("MCP stdio smoke OK: 13 tool(s), ") && first.ends_with("ms"),
         "{first}"
     );
     assert!(lines.next().is_none(), "{text}");
