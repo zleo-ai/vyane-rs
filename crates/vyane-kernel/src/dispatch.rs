@@ -1669,6 +1669,10 @@ impl Dispatcher {
                         is_error,
                     });
                 }
+                // Plans are observational and `StreamDispatchEvent` has no
+                // plan variant yet, so dispatch callers do not see them. The
+                // answer and the run record do not depend on them.
+                vyane_core::HarnessStreamEvent::Plan { .. } => {}
             }),
         );
         tokio::pin!(harness_run);
