@@ -119,6 +119,14 @@
 //! still refuses a read-only sandbox before spawn, and Claude Code and Codex
 //! are unchanged.
 //!
+//! [`sandbox`] holds opt-in OS sandbox policies that no adapter calls yet: a
+//! macOS Seatbelt profile and `sandbox-exec` argv builder
+//! ([`sandbox::seatbelt`]), a Linux Landlock ruleset description and
+//! validator that makes no system call ([`sandbox::landlock`]), and
+//! [`sandbox::detect_sandbox_capabilities`], which reports the backends this
+//! host really offers. Windows reports Job Object process containment, not a
+//! filesystem or network sandbox.
+//!
 //! When the endpoint is `None`, Claude Code and the Codex CLI authenticate
 //! natively and inject nothing for auth — the scrubbed baseline is all the
 //! child sees. The generic adapter never injects endpoint auth.
@@ -152,6 +160,7 @@ mod parse;
 pub mod presence;
 mod probe;
 pub mod readonly_view;
+pub mod sandbox;
 mod spawn;
 
 pub use agents_md::{build_agents_md_context, collect_agents_md};
@@ -164,3 +173,4 @@ pub use generic::{GenericCliHarness, GenericCliOutput};
 pub use grok_build::GrokBuildHarness;
 pub use kimi_code::KimiCodeHarness;
 pub use opencode::OpencodeHarness;
+pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
