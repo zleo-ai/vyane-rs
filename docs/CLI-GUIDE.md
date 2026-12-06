@@ -170,10 +170,32 @@ returns `stopReason` `cancelled`, and frames that have not been sent yet are
 omitted. Closing stdin exits 0.
 
 This shell is separate from the service layer used by the CLI, REST, and MCP
-entry points. It does not load configuration, read credentials, dispatch a
-target, call a model, connect MCP servers named in `session/new`, or create a
-ledger, session store, or other state database. A global `--config` path is
-left unopened. `loadSession` is false. `vyane mcp` remains the tool server.
+entry points. By default (with all `VYANE_ACP_*` environment variables unset),
+`initialize` advertises empty `sessionCapabilities` and
+`mcpCapabilities: {http:false, sse:false}`, `session/load`, `session/resume`,
+`session/fork`, and `session/set_config_option` return method-not-found, and
+`session/new` accepts any JSON `mcpServers` array without dialing. Opt-in
+environment gates remain off by default:
+
+- `VYANE_ACP_PERMISSION=ask` (bounded by `VYANE_ACP_PERMISSION_TIMEOUT_MS`)
+  sends `session/request_permission` before the demo tool call and fails closed
+  on reject, cancel, timeout, error, or malformed replies.
+- `VYANE_ACP_MCP_HTTP=1` (`true`/`yes`) advertises `mcpCapabilities.http: true`,
+  validates `session/new` `mcpServers` as loopback HTTP via `AcpMcpBridge`, and
+  dials them.
+- `VYANE_ACP_WARM_IDLE=<positive ms>` keeps one warm child per session through
+  `WarmSessionManager` (applying `Keep`, `HoldForTool`, and `Recycle`, and
+  assigning a Windows `JobObject` on Windows).
+- `VYANE_ACP_JOB=0` stops only the direct child on cancel instead of closing
+  the job tree through `reap_orphan_descendants`.
+- `VYANE_ACP_CONFIG=1` (`true`/`yes`) accepts `session/set_config_option` for
+  `model`, `thought_level`, and `mode`.
+
+Even with those opt-in gates enabled, `vyane acp` does not load Vyane
+configuration, read provider credentials, dispatch a target, call a model, or
+create a ledger, session store, or other state database. A global `--config`
+path is left unopened. `loadSession` is false. `vyane mcp` remains the tool
+server.
 
 ## Static configuration JSON
 
