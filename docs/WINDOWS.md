@@ -24,9 +24,10 @@ native sandbox are still absent. Windows does implement Job Object containment,
 orphan-descendant reaping on job close, birth-fingerprint daemon termination,
 loopback datagram daemon stop, sibling-lock ledger/audit concurrency, and
 `securefile` privacy checks. `vyane_harness::sandbox::detect_sandbox_capabilities`
-reports `SandboxBackend::WindowsJobObject` (`process_tree: true`,
-`filesystem: false`, `network: false`): those controls are process-tree
-containment, not an OS sandbox. See the boundary below.
+(and the path-free `vyane_service::sandbox_capability_report` /
+`VyaneService::self_check` view) reports `SandboxBackend::WindowsJobObject`
+(`process_tree: true`, `filesystem: false`, `network: false`): those controls
+are process-tree containment, not an OS sandbox. See the boundary below.
 
 ## Offline checks and platform coverage
 
@@ -79,8 +80,8 @@ CLI contracts. The platform split in source is:
   lifecycle cases on Windows.
 - Harness children take the same kind of job from
   `vyane-harness` `spawn_with_job` / `attach_child_to_job` (including
-  `ResidentChild::spawn` used by the explicitly constructed resident
-  `CodexAppServerHarness`). After the direct child exits,
+  `ResidentChild::spawn` used by `CodexAppServerHarness`, wired via explicit
+  `AssemblerFactory::make_codex_app_server`). After the direct child exits,
   `cleanup_residual_job` polls `JobObject::active_processes` and can call
   `TerminateJobObject`. This is tree containment for that spawn. It is not a
   Linux pid-namespace, bubblewrap, Landlock, or Seatbelt sandbox.
