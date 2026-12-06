@@ -1181,6 +1181,12 @@ pub struct DispatchArgs {
     /// Continue or create a logical session id.
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+    /// Resume a native harness session by the id an earlier run reported
+    /// (`native_session_id`). Single read-only target on claude-code,
+    /// codex-cli, cursor-cli or grok-build only. Cannot be combined with
+    /// `--session`, `--detach` or `--target auto`.
+    #[arg(long, value_name = "NATIVE_ID", conflicts_with_all = ["session", "detach"])]
+    pub resume: Option<String>,
     /// System prompt for direct HTTP, appended instructions for harnesses.
     #[arg(long, value_name = "TEXT")]
     pub system: Option<String>,

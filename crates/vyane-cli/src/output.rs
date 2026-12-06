@@ -15,6 +15,10 @@ pub struct RunJson {
     pub record: RunRecord,
     pub output: Option<String>,
     pub persistence: DispatchPersistence,
+    /// Native harness session id to pass back with `--resume`, when the
+    /// harness reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

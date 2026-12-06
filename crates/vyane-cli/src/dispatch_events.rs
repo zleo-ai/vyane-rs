@@ -59,6 +59,9 @@ struct StartBody<'a> {
     sandbox: Sandbox,
     /// Number of targets in the failover chain; 1 means no failover.
     chain_length: usize,
+    /// Native session handle the caller asked to resume, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<&'a str>,
 }
 
 pub(crate) struct StartEvent<'a> {
@@ -66,6 +69,7 @@ pub(crate) struct StartEvent<'a> {
     pub first: &'a vyane_core::BoundTarget,
     pub sandbox: Sandbox,
     pub chain_length: usize,
+    pub resume: Option<&'a str>,
 }
 
 pub(crate) fn emit_start(start: StartEvent<'_>) {
@@ -77,6 +81,7 @@ pub(crate) fn emit_start(start: StartEvent<'_>) {
             transport: start.first.transport,
             sandbox: start.sandbox,
             chain_length: start.chain_length,
+            resume: start.resume,
         },
     );
 }
@@ -118,6 +123,9 @@ struct ResultBody<'a> {
     attempts: usize,
     duration_ms: i64,
     persistence: DispatchPersistence,
+    /// Native harness session id to pass back with `--resume`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_session_id: Option<&'a str>,
 }
 
 /// Emit the optional `usage` event followed by the terminal `result` event.
@@ -139,6 +147,7 @@ pub(crate) fn emit_outcome(outcome: &DispatchOutcome) {
             attempts: record.attempts.len(),
             duration_ms: (record.finished_at - record.started_at).num_milliseconds(),
             persistence: outcome.persistence,
+            native_session_id: outcome.native_session_id.as_deref(),
         },
     );
 }

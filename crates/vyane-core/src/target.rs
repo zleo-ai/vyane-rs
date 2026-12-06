@@ -134,6 +134,17 @@ impl HarnessKind {
         }
     }
 
+    /// Whether the adapter for this harness passes a native session handle
+    /// to its CLI (`claude-code`, `codex-cli`, `cursor-cli`, `grok-build`).
+    #[must_use]
+    pub fn supports_native_resume(&self) -> bool {
+        match self {
+            Self::ClaudeCode | Self::CodexCli => true,
+            Self::Other(name) => matches!(name.as_str(), "cursor-cli" | "grok-build"),
+            Self::OpenCode => false,
+        }
+    }
+
     /// Whether this harness is a supported CLI harness (built-in pool or
     /// explicit-only).
     #[must_use]
