@@ -2551,6 +2551,7 @@ dependencies = [
  "url",
  "uuid",
  "vyane-core",
+ "vyane-protocol",
  "winapi-util",
 ]
 

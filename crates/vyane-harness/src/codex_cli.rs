@@ -102,7 +102,7 @@ impl Default for CodexCliHarness {
 /// Verified against `codex exec --help`: possible values are `read-only`,
 /// `workspace-write`, `danger-full-access`. Vyane's `ReadOnly`/`Write`/`Full`
 /// map straight onto them; the mapping never grants more than asked.
-fn sandbox_value(sandbox: Sandbox) -> &'static str {
+pub(crate) fn sandbox_value(sandbox: Sandbox) -> &'static str {
     match sandbox {
         Sandbox::ReadOnly => "read-only",
         Sandbox::Write => "workspace-write",

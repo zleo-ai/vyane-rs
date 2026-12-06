@@ -109,6 +109,17 @@
 //! command configuration and the auto, failover, and broadcast pools do not
 //! select it.
 //!
+//! [`CodexAppServerHarness`] keeps one resident `codex app-server` child and
+//! drives it over stdio JSON-RPC 2.0 (`initialize`, `thread/start` or
+//! `thread/resume`, `turn/start`, `turn/interrupt`). The child is spawned
+//! through the same scrubbed-environment, process-group, and Windows Job
+//! Object path as the one-shot adapters. Approval requests are declined unless
+//! the caller installs a handler. Cancellation and timeout interrupt the turn
+//! and kill the child tree if the interrupt is not honoured in time. A
+//! malformed frame or an early exit fails closed and kills the tree. Callers
+//! construct this adapter directly; the default pools do not select it, and
+//! [`CodexCliHarness`] is unchanged.
+//!
 //! [`readonly_view`] builds a bubblewrap argv prefix that bind-mounts the host
 //! read-only, with explicit writable directories and hidden-path mounts.
 //! [`AgyHarness`] wraps one read-only `agy` `stream-json` turn inside that
@@ -149,6 +160,7 @@ pub mod agents_md;
 pub mod agy;
 mod claude_code;
 mod codebuddy;
+mod codex_app_server;
 mod codex_cli;
 mod cursor_cli;
 mod generic;
@@ -167,6 +179,10 @@ pub use agents_md::{build_agents_md_context, collect_agents_md};
 pub use agy::AgyHarness;
 pub use claude_code::ClaudeCodeHarness;
 pub use codebuddy::CodebuddyHarness;
+pub use codex_app_server::{
+    CodexAppServerHarness, CodexApprovalHandler,
+    MAX_ANSWER_BYTES as CODEX_APP_SERVER_MAX_ANSWER_BYTES,
+};
 pub use codex_cli::CodexCliHarness;
 pub use cursor_cli::CursorCliHarness;
 pub use generic::{GenericCliHarness, GenericCliOutput};
@@ -174,3 +190,7 @@ pub use grok_build::GrokBuildHarness;
 pub use kimi_code::KimiCodeHarness;
 pub use opencode::OpencodeHarness;
 pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
+pub use vyane_protocol::codex_app_server::{
+    ApprovalDecision as CodexApprovalDecision, ApprovalKind as CodexApprovalKind,
+    ApprovalRequest as CodexApprovalRequest,
+};
