@@ -1,7 +1,7 @@
 [package]
 name = "vyane-protocol"
-description = "Wire-protocol chat clients: OpenAI Chat, Anthropic Messages, OpenAI Responses"
-keywords = ["ai", "llm", "openai", "anthropic", "http"]
+description = "Wire-protocol chat clients: OpenAI Chat, Anthropic Messages, OpenAI Responses, Gemini"
+keywords = ["ai", "llm", "openai", "anthropic", "gemini"]
 categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
 edition.workspace = true

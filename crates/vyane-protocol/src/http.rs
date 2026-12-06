@@ -1,4 +1,6 @@
+use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -22,6 +24,23 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// would otherwise allow an endpoint to buffer an unbounded body.
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum error-body prefix retained while building a sanitized status error.
+/// The rest of the body is discarded and never copied into the error.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+type StatusFormat = dyn Fn(ErrorKind, StatusCode, &[u8]) -> VyaneError + Send + Sync;
+
+#[derive(Clone)]
+struct StatusFormatter {
+    format: Arc<StatusFormat>,
+}
+
+impl fmt::Debug for StatusFormatter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("StatusFormatter(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClientOptions {
     pub retry: RetryConfig,
@@ -33,6 +52,7 @@ pub(crate) struct HttpClient {
     endpoint: Endpoint,
     client: reqwest::Client,
     options: ClientOptions,
+    status_formatter: Option<StatusFormatter>,
 }
 
 impl HttpClient {
@@ -54,16 +74,49 @@ impl HttpClient {
             endpoint,
             client,
             options,
+            status_formatter: None,
         })
     }
 
-    pub(crate) fn url(&self, path: &str) -> Result<Url> {
-        join_url(&self.endpoint.base_url, path)
+    /// Replace the status-only HTTP error with a caller-supplied formatter.
+    ///
+    /// The formatter receives at most [`MAX_ERROR_BODY_BYTES`] of the response
+    /// body. Callers that surface a detail must keep it bounded and free of
+    /// credentials; the default formatter never reads the body.
+    pub(crate) fn with_status_formatter<F>(mut self, format: F) -> Self
+    where
+        F: Fn(ErrorKind, StatusCode, &[u8]) -> VyaneError + Send + Sync + 'static,
+    {
+        self.status_formatter = Some(StatusFormatter {
+            format: Arc::new(format),
+        });
+        self
     }
 
-    pub(crate) async fn post_json<T, U, F>(
+    pub(crate) fn url_with_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Url> {
+        let mut url = join_url(&self.endpoint.base_url, path)?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
+    pub(crate) async fn post_json<T, U, F>(&self, path: &str, body: T, decorate: F) -> Result<U>
+    where
+        T: Serialize + Clone,
+        U: DeserializeOwned,
+        F: Fn(RequestBuilder) -> RequestBuilder + Copy,
+    {
+        self.post_json_query(path, &[], body, decorate).await
+    }
+
+    pub(crate) async fn post_json_query<T, U, F>(
         &self,
-        path: &'static str,
+        path: &str,
+        query: &[(&str, &str)],
         body: T,
         decorate: F,
     ) -> Result<U>
@@ -74,26 +127,26 @@ impl HttpClient {
     {
         let mut last_error = None;
         for attempt in 1..=self.options.retry.max_attempts() {
-            let request = self.request(path, &body, decorate)?;
+            let request = self.request(path, query, &body, decorate)?;
             match request.send().await {
                 Ok(response) => match classify_status(response.status()) {
                     StatusClass::Success => return parse_json(response).await,
                     StatusClass::Retryable(kind) => {
-                        let status = response.status();
                         let delay = self
                             .options
                             .retry
                             .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(attempt));
-                        last_error = Some(status_error(kind, status));
+                        let error = self.error_for_response(kind, response).await;
                         if self.options.retry.should_retry(attempt) {
+                            last_error = Some(error);
                             self.options.retry.sleep(delay).await;
                             continue;
                         }
-                        return Err(status_error(kind, status));
+                        return Err(error);
                     }
                     StatusClass::Terminal(kind) => {
-                        return Err(status_error(kind, response.status()));
+                        return Err(self.error_for_response(kind, response).await);
                     }
                 },
                 Err(error) => {
@@ -130,7 +183,7 @@ impl HttpClient {
     /// policy.
     pub(crate) async fn post_json_authorized<T, U, F>(
         &self,
-        path: &'static str,
+        path: &str,
         body: T,
         decorate: F,
         turn: u32,
@@ -155,7 +208,7 @@ impl HttpClient {
     /// reusable authorization token.
     pub(crate) async fn post_json_authorized_effect<T, U, F>(
         &self,
-        path: &'static str,
+        path: &str,
         body: T,
         decorate: F,
         authority: &dyn NativeExecutionAuthority,
@@ -173,7 +226,7 @@ impl HttpClient {
 
     async fn post_json_authorized_with<T, U, F, E>(
         &self,
-        path: &'static str,
+        path: &str,
         body: T,
         decorate: F,
         authority: &dyn NativeExecutionAuthority,
@@ -189,7 +242,7 @@ impl HttpClient {
         let mut last_error = None;
         for wire_attempt in 1..=self.options.retry.max_attempts() {
             check_cancelled(cancel)?;
-            let request = self.request(path, &body, decorate)?;
+            let request = self.request(path, &[], &body, decorate)?;
             let revalidation = authority.revalidate(effect_for_attempt(wire_attempt));
             tokio::select! {
                 biased;
@@ -209,21 +262,21 @@ impl HttpClient {
                         return parse_json_or_cancel(response, cancel).await;
                     }
                     StatusClass::Retryable(kind) => {
-                        let status = response.status();
                         let delay = self
                             .options
                             .retry
                             .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(wire_attempt));
-                        last_error = Some(status_error(kind, status));
+                        let error = self.error_for_response(kind, response).await;
                         if self.options.retry.should_retry(wire_attempt) {
+                            last_error = Some(error);
                             sleep_or_cancel(&self.options.retry, delay, cancel).await?;
                             continue;
                         }
-                        return Err(status_error(kind, status));
+                        return Err(error);
                     }
                     StatusClass::Terminal(kind) => {
-                        return Err(status_error(kind, response.status()));
+                        return Err(self.error_for_response(kind, response).await);
                     }
                 },
                 Err(error) => {
@@ -255,7 +308,21 @@ impl HttpClient {
 
     pub(crate) async fn post_stream<T, F>(
         &self,
-        path: &'static str,
+        path: &str,
+        body: T,
+        decorate: F,
+    ) -> Result<Response>
+    where
+        T: Serialize + Clone,
+        F: Fn(RequestBuilder) -> RequestBuilder + Copy,
+    {
+        self.post_stream_query(path, &[], body, decorate).await
+    }
+
+    pub(crate) async fn post_stream_query<T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
         body: T,
         decorate: F,
     ) -> Result<Response>
@@ -265,26 +332,26 @@ impl HttpClient {
     {
         let mut last_error = None;
         for attempt in 1..=self.options.retry.max_attempts() {
-            let request = self.request(path, &body, decorate)?;
+            let request = self.request(path, query, &body, decorate)?;
             match request.send().await {
                 Ok(response) => match classify_status(response.status()) {
                     StatusClass::Success => return Ok(response),
                     StatusClass::Retryable(kind) => {
-                        let status = response.status();
                         let delay = self
                             .options
                             .retry
                             .retry_after(response.headers())
                             .unwrap_or_else(|| self.options.retry.delay_for(attempt));
-                        last_error = Some(status_error(kind, status));
+                        let error = self.error_for_response(kind, response).await;
                         if self.options.retry.should_retry(attempt) {
+                            last_error = Some(error);
                             self.options.retry.sleep(delay).await;
                             continue;
                         }
-                        return Err(status_error(kind, status));
+                        return Err(error);
                     }
                     StatusClass::Terminal(kind) => {
-                        return Err(status_error(kind, response.status()));
+                        return Err(self.error_for_response(kind, response).await);
                     }
                 },
                 Err(error) => {
@@ -313,18 +380,33 @@ impl HttpClient {
         }))
     }
 
-    fn request<T, F>(&self, path: &'static str, body: &T, decorate: F) -> Result<RequestBuilder>
+    fn request<T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: &T,
+        decorate: F,
+    ) -> Result<RequestBuilder>
     where
         T: Serialize,
         F: Fn(RequestBuilder) -> RequestBuilder,
     {
-        let url = self.url(path)?;
+        let url = self.url_with_query(path, query)?;
         let mut request = self.client.post(url).json(body);
         if let Some(timeout) = self.options.request_timeout {
             request = request.timeout(timeout);
         }
         request = self.apply_auth(request);
         Ok(decorate(request))
+    }
+
+    async fn error_for_response(&self, kind: ErrorKind, response: Response) -> VyaneError {
+        let status = response.status();
+        let Some(formatter) = &self.status_formatter else {
+            return status_error(kind, status);
+        };
+        let body = read_bounded_prefix(response, MAX_ERROR_BODY_BYTES).await;
+        (formatter.format)(kind, status, &body)
     }
 
     fn apply_auth(&self, request: RequestBuilder) -> RequestBuilder {
@@ -371,6 +453,26 @@ async fn parse_json_or_cancel<T: DeserializeOwned>(
 
 pub(crate) fn status_error(kind: ErrorKind, status: StatusCode) -> VyaneError {
     VyaneError::new(kind, format!("HTTP status {}", status.as_u16()))
+}
+
+async fn read_bounded_prefix(response: Response, max: usize) -> Vec<u8> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while body.len() < max {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let room = max.saturating_sub(body.len());
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    body
 }
 
 pub(crate) fn reqwest_error_kind(error: &reqwest::Error) -> ErrorKind {
@@ -619,6 +721,28 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[test]
+    fn url_with_query_keeps_colon_action_and_appends_alt() {
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: "https://example.test/v1beta".to_string(),
+                auth: None,
+            },
+            ClientOptions::default(),
+        )
+        .expect("client");
+        let url = client
+            .url_with_query(
+                "models/gemini-2.5-flash:streamGenerateContent",
+                &[("alt", "sse")],
+            )
+            .expect("url");
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+    }
 
     #[test]
     fn join_url_does_not_duplicate_v1() {

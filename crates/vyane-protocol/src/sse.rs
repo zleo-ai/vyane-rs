@@ -11,11 +11,13 @@
 //! | OpenAI Chat | `choices[].finish_reason` | a later `choices: []` chunk (`include_usage`) | `data: [DONE]` |
 //! | Anthropic Messages | `message_delta.delta.stop_reason` | `message_start.message.usage`, then cumulative `message_delta.usage` | `message_stop` |
 //! | OpenAI Responses | `response.incomplete` details | `response.completed` / `response.incomplete` | those two events |
+//! | Gemini generateContent | `candidates[].finishReason` | `usageMetadata` (a later total replaces the earlier one) | EOF after a finish reason |
 //!
 //! So a finish reason is only recorded when it is seen; `Done` is emitted when
 //! the protocol's end-of-stream marker arrives. EOF before that marker is a
 //! transport error (see [`SseDecoder::finish`]), except that an OpenAI Chat
-//! stream that already reported a finish reason may omit `[DONE]`.
+//! stream that already reported a finish reason may omit `[DONE]`, and a
+//! Gemini stream may end at EOF once `finishReason` has been seen.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -35,6 +37,7 @@ pub(crate) enum StreamProtocol {
     OpenAiChat,
     Anthropic,
     OpenAiResponses,
+    Gemini,
 }
 
 pub(crate) fn response_to_stream(
@@ -149,7 +152,9 @@ impl SseDecoder {
     /// (`message_stop`, `response.completed` / `response.incomplete`), so
     /// EOF before it means the output was cut off and is an error. OpenAI
     /// Chat is accepted without `[DONE]` once a `finish_reason` has been
-    /// seen (some compatible servers omit `[DONE]`), but not before.
+    /// seen (some compatible servers omit `[DONE]`), and Gemini is accepted
+    /// at EOF once `finishReason` has been seen. Neither is accepted before
+    /// that reason.
     ///
     /// The error is [`ErrorKind::Transport`]: the connection closed
     /// mid-response, which at this layer is the same failure as a stream
@@ -171,7 +176,7 @@ impl SseDecoder {
             return out;
         }
         let complete_at_eof = match protocol {
-            StreamProtocol::OpenAiChat => self.finish_reason.is_some(),
+            StreamProtocol::OpenAiChat | StreamProtocol::Gemini => self.finish_reason.is_some(),
             StreamProtocol::Anthropic | StreamProtocol::OpenAiResponses => false,
         };
         if complete_at_eof {
@@ -248,6 +253,7 @@ impl SseDecoder {
             StreamProtocol::OpenAiChat => parse_openai_chat(&data),
             StreamProtocol::Anthropic => parse_anthropic(&data),
             StreamProtocol::OpenAiResponses => parse_openai_responses(&data),
+            StreamProtocol::Gemini => parse_gemini(&data),
         };
         let signals = match parsed {
             Ok(signals) => signals,
@@ -627,6 +633,30 @@ fn responses_terminal(value: &Value, finish_reason: Option<String>) -> Result<Ve
     }
     signals.push(Signal::End);
     Ok(signals)
+}
+
+/// Parse one Gemini `streamGenerateContent?alt=sse` JSON object.
+///
+/// Each event is a generateContent response. Text parts are deltas, parts
+/// with `thought: true` are reasoning deltas, and `finishReason` is held
+/// until EOF. Malformed JSON is a static protocol error and does not copy
+/// the frame into the error.
+fn parse_gemini(data: &str) -> Result<Vec<Signal>> {
+    crate::gemini::stream_signals(data).map(|signals| {
+        signals
+            .into_iter()
+            .map(|signal| match signal {
+                crate::gemini::GeminiStreamSignal::Text(text) => {
+                    Signal::Event(StreamEvent::Delta(text))
+                }
+                crate::gemini::GeminiStreamSignal::Thought(text) => {
+                    Signal::Event(StreamEvent::ReasoningDelta(text))
+                }
+                crate::gemini::GeminiStreamSignal::Usage(usage) => Signal::UsageTotal(usage),
+                crate::gemini::GeminiStreamSignal::Finish(reason) => Signal::FinishReason(reason),
+            })
+            .collect()
+    })
 }
 
 /// `response.incomplete` carries `response.incomplete_details.reason`,
@@ -1369,10 +1399,89 @@ data: {"type":"message_stop"}
             StreamProtocol::OpenAiChat,
             StreamProtocol::Anthropic,
             StreamProtocol::OpenAiResponses,
+            StreamProtocol::Gemini,
         ] {
             let events = decode_in_chunks(b"", 1, protocol);
             assert_eq!(events.len(), 1, "{protocol:?}");
             assert_eq!(events[0].as_ref().unwrap_err().kind, ErrorKind::Transport);
         }
+    }
+
+    /// Gemini SSE: thought parts stay out of the answer, usage is a total,
+    /// and EOF after `finishReason` completes the stream.
+    #[test]
+    fn gemini_stream_splits_thoughts_usage_and_finish_across_chunks() {
+        let fixture = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Plan.\",\"thought\":true},{\"text\":\"Hel\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":2,\"cachedContentTokenCount\":3}}\n\n",
+        );
+        let events = decode_fixture(fixture.as_bytes(), StreamProtocol::Gemini);
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(matches!(&events[0], StreamEvent::ReasoningDelta(text) if text == "Plan."));
+        assert!(matches!(&events[1], StreamEvent::Delta(text) if text == "Hel"));
+        assert!(matches!(&events[2], StreamEvent::Delta(text) if text == "lo"));
+        assert!(matches!(
+            &events[3],
+            StreamEvent::Usage(usage) if *usage == Usage {
+                input_tokens: 11,
+                output_tokens: 4,
+                reasoning_tokens: Some(2),
+                cached_input_tokens: Some(3),
+            }
+        ));
+        assert!(matches!(
+            &events[4],
+            StreamEvent::Done { finish_reason: Some(reason) } if reason == "STOP"
+        ));
+    }
+
+    /// A later `usageMetadata` replaces the earlier total, and it is still
+    /// delivered when it arrives after `finishReason`.
+    #[test]
+    fn gemini_usage_after_finish_reason_is_not_summed() {
+        let events = decode_fixture(
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1}}\n\n",
+                "data: {\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":1}}\n\n",
+            )
+            .as_bytes(),
+            StreamProtocol::Gemini,
+        );
+        assert_eq!(
+            consume_like_kernel(events.iter().cloned().map(Ok)),
+            ("a".into(), 5, 2)
+        );
+        assert!(matches!(
+            events
+                .iter()
+                .find(|event| matches!(event, StreamEvent::Usage(_))),
+            Some(StreamEvent::Usage(Usage {
+                reasoning_tokens: Some(1),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn gemini_malformed_frame_is_a_static_protocol_error() {
+        let mut decoder = SseDecoder::default();
+        let events = decoder.push(b"data: {nope CANARY_FRAME}\n\n", StreamProtocol::Gemini);
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol);
+        assert_eq!(error.message, "malformed Gemini SSE JSON");
+        assert!(!error.message.contains("CANARY_FRAME"));
+        assert!(!error.to_string().contains("CANARY_FRAME"));
+    }
+
+    #[test]
+    fn gemini_eof_without_finish_reason_is_transport_error() {
+        let events = decode_in_chunks(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}\n\n",
+            usize::MAX,
+            StreamProtocol::Gemini,
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(&events[0], Ok(StreamEvent::Delta(text)) if text == "half"));
+        assert_eq!(events[1].as_ref().unwrap_err().kind, ErrorKind::Transport);
     }
 }
