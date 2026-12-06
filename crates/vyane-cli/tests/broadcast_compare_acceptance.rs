@@ -105,7 +105,9 @@ impl Fixture {
 ///
 /// Windows process and socket startup still need the parent system variables.
 /// `USERPROFILE` is set beside `HOME` so a Windows home lookup stays inside
-/// the fixture.
+/// the fixture. `LLVM_PROFILE_FILE` is restored when the collector set it:
+/// `env_clear` would otherwise drop that absolute path, and an instrumented
+/// child would write `default_*.profraw` into this directory.
 fn isolate(command: &mut Command, root: &Path) {
     command
         .env_clear()
@@ -119,6 +121,9 @@ fn isolate(command: &mut Command, root: &Path) {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile_file);
     }
 }
 
@@ -340,7 +345,16 @@ fn comparison_limit_validation_does_not_initialize_runtime_storage() {
         .code(2)
         .stdout("")
         .stderr(predicates::str::contains("at most 64 targets"));
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    let mut entries: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["config.toml"],
+        "comparison limit validation must not initialize runtime storage"
+    );
 }
 
 #[test]
