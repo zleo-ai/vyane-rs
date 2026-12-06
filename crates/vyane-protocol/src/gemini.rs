@@ -5,8 +5,8 @@
 //! Error bodies contribute at most a bounded status token; the body itself is
 //! not copied into the error.
 //!
-//! `vyane_core::Protocol` has no Gemini variant, so the operations are
-//! inherent methods with the same shapes as `vyane_core::ChatClient`.
+//! [`vyane_core::Protocol::Gemini`] selects this wire client. The operations
+//! are inherent methods with the same shapes as `vyane_core::ChatClient`.
 
 use std::collections::BTreeMap;
 
