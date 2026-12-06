@@ -9,6 +9,9 @@ use futures::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::enrichment::{
+    QuotaEnrichmentError, QuotaEnrichmentInput, QuotaRefreshReport, enrich_snapshots,
+};
 use crate::refresh_failures::{
     QuotaAnomalyEvent, QuotaRefreshFailureTracker, RefreshCardObservation, RefreshCardStatus,
 };
@@ -464,6 +467,42 @@ impl QuotaSnapshotRunner {
             .collect::<Vec<_>>();
         let events = tracker.observe(owner_user_id, &observations, threshold, None);
         (snapshots, events)
+    }
+
+    /// [`Self::refresh`] plus caller-supplied fee and price enrichment.
+    ///
+    /// `input` is validated before any connector is read, so a rejected
+    /// input reads nothing and leaves `tracker` unchanged. On success the
+    /// read and the tracker update are exactly those of [`Self::refresh`].
+    /// [`QuotaRefreshReport::failing_paths`] lists every tracker row whose
+    /// consecutive error count is above zero after this read.
+    /// [`QuotaRefreshReport::enrichment`] is [`enrich_snapshots`] over the
+    /// returned snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`QuotaEnrichmentInput::validate`].
+    pub async fn refresh_enriched(
+        &self,
+        tracker: &mut QuotaRefreshFailureTracker,
+        owner_user_id: Option<&str>,
+        threshold: Option<usize>,
+        input: &QuotaEnrichmentInput,
+    ) -> Result<QuotaRefreshReport, QuotaEnrichmentError> {
+        input.validate()?;
+        let (snapshots, events) = self.refresh(tracker, owner_user_id, threshold).await;
+        let failing_paths = tracker
+            .snapshot()
+            .into_iter()
+            .filter(|(_, state)| state.consecutive_errors > 0)
+            .collect();
+        let enrichment = enrich_snapshots(&snapshots, input)?;
+        Ok(QuotaRefreshReport {
+            snapshots,
+            events,
+            failing_paths,
+            enrichment,
+        })
     }
 }
 
