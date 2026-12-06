@@ -5,7 +5,10 @@
 //! credentials, an empty bearer token, and a zero timeout before a socket is
 //! opened. The client disables proxies and redirects, does not send an
 //! `Origin` header, and stops reading a response body once it exceeds
-//! [`MAX_MCP_HTTP_RESPONSE_BYTES`].
+//! [`MAX_MCP_HTTP_RESPONSE_BYTES`]. An SSE body may carry notifications ahead
+//! of the JSON-RPC response; those events are skipped until the message with
+//! the request id arrives. `initialize` clears any stored session first and
+//! accepts only the protocol versions this client speaks.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -23,6 +26,13 @@ pub const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 200_000;
 
 /// Protocol version offered in `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Versions this client can finish a handshake with.
+///
+/// The request offers [`MCP_PROTOCOL_VERSION`]. The server may answer with
+/// that version or an older revision this client still speaks. Anything else
+/// is rejected and the client stays uninitialized.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", MCP_PROTOCOL_VERSION];
 
 const MAX_ENDPOINT_BYTES: usize = 2048;
 const MAX_BEARER_BYTES: usize = 4096;
@@ -54,6 +64,8 @@ pub enum McpHttpError {
     HttpStatus { status: u16 },
     #[error("MCP HTTP response was not a JSON-RPC result")]
     Protocol,
+    #[error("MCP HTTP server protocol version is not supported")]
+    UnsupportedProtocolVersion,
     #[error("MCP HTTP JSON-RPC error {code}")]
     JsonRpc { code: i64 },
     #[error("MCP HTTP client is not initialized")]
@@ -181,8 +193,16 @@ impl McpHttpClient {
     }
 
     /// Perform MCP `initialize`, then send `notifications/initialized`.
+    ///
+    /// Stored session state is cleared before the request, so a later call
+    /// does not send the previous `Mcp-Session-Id`. An unsupported
+    /// `protocolVersion` returns [`McpHttpError::UnsupportedProtocolVersion`]
+    /// and leaves the client uninitialized.
     pub async fn initialize(&self) -> Result<McpServerInfo, McpHttpError> {
         let mut state = self.state.lock().await;
+        state.session_id = None;
+        state.protocol_version = MCP_PROTOCOL_VERSION.to_string();
+        state.initialized = false;
         let params = json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
@@ -193,6 +213,9 @@ impl McpHttpClient {
         });
         let rpc = self.post_request(&mut state, "initialize", &params).await?;
         let info = parse_server_info(&rpc.result)?;
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&info.protocol_version.as_str()) {
+            return Err(McpHttpError::UnsupportedProtocolVersion);
+        }
         self.post_notification(
             "notifications/initialized",
             &json!({}),
@@ -268,9 +291,7 @@ impl McpHttpClient {
                 status: status.as_u16(),
             });
         }
-        let content_type = content_type_of(&response);
-        let bytes = read_capped_body(response).await?;
-        let payload = decode_payload(&content_type, &bytes)?;
+        let payload = read_jsonrpc_message(response, id).await?;
         let result = match_result(&payload, id)?;
         Ok(RpcSuccess {
             result,
@@ -488,53 +509,123 @@ async fn read_capped_body(response: reqwest::Response) -> Result<Vec<u8>, McpHtt
     Ok(body)
 }
 
-fn decode_payload(content_type: &str, body: &[u8]) -> Result<Value, McpHttpError> {
+async fn read_jsonrpc_message(response: reqwest::Response, id: u64) -> Result<Value, McpHttpError> {
+    let content_type = content_type_of(&response);
     let media_type = content_type.split(';').next().unwrap_or("").trim();
     if media_type.eq_ignore_ascii_case("application/json") {
-        return serde_json::from_slice(body).map_err(|_| McpHttpError::Protocol);
+        let bytes = read_capped_body(response).await?;
+        return serde_json::from_slice(&bytes).map_err(|_| McpHttpError::Protocol);
     }
     if media_type.eq_ignore_ascii_case("text/event-stream") {
-        return first_sse_json(body);
+        return read_matching_sse(response, id).await;
     }
     Err(McpHttpError::Protocol)
 }
 
-fn first_sse_json(body: &[u8]) -> Result<Value, McpHttpError> {
-    let text = std::str::from_utf8(body).map_err(|_| McpHttpError::Protocol)?;
-    let mut data_lines: Vec<&str> = Vec::new();
-    for line in text.split('\n') {
+/// Read SSE until the first JSON-RPC message whose id matches `id`.
+///
+/// Notifications and responses for some other id are skipped. Reading stops
+/// at that match, so a server that keeps the stream open is not required to
+/// close it.
+async fn read_matching_sse(response: reqwest::Response, id: u64) -> Result<Value, McpHttpError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > response_cap_u64())
+    {
+        return Err(McpHttpError::ResponseTooLarge);
+    }
+    let mut stream = response.bytes_stream();
+    let mut pending = Vec::new();
+    let mut total = 0usize;
+    let mut assembler = SseAssembler::default();
+    loop {
+        if let Some(found) = consume_sse_lines(&mut pending, &mut assembler, id)? {
+            return Ok(found);
+        }
+        let Some(next) = stream.next().await else {
+            break;
+        };
+        let chunk = next.map_err(map_transport)?;
+        let next_total = total.saturating_add(chunk.len());
+        if next_total > MAX_MCP_HTTP_RESPONSE_BYTES {
+            return Err(McpHttpError::ResponseTooLarge);
+        }
+        total = next_total;
+        pending.extend_from_slice(&chunk);
+    }
+    if let Some(found) = consume_sse_lines(&mut pending, &mut assembler, id)? {
+        return Ok(found);
+    }
+    if !pending.is_empty() {
+        let line = std::str::from_utf8(&pending).map_err(|_| McpHttpError::Protocol)?;
         let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if let Some(value) = take_sse_json(&mut data_lines)? {
-                return Ok(value);
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        if let Some(found) = push_sse_line(&mut assembler, line, id)? {
+            return Ok(found);
         }
     }
-    take_sse_json(&mut data_lines)?.ok_or(McpHttpError::Protocol)
+    take_sse_match(&mut assembler, id)?.ok_or(McpHttpError::Protocol)
 }
 
-fn take_sse_json(data_lines: &mut Vec<&str>) -> Result<Option<Value>, McpHttpError> {
-    if data_lines.is_empty() {
+#[derive(Default)]
+struct SseAssembler {
+    data_lines: Vec<String>,
+}
+
+fn consume_sse_lines(
+    pending: &mut Vec<u8>,
+    assembler: &mut SseAssembler,
+    id: u64,
+) -> Result<Option<Value>, McpHttpError> {
+    loop {
+        let Some(pos) = pending.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        let line: Vec<u8> = pending.drain(..=pos).collect();
+        let line = &line[..line.len() - 1];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = std::str::from_utf8(line).map_err(|_| McpHttpError::Protocol)?;
+        if let Some(found) = push_sse_line(assembler, line, id)? {
+            return Ok(Some(found));
+        }
+    }
+}
+
+fn push_sse_line(
+    assembler: &mut SseAssembler,
+    line: &str,
+    id: u64,
+) -> Result<Option<Value>, McpHttpError> {
+    if line.is_empty() {
+        return take_sse_match(assembler, id);
+    }
+    if line.starts_with(':') {
         return Ok(None);
     }
-    let data = data_lines.join("\n");
-    data_lines.clear();
+    if let Some(rest) = line.strip_prefix("data:") {
+        assembler
+            .data_lines
+            .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+    }
+    Ok(None)
+}
+
+fn take_sse_match(assembler: &mut SseAssembler, id: u64) -> Result<Option<Value>, McpHttpError> {
+    if assembler.data_lines.is_empty() {
+        return Ok(None);
+    }
+    let data = assembler.data_lines.join("\n");
+    assembler.data_lines.clear();
     if data == "[DONE]" {
         return Ok(None);
     }
     let value: Value = serde_json::from_str(&data).map_err(|_| McpHttpError::Protocol)?;
-    if value.get("jsonrpc").is_some() {
-        Ok(Some(value))
-    } else {
-        Ok(None)
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Ok(None);
     }
+    if value.get("id").and_then(Value::as_u64) == Some(id) {
+        return Ok(Some(value));
+    }
+    Ok(None)
 }
 
 fn match_result(payload: &Value, id: u64) -> Result<Value, McpHttpError> {
@@ -641,5 +732,17 @@ fn optional_string(value: &Value, key: &str) -> Result<Option<String>, McpHttpEr
         Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
         Some(Value::String(_)) => Ok(None),
         Some(_) => Err(McpHttpError::Protocol),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+
+    #[test]
+    fn offered_protocol_version_is_supported() {
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&MCP_PROTOCOL_VERSION));
+        assert!(!SUPPORTED_PROTOCOL_VERSIONS.contains(&"1999-01-01"));
+        assert!(!SUPPORTED_PROTOCOL_VERSIONS.contains(&"2026-07-28"));
     }
 }

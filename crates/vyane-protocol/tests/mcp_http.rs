@@ -443,6 +443,234 @@ async fn sse_initialize_response_is_accepted() {
     assert_eq!(requests[1].header("mcp-session-id"), Some("sess-sse"));
 }
 
+#[tokio::test]
+async fn sse_skips_notification_before_matching_initialize_result() {
+    let notification = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "info", "data": "before result"}
+    });
+    let other = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "result": {"protocolVersion": "1999-01-01"}
+    });
+    let result = initialize_body(1, MCP_PROTOCOL_VERSION);
+    let sse = format!(
+        ": keep-alive\n\n\
+         event: message\ndata: {notification}\n\n\
+         event: message\ndata: {other}\n\n\
+         event: message\ndata: {result}\n\n"
+    );
+    let server = spawn_server(
+        "127.0.0.1:0",
+        vec![
+            PlannedResponse {
+                status: 200,
+                extra: vec![
+                    ("Content-Type".to_string(), "text/event-stream".to_string()),
+                    ("Mcp-Session-Id".to_string(), "sess-note".to_string()),
+                ],
+                body: ResponseBody::OpenChunk(sse.into_bytes()),
+            },
+            empty_response(202),
+        ],
+    )
+    .await;
+    let client =
+        McpHttpClient::new(&format!("http://{}/mcp", server.addr), TOKEN, TIMEOUT).unwrap();
+    let info = client.initialize().await.unwrap();
+    assert_eq!(info.protocol_version, MCP_PROTOCOL_VERSION);
+    assert_eq!(info.server_name, "loopback-mcp");
+    let requests = server.recorded().await;
+    assert_eq!(requests.len(), 2);
+    assert_exchange(&requests[0], "initialize", None, MCP_PROTOCOL_VERSION);
+    assert_exchange(
+        &requests[1],
+        "notifications/initialized",
+        Some("sess-note"),
+        MCP_PROTOCOL_VERSION,
+    );
+}
+
+#[tokio::test]
+async fn unrecognized_protocol_version_leaves_client_uninitialized() {
+    let server = spawn_server(
+        "127.0.0.1:0",
+        vec![json_response(
+            200,
+            &initialize_body(1, "1999-01-01"),
+            &[("Mcp-Session-Id", "stale-session")],
+        )],
+    )
+    .await;
+    let client =
+        McpHttpClient::new(&format!("http://{}/mcp", server.addr), TOKEN, TIMEOUT).unwrap();
+    let error = client.initialize().await.unwrap_err();
+    assert!(
+        matches!(error, McpHttpError::UnsupportedProtocolVersion),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "MCP HTTP server protocol version is not supported"
+    );
+    let listed = client.list_tools().await.unwrap_err();
+    assert!(matches!(listed, McpHttpError::NotInitialized), "{listed}");
+    let called = client.call_tool("echo", json!({})).await.unwrap_err();
+    assert!(matches!(called, McpHttpError::NotInitialized), "{called}");
+    let requests = server.recorded().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].json()["method"], "initialize");
+    assert!(requests[0].header("mcp-session-id").is_none());
+}
+
+#[tokio::test]
+async fn reinitialize_omits_previous_session_id() {
+    let server = spawn_server(
+        "127.0.0.1:0",
+        vec![
+            json_response(
+                200,
+                &initialize_body(1, "2024-11-05"),
+                &[("Mcp-Session-Id", "sess-old")],
+            ),
+            empty_response(202),
+            json_response(
+                200,
+                &initialize_body(2, MCP_PROTOCOL_VERSION),
+                &[("Mcp-Session-Id", "sess-new")],
+            ),
+            empty_response(202),
+        ],
+    )
+    .await;
+    let client =
+        McpHttpClient::new(&format!("http://{}/mcp", server.addr), TOKEN, TIMEOUT).unwrap();
+    let first = client.initialize().await.unwrap();
+    assert_eq!(first.protocol_version, "2024-11-05");
+    let second = client.initialize().await.unwrap();
+    assert_eq!(second.protocol_version, MCP_PROTOCOL_VERSION);
+    let requests = server.recorded().await;
+    assert_eq!(requests.len(), 4);
+    assert_exchange(&requests[0], "initialize", None, MCP_PROTOCOL_VERSION);
+    assert_exchange(
+        &requests[1],
+        "notifications/initialized",
+        Some("sess-old"),
+        "2024-11-05",
+    );
+    assert_exchange(&requests[2], "initialize", None, MCP_PROTOCOL_VERSION);
+    assert!(requests[2].header("mcp-session-id").is_none());
+    assert_eq!(requests[2].json()["id"], 2);
+    assert_exchange(
+        &requests[3],
+        "notifications/initialized",
+        Some("sess-new"),
+        MCP_PROTOCOL_VERSION,
+    );
+}
+
+#[tokio::test]
+async fn silent_server_returns_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold = tokio::spawn(async move {
+        let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+        else {
+            return;
+        };
+        let _ = socket.set_nodelay(true);
+        let mut buf = [0_u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_millis(500), socket.read(&mut buf)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let client = McpHttpClient::new(
+        &format!("http://{addr}/mcp"),
+        TOKEN,
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = client.initialize().await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(error, McpHttpError::Timeout), "{error}");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "timeout took {elapsed:?}"
+    );
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains(TOKEN), "{rendered}");
+    hold.abort();
+}
+
+#[tokio::test]
+async fn proxy_environment_is_not_used() {
+    let server = spawn_server(
+        "127.0.0.1:0",
+        vec![
+            json_response(200, &initialize_body(1, MCP_PROTOCOL_VERSION), &[]),
+            empty_response(202),
+        ],
+    )
+    .await;
+    let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let proxy = format!("http://{decoy_addr}");
+    let target = format!("http://{}/mcp", server.addr);
+    let output = tokio::time::timeout(Duration::from_secs(10), proxy_child(&target, &proxy))
+        .await
+        .expect("proxy child timed out");
+    let output = output.unwrap();
+    assert!(
+        output.status.success(),
+        "proxy child failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let accepted = tokio::time::timeout(Duration::from_millis(150), decoy.accept()).await;
+    assert!(accepted.is_err(), "request reached the proxy listener");
+    let requests = server.recorded().await;
+    assert_eq!(requests.len(), 2);
+    assert_exchange(&requests[0], "initialize", None, MCP_PROTOCOL_VERSION);
+}
+
+/// Re-exec the test binary so `HTTP_PROXY` is set without `NO_PROXY`.
+///
+/// `std::env::set_var` is unsafe under the workspace lint, and a missing
+/// `no_proxy()` only shows up when a proxy variable is present.
+async fn proxy_child(target: &str, proxy: &str) -> std::io::Result<std::process::Output> {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .arg("proxy_environment_child_reaches_origin")
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--test-threads=1")
+        .env("VYANE_MCP_HTTP_TARGET", target)
+        .env("HTTP_PROXY", proxy)
+        .env("http_proxy", proxy)
+        .env("HTTPS_PROXY", proxy)
+        .env("https_proxy", proxy)
+        .env("ALL_PROXY", proxy)
+        .env("all_proxy", proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .kill_on_drop(true);
+    command.output().await
+}
+
+#[tokio::test]
+#[ignore = "spawned by proxy_environment_is_not_used with proxy variables set"]
+async fn proxy_environment_child_reaches_origin() {
+    let Ok(target) = std::env::var("VYANE_MCP_HTTP_TARGET") else {
+        return;
+    };
+    let client = McpHttpClient::new(&target, TOKEN, TIMEOUT).unwrap();
+    let info = client.initialize().await.unwrap();
+    assert_eq!(info.server_name, "loopback-mcp");
+}
+
 fn assert_exchange(
     request: &CapturedRequest,
     method: &str,
@@ -563,6 +791,9 @@ struct PlannedResponse {
 enum ResponseBody {
     Length(Vec<u8>),
     Chunked(Vec<u8>),
+    /// One complete chunk and no terminal chunk. The socket stays open so a
+    /// client that waits for end-of-stream cannot finish.
+    OpenChunk(Vec<u8>),
 }
 
 struct CapturedRequest {
@@ -643,9 +874,16 @@ async fn serve(listener: TcpListener, plans: Vec<PlannedResponse>) -> Vec<Captur
             break;
         };
         captured.push(request);
+        let hold_open = matches!(plan.body, ResponseBody::OpenChunk(_));
         let bytes = encode_response(&plan);
         let _ = socket.write_all(&bytes).await;
-        let _ = socket.shutdown().await;
+        let _ = socket.flush().await;
+        if hold_open {
+            let mut tmp = [0_u8; 256];
+            let _ = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut tmp)).await;
+        } else {
+            let _ = socket.shutdown().await;
+        }
     }
     captured
 }
@@ -751,16 +989,23 @@ fn encode_response(plan: &PlannedResponse) -> Vec<u8> {
             bytes.extend_from_slice(body);
             bytes
         }
-        ResponseBody::Chunked(body) => {
+        ResponseBody::Chunked(body) | ResponseBody::OpenChunk(body) => {
+            let terminate = matches!(plan.body, ResponseBody::Chunked(_));
             if !saw_type {
                 head.push_str("Content-Type: application/json\r\n");
             }
             head.push_str("Transfer-Encoding: chunked\r\n");
-            head.push_str("Connection: close\r\n\r\n");
+            if terminate {
+                head.push_str("Connection: close\r\n");
+            }
+            head.push_str("\r\n");
             let mut bytes = head.into_bytes();
             bytes.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
             bytes.extend_from_slice(body);
-            bytes.extend_from_slice(b"\r\n0\r\n\r\n");
+            bytes.extend_from_slice(b"\r\n");
+            if terminate {
+                bytes.extend_from_slice(b"0\r\n\r\n");
+            }
             bytes
         }
     }
