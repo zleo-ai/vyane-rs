@@ -1455,7 +1455,7 @@ mod schedule_tick_tests {
     }
 
     fn store() -> (tempfile::TempDir, SqliteDispatchStore) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let store = SqliteDispatchStore::open(dir.path().join("dispatch.db")).unwrap();
         (dir, store)
     }
