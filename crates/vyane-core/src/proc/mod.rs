@@ -29,10 +29,13 @@
 //! decision tests (which signals can be delivered, how creation flags are
 //! merged, when a failed containment kills a suspended child, and when an
 //! exact kill must spare a reused pid) and the pure post-exit orphan
-//! descendant classifier. They do not open a Job Object.
+//! descendant classifier and the orphan-reap policy. They do not open a Job
+//! Object.
 //!
 //! The Win32 calls live in [`win`] and are `cfg(windows)`. Windows CI
-//! compiles and runs them. A green Linux run does not certify a live job.
+//! compiles and runs them, including the live orphan reap that closes a
+//! kill-on-close job after the direct child exits. A green Linux run does
+//! not certify a live job.
 //! Constants used by the decision tables are checked against `windows-sys`
 //! when that target is built.
 //!
@@ -55,8 +58,14 @@ use std::sync::OnceLock;
 )]
 mod win;
 
+pub mod orphan_reap;
+
 #[cfg(test)]
 mod tests;
+
+pub use orphan_reap::{
+    ACP_JOB_ENV, OrphanReapOutcome, OrphanReapPolicy, ReapMode, reap_orphan_descendants,
+};
 
 /// `true` when this build's process helpers use the Windows job contract.
 ///
@@ -552,9 +561,10 @@ impl Drop for JobObject {
 
 /// What a job still holds after the direct child is observed.
 ///
-/// A descendant still counted in the job after the direct child exited;
-/// pure classifier not yet wired into spawn/ACP.
-/// [`JobObject::active_processes`] is not called here and is unchanged.
+/// A descendant still counted in the job after the direct child exited.
+/// [`reap_orphan_descendants`] applies this classification. Spawn and ACP do
+/// not call either function yet. [`JobObject::active_processes`] is not
+/// called here and is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrphanDescendantState {
     /// The direct child has not exited. The active-process count is ignored.
@@ -569,8 +579,9 @@ pub enum OrphanDescendantState {
 ///
 /// `active_job_processes` matches the count [`JobObject::active_processes`]
 /// returns. A descendant still counted in the job after the direct child
-/// exited; pure classifier not yet wired into spawn/ACP. This function does
-/// not query a job, spawn a process, or call Win32.
+/// exited. [`reap_orphan_descendants`] applies the result and does not call
+/// [`JobObject::active_processes`]. This function does not query a job, spawn
+/// a process, or call Win32. Spawn and ACP do not call it yet.
 pub fn classify_orphan_descendants(
     direct_child_exited: bool,
     active_job_processes: u32,
