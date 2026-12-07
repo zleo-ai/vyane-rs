@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **This repository has moved to [eosphor-ai/vyane](https://github.com/eosphor-ai/vyane) and is archived as read-only.**
+> All active development, issues, and pull requests now happen at `https://github.com/eosphor-ai/vyane`. This repository is kept as a read-only historical archive of early development since July 2026.
+
 ![Vyane — Open-Source Multi-Model Routing Engine](assets/readme-hero.webp)
 
 # Vyane

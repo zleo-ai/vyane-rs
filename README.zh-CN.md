@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **本仓库已正式迁移至 [eosphor-ai/vyane](https://github.com/eosphor-ai/vyane)，当前仓库已归档为只读。**
+> 所有后续开发、Issue 与 PR 均在 `https://github.com/eosphor-ai/vyane` 进行；本仓库仅作为 2026 年 7 月起早期演进的只读历史档案保留。
+
 ![Vyane — 开源多模型路由引擎](assets/readme-hero.webp)
 
 # Vyane
