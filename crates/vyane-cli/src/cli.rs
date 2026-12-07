@@ -39,6 +39,11 @@ pub enum Command {
     Dispatch(DispatchArgs),
     /// Run one task against several targets concurrently.
     Broadcast(BroadcastArgs),
+    /// Run an opt-in multi-participant consensus roundtable.
+    #[command(
+        long_about = "Ask two to eight participants for bounded stances and print the consensus verdict. The service roundtable runner checks the topic, participant ids, round count, and quorum. A topic that is empty or not allowed, fewer than two participants, more than eight, a duplicated id, or a round count outside 1 through 8 is rejected. Quorum must be from 1 through the participant count; omit it to require every participant. --threshold is an alias of --quorum. Rejected input exits 2 and does not open runtime storage. Without --ballot, each turn is dispatched through the configured runtime. With --ballot, stances are read from id=stance:reason in order, configuration is not read, and runtime storage is not opened. --json prints one vyane-roundtable.v1 document. The topic is not included in the output."
+    )]
+    Roundtable(RoundtableArgs),
     /// Show recent run ledger records.
     History(HistoryArgs),
     /// Export the live run ledger as CSV, JSON, or Markdown.
@@ -1637,6 +1642,34 @@ pub struct BroadcastArgs {
     /// Compare successful answers using lexical statistics (at most 64 targets).
     #[arg(long)]
     pub compare: bool,
+}
+
+/// Arguments for `vyane roundtable`.
+#[derive(Debug, Args)]
+pub struct RoundtableArgs {
+    /// Topic or prompt posed to every participant. It is not stored or printed.
+    #[arg(value_name = "TOPIC")]
+    pub topic: String,
+
+    /// Participant `id=provider/model` or `id=provider/model@role`. Repeatable.
+    #[arg(long, visible_alias = "providers", value_name = "SPEC")]
+    pub participants: Vec<String>,
+
+    /// Rounds to allow, from 1 through 8.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub max_rounds: u32,
+
+    /// Support votes required. Omitted means every participant.
+    #[arg(long, visible_alias = "threshold", value_name = "N")]
+    pub quorum: Option<u32>,
+
+    /// Local ballot `id=stance:reason`. Repeatable in turn order. Does not call a model or open runtime storage.
+    #[arg(long, value_name = "SPEC")]
+    pub ballot: Vec<String>,
+
+    /// Emit one vyane-roundtable.v1 JSON document.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
