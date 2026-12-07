@@ -12,9 +12,15 @@
 //! protected path instead of producing a ruleset that silently exposes it.
 //!
 //! Paths are checked as POSIX text: absolute, `/`-separated, free of control
-//! characters, `.` and `..` segments, and repeated separators. On Unix hosts
-//! [`LandlockPolicy::resolve_on_host`] additionally resolves symlinks and
-//! repeats the checks on the resolved paths.
+//! characters, `.` and `..` segments, and repeated separators.
+#![cfg_attr(
+    unix,
+    doc = "On Unix hosts [`LandlockPolicy::resolve_on_host`] additionally resolves symlinks and repeats the checks on the resolved paths."
+)]
+#![cfg_attr(
+    not(unix),
+    doc = "On Unix hosts, `LandlockPolicy::resolve_on_host` additionally resolves symlinks and repeats the checks on the resolved paths."
+)]
 
 use super::{NetworkAccess, SENSITIVE_HOME_SUBPATHS, SandboxPolicyError, WorkspaceMode};
 

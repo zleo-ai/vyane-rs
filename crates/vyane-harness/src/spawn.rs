@@ -59,6 +59,8 @@ use vyane_core::{
     NativeExecutionAuthority, NativeSideEffect, PinnedWorkdir,
 };
 
+use crate::sandbox::{SandboxError, SandboxWrapConfig, prepare_sandboxed_command};
+
 /// Win32 `CREATE_NEW_PROCESS_GROUP` flag passed via `Command::creation_flags`.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -421,6 +423,9 @@ pub(crate) struct RunControl {
     timeout: Option<Duration>,
     lifecycle_reporter: Option<HarnessLifecycleReporter>,
     spawn_authority: Option<HarnessSpawnAuthority>,
+    /// Opt-in sandbox applied before the child is created. `None` keeps the
+    /// original program and arguments.
+    sandbox: Option<SandboxWrapConfig>,
 }
 
 #[derive(Clone, Copy)]
@@ -440,6 +445,7 @@ impl RunControl {
             timeout,
             lifecycle_reporter,
             spawn_authority: None,
+            sandbox: None,
         }
     }
 
@@ -448,6 +454,11 @@ impl RunControl {
         spawn_authority: Option<HarnessSpawnAuthority>,
     ) -> Self {
         self.spawn_authority = spawn_authority;
+        self
+    }
+
+    pub(crate) fn with_sandbox(mut self, sandbox: Option<SandboxWrapConfig>) -> Self {
+        self.sandbox = sandbox;
         self
     }
 
@@ -670,7 +681,81 @@ fn prepare_launch_argv(program: &str, args: &[String]) -> Result<(String, Vec<St
     Ok((resolved_program, resolved_args))
 }
 
-fn harness_command(program: &str, args: &[String], start_gated: bool) -> Result<Command> {
+/// Launch target after the optional sandbox decision.
+///
+/// `Original` means the caller-supplied program and arguments are used as
+/// they were. That is the whole path when no sandbox is configured.
+#[derive(Debug)]
+enum LaunchTarget {
+    Original,
+    Wrapped { program: String, args: Vec<String> },
+}
+
+fn map_sandbox_error(error: SandboxError) -> VyaneError {
+    let kind = match &error {
+        SandboxError::InvalidPolicy(_) | SandboxError::InvalidCommand(_) => ErrorKind::Config,
+        SandboxError::UnsupportedBackend { .. } | SandboxError::BackendUnavailable { .. } => {
+            ErrorKind::Unsupported
+        }
+    };
+    // `SandboxError`'s display names the backend, the host, and an argument
+    // index. It does not include argument text or environment values, and the
+    // source is dropped so a later formatter cannot print them either.
+    VyaneError::new(kind, error.to_string())
+}
+
+/// Decide whether `program` + `args` may be spawned under `sandbox`.
+///
+/// `None` and a disabled configuration return [`LaunchTarget::Original`]
+/// without inspecting the command. An enabled configuration is delegated to
+/// [`prepare_sandboxed_command`]. Any failure, or a result that is not
+/// actually confined, is returned here so the caller never creates a process.
+fn resolve_sandbox_launch(
+    sandbox: Option<&SandboxWrapConfig>,
+    start_gated: bool,
+    program: &str,
+    args: &[String],
+) -> Result<LaunchTarget> {
+    let Some(config) = sandbox.filter(|config| config.is_enabled()) else {
+        return Ok(LaunchTarget::Original);
+    };
+    if start_gated {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "sandbox wrap cannot share the lifecycle start gate",
+        ));
+    }
+    match prepare_sandboxed_command(program, args, config) {
+        Ok(prepared) if prepared.is_sandboxed() => Ok(LaunchTarget::Wrapped {
+            program: prepared.program().to_owned(),
+            args: prepared.args().to_vec(),
+        }),
+        Ok(_) => Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "enabled sandbox did not confine the command; refusing to spawn",
+        )),
+        Err(error) => Err(map_sandbox_error(error)),
+    }
+}
+
+fn harness_command(
+    program: &str,
+    args: &[String],
+    start_gated: bool,
+    sandbox: Option<&SandboxWrapConfig>,
+) -> Result<Command> {
+    if let LaunchTarget::Wrapped {
+        program: wrapped_program,
+        args: wrapped_args,
+    } = resolve_sandbox_launch(sandbox, start_gated, program, args)?
+    {
+        let (launch_program, launch_args) = prepare_launch_argv(&wrapped_program, &wrapped_args)?;
+        let mut command = Command::new(launch_program);
+        command.args(launch_args);
+        return Ok(command);
+    }
+
+    // No sandbox was requested. This is the pre-existing launch path.
     #[cfg(not(unix))]
     let _ = start_gated;
     #[cfg(unix)]
@@ -1033,6 +1118,91 @@ pub(crate) fn env_key_list(env: &BTreeMap<String, String>) -> String {
     env.keys().cloned().collect::<Vec<_>>().join(",")
 }
 
+/// Time limit used by [`CommandSpec::spawn`].
+const COMMAND_SPEC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One subprocess to launch through the harness spawn path.
+///
+/// `sandbox` defaults to `None`. `None` and a disabled
+/// [`SandboxWrapConfig`] leave [`Self::program`] and [`Self::args`] unchanged.
+/// An enabled configuration is passed to
+/// [`prepare_sandboxed_command`] before the process is created. On macOS that
+/// launches `/usr/bin/sandbox-exec`. On every other host, and for an invalid
+/// policy or command, spawn returns an error and does not start a child.
+///
+/// The parent environment is not inherited. [`Self::env`] is the complete
+/// child environment. Error text from a refused sandbox does not include
+/// argument text or environment values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Program used when `sandbox` is unset or disabled.
+    pub program: String,
+    /// Arguments used when `sandbox` is unset or disabled.
+    pub args: Vec<String>,
+    /// Working directory for the child, when set.
+    pub cwd: Option<std::path::PathBuf>,
+    /// Complete child environment. Values are not written into sandbox errors.
+    pub env: BTreeMap<String, String>,
+    /// Opt-in sandbox. `None` disables wrapping.
+    pub sandbox: Option<SandboxWrapConfig>,
+}
+
+/// Captured result of a [`CommandSpec`] that exited on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Process exit code. A non-zero code means the child ran and failed.
+    pub exit_code: i32,
+    /// Captured standard output, lossy-decoded as UTF-8.
+    pub stdout: String,
+    /// Captured standard error, lossy-decoded as UTF-8.
+    pub stderr: String,
+}
+
+impl CommandSpec {
+    /// A direct spawn of `program` with `args` and no sandbox.
+    #[must_use]
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd: None,
+            env: BTreeMap::new(),
+            sandbox: None,
+        }
+    }
+
+    /// Spawn this command in its own process group.
+    ///
+    /// The child is waited on for at most 60 seconds. Cancellation is not
+    /// armed. A non-zero exit is [`CommandOutput`], not an error. Failure to
+    /// apply an enabled sandbox is an error and does not spawn.
+    pub async fn spawn(&self) -> Result<CommandOutput> {
+        let control = RunControl::new(CancellationToken::new(), Some(COMMAND_SPEC_TIMEOUT), None)
+            .with_sandbox(self.sandbox.clone());
+        let result = run_capture_with_pinned(
+            &self.program,
+            &self.args,
+            self.cwd.as_deref(),
+            None,
+            &self.env,
+            control,
+        )
+        .await?;
+        match result.termination {
+            Termination::Exited(exit_code) => Ok(CommandOutput {
+                exit_code,
+                stdout: result.stdout,
+                stderr: result.stderr,
+            }),
+            Termination::Cancelled => Err(VyaneError::cancelled()),
+            Termination::TimedOut => Err(VyaneError::new(
+                ErrorKind::Timeout,
+                "subprocess exceeded its time limit",
+            )),
+        }
+    }
+}
+
 /// Spawn `program` with `args` in its own process group and a scrubbed
 /// environment, then drive it to completion, honoring `cancel` and `timeout`.
 ///
@@ -1283,6 +1453,7 @@ async fn run_capture_with_pinned_limit_confined(
         timeout,
         lifecycle_reporter,
         spawn_authority,
+        sandbox,
     } = control;
     if spawn_authority.is_some() && lifecycle_reporter.is_none() {
         return Err(VyaneError::new(
@@ -1372,7 +1543,7 @@ async fn run_capture_with_pinned_limit_confined(
             "harness prompt stdin cannot share the lifecycle start gate",
         ));
     }
-    let mut cmd = harness_command(program, args, start_gated)?;
+    let mut cmd = harness_command(program, args, start_gated, sandbox.as_ref())?;
     cmd.stdin(if start_gated || stdin_payload.is_some() {
         Stdio::piped()
     } else {
@@ -1736,6 +1907,7 @@ async fn run_stream_capture_inner(
         timeout,
         lifecycle_reporter,
         spawn_authority,
+        sandbox,
     } = control;
     if spawn_authority.is_some() && lifecycle_reporter.is_none() {
         return Err(VyaneError::new(
@@ -1781,7 +1953,7 @@ async fn run_stream_capture_inner(
     let inherited_target_env_fd = inherited_target_env.map(|inherited| inherited.source);
     #[cfg(not(unix))]
     let inherited_target_env_fd = None;
-    let mut cmd = harness_command(program, args, start_gated)?;
+    let mut cmd = harness_command(program, args, start_gated, sandbox.as_ref())?;
     cmd.stdin(if start_gated || stdin_payload.is_some() {
         Stdio::piped()
     } else {
@@ -2606,7 +2778,7 @@ impl ResidentChild {
         env: &BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let mut cmd = harness_command(program, args, false)?;
+        let mut cmd = harness_command(program, args, false, None)?;
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -2786,6 +2958,108 @@ mod launch_argv_tests {
         assert_eq!(stream_err.kind, ErrorKind::Unsupported);
         assert!(!marker.exists());
         assert!(!dir.path().join("pwned.txt").exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sandbox_launch_tests {
+    use super::*;
+    use crate::sandbox::landlock::LandlockPolicy;
+    use crate::sandbox::seatbelt::SeatbeltPolicy;
+
+    fn landlock() -> SandboxWrapConfig {
+        SandboxWrapConfig::enabled(LandlockPolicy::new("/srv/work", 6).home_dir("/home/u"))
+    }
+
+    #[test]
+    fn missing_and_disabled_sandbox_keep_the_original_launch() {
+        assert!(matches!(
+            resolve_sandbox_launch(None, false, "", &["left-alone".into()]).unwrap(),
+            LaunchTarget::Original
+        ));
+        let disabled = SandboxWrapConfig::disabled();
+        assert!(matches!(
+            resolve_sandbox_launch(Some(&disabled), true, "", &[]).unwrap(),
+            LaunchTarget::Original
+        ));
+        assert!(CommandSpec::new("tool", Vec::new()).sandbox.is_none());
+    }
+
+    #[test]
+    fn enabled_wrap_rejects_a_nul_argument_without_echoing_it() {
+        let secret = "hunter2-do-not-echo";
+        let err = resolve_sandbox_launch(
+            Some(&landlock()),
+            false,
+            "tool",
+            &["ok".into(), format!("{secret}\0")],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.message.contains("argument 1"), "{}", err.message);
+        assert!(!err.message.contains(secret), "{}", err.message);
+        assert!(!err.to_string().contains(secret), "{err}");
+        assert!(err.source.is_none());
+    }
+
+    #[test]
+    fn enabled_sandbox_refuses_a_lifecycle_start_gate_without_echoing_argv() {
+        let secret = "start-gate-arg-do-not-echo";
+        let err = resolve_sandbox_launch(
+            Some(&landlock()),
+            true,
+            "/bin/sh",
+            &["-c".into(), secret.into()],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            err.message
+                .contains("sandbox wrap cannot share the lifecycle start gate"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains(secret), "{}", err.message);
+        assert!(!err.to_string().contains(secret), "{err}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn enabled_seatbelt_is_rejected_before_a_launch_target_exists() {
+        let config = SandboxWrapConfig::enabled(SeatbeltPolicy::new("/workspace"));
+        let secret = "argv-secret-hunter2";
+        let err =
+            resolve_sandbox_launch(Some(&config), false, "tool", &[secret.into()]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(err.message.contains("seatbelt"), "{}", err.message);
+        assert!(!err.message.contains(secret), "{}", err.message);
+        assert!(!err.to_string().contains(secret), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enabled_seatbelt_launch_target_is_sandbox_exec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let work = root.join("work");
+        let home = root.join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let config = SandboxWrapConfig::enabled(SeatbeltPolicy::new(&work).home_dir(&home));
+        let secret = "/etc/hosts";
+        let target =
+            resolve_sandbox_launch(Some(&config), false, "/bin/cat", &[secret.into()]).unwrap();
+        let LaunchTarget::Wrapped { program, args } = target else {
+            panic!("enabled seatbelt returned the original command");
+        };
+        assert_eq!(program, crate::sandbox::seatbelt::SANDBOX_EXEC);
+        let split = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(
+            &args[split + 1..],
+            &["/bin/cat".to_string(), secret.to_string()]
+        );
+        assert!(!args.iter().any(|arg| arg == "/bin/sh" || arg == "-c"));
     }
 }
 
@@ -3509,7 +3783,7 @@ mod tests {
             .unwrap();
         let target_env = InheritedTargetEnv::materialize(&BTreeMap::new()).unwrap();
         let args = vec!["-c".to_string(), "exit 0".to_string()];
-        let mut command = harness_command("/bin/sh", &args, true).unwrap();
+        let mut command = harness_command("/bin/sh", &args, true, None).unwrap();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -3540,7 +3814,7 @@ mod tests {
     async fn sentinel_kills_its_group_when_status_reader_disappears() {
         let reporter = HarnessLifecycleReporter::new(|_| Ok(()));
         let args = vec!["-c".to_string(), "exit 0".to_string()];
-        let mut command = harness_command("/bin/sh", &args, true).unwrap();
+        let mut command = harness_command("/bin/sh", &args, true, None).unwrap();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

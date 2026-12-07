@@ -25,6 +25,8 @@
 //!
 //! Errors name the backend, the host, and which argument was rejected by
 //! position. They never echo argument text or environment values.
+//!
+//! [`crate::CommandSpec`] applies this transform when a subprocess is spawned.
 
 use std::fmt;
 

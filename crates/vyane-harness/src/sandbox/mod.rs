@@ -15,6 +15,8 @@
 //!   wraps a subprocess with a policy. Disabled by default; when enabled it
 //!   wraps with `sandbox-exec` on macOS and otherwise fails closed with
 //!   [`SandboxError::UnsupportedBackend`] instead of running unconfined.
+//!   [`crate::CommandSpec`] applies that transform at spawn and does not
+//!   start a child when preparation fails.
 //!
 //! Every path that reaches a policy goes through the same checks: it must be
 //! non-empty valid UTF-8, absolute, free of control characters (NUL, newline,
