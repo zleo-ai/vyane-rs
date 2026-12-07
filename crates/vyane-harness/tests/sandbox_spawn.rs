@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_os = "macos"))]
 use vyane_core::error::ErrorKind;
 use vyane_harness::CommandSpec;
 use vyane_harness::sandbox::SandboxWrapConfig;
@@ -233,6 +234,8 @@ mod macos {
         assert_ne!(denied.exit_code, 0, "secret read was allowed");
         assert!(denied.stdout.is_empty(), "stdout={}", denied.stdout);
         assert!(!denied.stdout.contains("not-a-real-key"));
+        assert_no_secret(&denied.stdout);
+        assert_no_secret(&denied.stderr);
 
         let created = layout.work.join("created.txt");
         let write = sandboxed(&layout, "/usr/bin/touch", &[created.to_str().unwrap()])
@@ -241,5 +244,7 @@ mod macos {
             .unwrap();
         assert_ne!(write.exit_code, 0, "read-only workspace accepted a write");
         assert!(!created.exists(), "sandboxed touch created a file");
+        assert_no_secret(&write.stdout);
+        assert_no_secret(&write.stderr);
     }
 }
