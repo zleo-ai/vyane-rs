@@ -155,16 +155,60 @@ fn client_from_parts(
     .map_err(|error| anyhow!("{error}"))
 }
 
+fn is_portable_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && name.len() <= 256
+}
+
+fn env_name_looks_like_credential(name: &str) -> bool {
+    if name.len() < 12 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "pk_",
+        "rk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "glpat-",
+        "hf_",
+        "npm_",
+        "akia",
+        "asia",
+        "aiza",
+        "eyj",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// A name may be repeated in an error only when it is a portable environment
+/// variable and not a pasted token. Anything else stays out of the message.
+fn is_reportable_env_name(name: &str) -> bool {
+    is_portable_env_name(name)
+        && !env_name_looks_like_credential(name)
+        && !(name.len() >= 20 && !name.contains('_'))
+}
+
 fn read_bearer_token<F>(env_name: &str, lookup: F) -> Result<String>
 where
     F: FnOnce(&str) -> std::result::Result<String, std::env::VarError>,
 {
-    if env_name.is_empty()
-        || env_name.len() > 256
-        || env_name
-            .bytes()
-            .any(|byte| !(0x21..=0x7e).contains(&byte) || byte == b'=')
-    {
+    if !is_reportable_env_name(env_name) {
         bail!("invalid --bearer-env variable name");
     }
     match lookup(env_name) {
@@ -306,6 +350,30 @@ mod tests {
         let error = read_bearer_token("BAD=NAME", |_| Ok("unused".to_string())).unwrap_err();
         assert!(error.to_string().contains("invalid"));
         assert!(!error.to_string().contains("unused"));
+        assert!(!error.to_string().contains("BAD=NAME"));
+    }
+
+    #[test]
+    fn pasted_bearer_env_token_is_not_echoed() {
+        let secret = "sk-live-4f9a8b7c6d5e4f3a2b1c";
+        let error = read_bearer_token(secret, |_| panic!("lookup must not run")).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("invalid"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains("sk-"), "{text}");
+
+        let underscored = "sk_live_4f9a8b7c6d5e4f3a2b1c";
+        let error = read_bearer_token(underscored, |_| panic!("lookup must not run")).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("invalid"), "{text}");
+        assert!(!text.contains(underscored), "{text}");
+        assert!(!text.contains("sk_"), "{text}");
+
+        let blob = "abcdefghijklmnopqrstuvwxyz012345";
+        let error = read_bearer_token(blob, |_| panic!("lookup must not run")).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("invalid"), "{text}");
+        assert!(!text.contains(blob), "{text}");
     }
 
     #[test]

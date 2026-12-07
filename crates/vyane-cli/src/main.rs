@@ -45,6 +45,7 @@ mod profile_cmd;
 mod quota_snapshot;
 mod quota_view;
 mod review;
+mod roundtable_cmd;
 mod supervisor;
 mod task;
 #[cfg(test)]

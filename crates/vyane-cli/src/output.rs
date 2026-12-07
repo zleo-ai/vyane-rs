@@ -578,6 +578,31 @@ pub fn format_error_line(message: &str) -> String {
     format!("error: {message}")
 }
 
+/// Human roundtable summary. Reasons are the text the consensus machine stored.
+pub fn format_roundtable_summary(outcome: &vyane_service::RoundtableOutcome) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let verdict = outcome.consensus_state.as_str();
+    let rounds = outcome.transcript.len();
+    let _ = writeln!(out, "verdict: {verdict}");
+    let _ = writeln!(out, "rounds: {rounds}");
+    for round in &outcome.transcript {
+        for turn in &round.turns {
+            let participant = terminal_safe(&turn.participant);
+            let stance = turn.stance.as_str();
+            let turn_round = turn.round;
+            let _ = write!(out, "{participant} round {turn_round} {stance}");
+            if !turn.reason.is_empty() {
+                let reason = terminal_safe(&turn.reason);
+                let _ = write!(out, " {reason}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    out
+}
+
 /// Human detached worker error prefix line.
 pub fn format_worker_error_line(message: &str) -> String {
     format!("worker error: {message}")
