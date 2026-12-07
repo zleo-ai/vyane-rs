@@ -103,7 +103,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             DaemonCommand::Status(args) => crate::daemon::status_daemon(args).await,
             DaemonCommand::Stop => crate::daemon::stop_daemon().await,
         },
-        Command::A2a(command) => crate::a2a::run(command),
+        Command::A2a(command) => crate::a2a::run(command).await,
         Command::Presence(command) => crate::presence::run(command),
         Command::Goal(command) => crate::goal::run(cli.config, command).await,
         Command::Acp(args) => crate::acp::run(args.stub).await,
