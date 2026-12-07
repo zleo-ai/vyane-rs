@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+#[cfg(unix)]
+use common::CommandEnvExt as _;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -955,6 +957,7 @@ fn continuity_execute_dispatches_once_and_settles_done() {
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin.path())
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -1038,6 +1041,7 @@ fn continuity_execute_dispatches_once_and_settles_done() {
     );
     let review_output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin.path())
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -1231,6 +1235,7 @@ fn continuity_execute_dispatches_once_and_settles_done() {
     );
     let repair_output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin.path())
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -1295,6 +1300,7 @@ fn continuity_execute_dispatches_once_and_settles_done() {
     );
     let resume_output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin.path())
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -1962,6 +1968,7 @@ fn pursue_auto_dispatches_fresh_segment_reverifies_and_completes() {
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -2080,6 +2087,7 @@ fn pursue_reports_runtime_error_as_paused_exit_three() {
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -2182,6 +2190,7 @@ fn pursue_missing_acceptance_returns_paused_exit_three() {
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -2269,6 +2278,7 @@ printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
     let program = vyane().get_program().to_owned();
     let child = std::process::Command::new(program)
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -2419,6 +2429,7 @@ printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
     let program = vyane().get_program().to_owned();
     let child = std::process::Command::new(program)
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -2554,6 +2565,7 @@ fn pursue_sigint_during_verification_kills_process_group_and_pauses() {
     let program = vyane().get_program().to_owned();
     let child = std::process::Command::new(program)
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", pursuit_path(&bin))
         .env("HOME", directory.path())
         .env("VYANE_DATA_DIR", data_dir.path())

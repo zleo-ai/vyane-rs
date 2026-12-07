@@ -1,4 +1,6 @@
 mod common;
+#[cfg(unix)]
+use common::CommandEnvExt as _;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -1354,6 +1356,7 @@ async fn dispatch_stream_on_harness_target_streams() {
 
     vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin_dir.path())
         .env("HOME", std::env::temp_dir())
         .env("VYANE_DATA_DIR", data_dir.path())

@@ -1,5 +1,7 @@
 //! `vyane dispatch --events ndjson`: one JSON event per stdout line.
 mod common;
+#[cfg(unix)]
+use common::CommandEnvExt as _;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -335,6 +337,7 @@ async fn harness_stream_emits_tool_use_between_text_deltas() {
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin_dir.path())
         .env("HOME", std::env::temp_dir())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -465,6 +468,7 @@ async fn native_session_id_round_trips_through_resume() {
     let run = |extra: &[&str]| {
         let output = vyane()
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("PATH", bin_dir.path())
             .env("HOME", std::env::temp_dir())
             .env("VYANE_DATA_DIR", data_dir.path())
@@ -497,6 +501,7 @@ async fn native_session_id_round_trips_through_resume() {
     // --json carries the same id for callers that do not stream.
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin_dir.path())
         .env("HOME", std::env::temp_dir())
         .env("VYANE_DATA_DIR", data_dir.path())
@@ -554,6 +559,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"o
 
     let output = vyane()
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("PATH", bin_dir.path())
         .env("HOME", std::env::temp_dir())
         .env("VYANE_DATA_DIR", data_dir.path())

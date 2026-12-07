@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1121,6 +1122,7 @@ fn cli_contract_task_commands_stay_compatible() {
         let mut command = Command::cargo_bin("vyane").unwrap();
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_DATA_HOME", root.path().join("data"))

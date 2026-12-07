@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use assert_cmd::Command;
 
@@ -23,6 +24,7 @@ fn check_does_not_echo_malformed_secret_lines() {
         let result = Command::cargo_bin("vyane")
             .unwrap()
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", directory.path())
             .env("XDG_CONFIG_HOME", directory.path())
             .env("XDG_DATA_HOME", directory.path())
