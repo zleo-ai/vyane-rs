@@ -1,7 +1,7 @@
 //! Authenticated HTTP transport for the public A2A JSON-RPC task methods.
 //!
-//! The client calls `tasks/send`, `tasks/get`, and `tasks/cancel`, and reads an
-//! Agent Card from `/.well-known/agent.json`. By default it dials only
+//! The client calls `tasks/send`, `tasks/get`, `tasks/cancel`, and
+//! `tasks/sendSubscribe`, and reads an Agent Card from `/.well-known/agent.json`. By default it dials only
 //! `127.0.0.1`, `localhost` (pinned to `127.0.0.1`), and `[::1]`. An explicit
 //! host allowlist may add other hosts, and those hosts are accepted only over
 //! `https`. Userinfo, query strings, fragments, redirects, and environment
@@ -13,7 +13,10 @@
 //! whose host is `localhost`, `127.0.0.1`, or `[::1]` (ASCII case-insensitive,
 //! optional port 1-65535). A missing or repeated `Host` is 400, and any other
 //! host is 403. The server stores tasks in memory for the life of the process.
-//! Streaming and push delivery are not implemented.
+//!
+//! `tasks/sendSubscribe` streams bounded `text/event-stream` events in both
+//! directions; see [`A2aSseDecoder`] and [`A2aStreamLimits`]. Push
+//! notifications and `tasks/resubscribe` are not implemented.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -34,6 +37,15 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
 use vyane_core::Secret;
+
+mod stream;
+
+pub use stream::{
+    A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2aSseDecoder, A2aStreamEvent, A2aStreamEventSource,
+    A2aStreamLimits, A2aTaskEventStream, DEFAULT_A2A_STREAM_MAX_EVENT_BYTES,
+    DEFAULT_A2A_STREAM_MAX_EVENTS, DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES, TaskArtifactUpdateEvent,
+    TaskStatusUpdateEvent, decode_jsonrpc_stream_event, encode_jsonrpc_stream_event,
+};
 
 /// Largest request or response body this transport will buffer, in bytes.
 pub const MAX_A2A_HTTP_BODY_BYTES: usize = 200_000;
@@ -97,6 +109,7 @@ const MAX_ORIGIN_BYTES: usize = 256;
 const MAX_CHUNK_LINE_BYTES: usize = 128;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Failure from the A2A HTTP client or from card and task codecs.
 ///
@@ -134,7 +147,8 @@ pub enum A2aHttpError {
     /// The server answered with a redirect, which this client does not follow.
     #[error("A2A HTTP redirect was rejected")]
     RedirectRejected,
-    /// The body is larger than [`MAX_A2A_HTTP_BODY_BYTES`].
+    /// The body is larger than [`MAX_A2A_HTTP_BODY_BYTES`], or an event
+    /// stream exceeded one of its [`A2aStreamLimits`].
     #[error("A2A HTTP body exceeds the byte limit")]
     ResponseTooLarge,
     /// The server returned an HTTP status other than 200.
@@ -486,7 +500,8 @@ pub enum A2aTaskError {
     Internal,
 }
 
-/// In-memory `tasks/send`, `tasks/get`, and `tasks/cancel` dispatcher.
+/// In-memory `tasks/send`, `tasks/get`, `tasks/cancel`, and
+/// `tasks/sendSubscribe` dispatcher.
 pub trait A2aTaskHandler: Send + Sync {
     /// Submit a new task or append a message to a non-terminal task.
     fn send_task(&self, params: TaskSendParams) -> Result<Task, A2aTaskError>;
@@ -496,6 +511,23 @@ pub trait A2aTaskHandler: Send + Sync {
 
     /// Cancel a non-terminal task.
     fn cancel_task(&self, params: TaskIdParams) -> Result<Task, A2aTaskError>;
+
+    /// Submit a task and return its update events for `tasks/sendSubscribe`.
+    ///
+    /// The server validates every event, writes it as soon as it is ready,
+    /// and stops after the first event with `final: true`. The default calls
+    /// [`A2aTaskHandler::send_task`] and replays the result: one artifact
+    /// event per artifact, then one final status event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`A2aTaskHandler::send_task`].
+    fn send_task_subscribe(
+        &self,
+        params: TaskSendParams,
+    ) -> Result<A2aStreamEventSource, A2aTaskError> {
+        self.send_task(params).map(stream::snapshot_events)
+    }
 }
 
 /// Process-local task map used by [`A2aHttpServer`] unless a handler is injected.
@@ -884,6 +916,8 @@ pub struct A2aHttpServerConfig {
     max_body_bytes: usize,
     read_timeout: Duration,
     write_timeout: Duration,
+    stream_limits: A2aStreamLimits,
+    stream_timeout: Duration,
 }
 
 impl fmt::Debug for A2aHttpServerConfig {
@@ -896,6 +930,8 @@ impl fmt::Debug for A2aHttpServerConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("stream_limits", &self.stream_limits)
+            .field("stream_timeout", &self.stream_timeout)
             .finish()
     }
 }
@@ -935,6 +971,8 @@ impl A2aHttpServerConfig {
             max_body_bytes: MAX_A2A_HTTP_BODY_BYTES,
             read_timeout: DEFAULT_IO_TIMEOUT,
             write_timeout: DEFAULT_IO_TIMEOUT,
+            stream_limits: A2aStreamLimits::default(),
+            stream_timeout: DEFAULT_STREAM_TIMEOUT,
         })
     }
 
@@ -986,6 +1024,29 @@ impl A2aHttpServerConfig {
         self.write_timeout = timeout;
         Ok(self)
     }
+
+    /// Set the caps applied to each `tasks/sendSubscribe` response.
+    #[must_use]
+    pub const fn with_stream_limits(mut self, limits: A2aStreamLimits) -> Self {
+        self.stream_limits = limits;
+        self
+    }
+
+    /// Set the longest time one `tasks/sendSubscribe` response may stay open.
+    ///
+    /// The default is 300 seconds. When it passes, the server writes one
+    /// JSON-RPC error event and closes the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `timeout` is zero.
+    pub fn with_stream_timeout(mut self, timeout: Duration) -> Result<Self, A2aHttpServerError> {
+        if timeout.is_zero() {
+            return Err(A2aHttpServerError::ZeroTimeout);
+        }
+        self.stream_timeout = timeout;
+        Ok(self)
+    }
 }
 
 /// Loopback HTTP/1.1 A2A server.
@@ -996,7 +1057,9 @@ impl A2aHttpServerConfig {
 /// `[::1]`, optional valid port); a missing or repeated `Host` is 400 and any
 /// other host is 403. A present `Origin` must be an exact loopback HTTP
 /// origin, otherwise the response is 403. Bodies above the configured cap
-/// receive 413.
+/// receive 413. `tasks/sendSubscribe` passes the same checks, then answers
+/// with a close-delimited `text/event-stream` body bounded by the configured
+/// [`A2aStreamLimits`] and stream timeout.
 pub struct A2aHttpServer {
     local_addr: SocketAddr,
     shutdown: watch::Sender<bool>,
@@ -1117,7 +1180,10 @@ fn card_url_for(addr: SocketAddr) -> String {
 fn is_task_method(method: &str) -> bool {
     matches!(
         method,
-        A2A_METHOD_TASKS_SEND | A2A_METHOD_TASKS_GET | A2A_METHOD_TASKS_CANCEL
+        A2A_METHOD_TASKS_SEND
+            | A2A_METHOD_TASKS_GET
+            | A2A_METHOD_TASKS_CANCEL
+            | A2A_METHOD_TASKS_SEND_SUBSCRIBE
     )
 }
 
@@ -1483,15 +1549,18 @@ fn artifact_ok(artifact: &Artifact) -> bool {
         && metadata_ok(artifact.metadata.as_ref())
 }
 
-fn task_is_valid(task: &Task) -> bool {
-    task_id_ok(&task.id)
-        && optional_token_ok(task.session_id.as_deref(), MAX_TASK_ID_BYTES)
-        && task.status.message.as_ref().is_none_or(message_ok)
-        && task
-            .status
+fn status_ok(status: &TaskStatus) -> bool {
+    status.message.as_ref().is_none_or(message_ok)
+        && status
             .timestamp
             .as_ref()
             .is_none_or(|stamp| token_ok(stamp, MAX_SHORT_TEXT_BYTES))
+}
+
+fn task_is_valid(task: &Task) -> bool {
+    task_id_ok(&task.id)
+        && optional_token_ok(task.session_id.as_deref(), MAX_TASK_ID_BYTES)
+        && status_ok(&task.status)
         && task.artifacts.len() <= MAX_LIST_ITEMS
         && task.artifacts.iter().all(artifact_ok)
         && task.history.as_ref().is_none_or(|history| {
@@ -1910,6 +1979,17 @@ impl HttpResponse {
     }
 }
 
+enum Reply {
+    Full(HttpResponse),
+    Stream(stream::StreamReply),
+}
+
+impl From<HttpResponse> for Reply {
+    fn from(response: HttpResponse) -> Self {
+        Self::Full(response)
+    }
+}
+
 async fn handle_connection(mut stream: TcpStream, config: Arc<A2aHttpServerConfig>) {
     let read_deadline = Instant::now() + config.read_timeout;
     let response = match read_request_head(&mut stream, read_deadline).await {
@@ -1918,20 +1998,30 @@ async fn handle_connection(mut stream: TcpStream, config: Arc<A2aHttpServerConfi
         }
         Err(ReadHeadError::ClosedBeforeBytes) => return,
         Err(ReadHeadError::Timeout) => {
-            HttpResponse::error(408, "Request Timeout", "request timed out")
+            HttpResponse::error(408, "Request Timeout", "request timed out").into()
         }
         Err(ReadHeadError::HeaderTooLarge) => HttpResponse::error(
             431,
             "Request Header Fields Too Large",
             "request headers exceed limit",
-        ),
+        )
+        .into(),
         Err(ReadHeadError::UnsupportedHttpVersion) => HttpResponse::error(
             505,
             "HTTP Version Not Supported",
             "unsupported HTTP version",
-        ),
+        )
+        .into(),
         Err(ReadHeadError::Malformed) => {
-            HttpResponse::error(400, "Bad Request", "malformed HTTP request")
+            HttpResponse::error(400, "Bad Request", "malformed HTTP request").into()
+        }
+    };
+    let response = match response {
+        Reply::Full(response) => response,
+        Reply::Stream(reply) => {
+            stream::write_event_stream(&mut stream, reply, &config).await;
+            let _ = stream.shutdown().await;
+            return;
         }
     };
     let wire = response.to_wire_bytes();
@@ -1949,33 +2039,33 @@ async fn process_request(
     leftover: Vec<u8>,
     config: &A2aHttpServerConfig,
     read_deadline: Instant,
-) -> HttpResponse {
+) -> Reply {
     if let Err(response) = verify_loopback_host(&head) {
-        return response;
+        return response.into();
     }
     let framing = match parse_body_framing(&head) {
         Ok(framing) => framing,
-        Err(response) => return response,
+        Err(response) => return response.into(),
     };
     if let Err(response) = verify_origin(&head) {
-        return response;
+        return response.into();
     }
     if let Err(response) = verify_bearer_auth(&head, &config.bearer_token) {
-        return response;
+        return response.into();
     }
     let route = match route_request(&head.method, &head.target) {
         Ok(route) => route,
-        Err(response) => return response,
+        Err(response) => return response.into(),
     };
     if matches!(route, Route::Rpc)
         && let Err(response) = verify_content_type(&head)
     {
-        return response;
+        return response.into();
     }
     if let BodyFraming::ContentLength(length) = framing
         && length > config.max_body_bytes
     {
-        return HttpResponse::error(413, "Payload Too Large", "request body exceeds limit");
+        return HttpResponse::error(413, "Payload Too Large", "request body exceeds limit").into();
     }
     let body = match read_limited_body(
         stream,
@@ -1987,12 +2077,12 @@ async fn process_request(
     .await
     {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(response) => return response.into(),
     };
     match route {
         Route::Card => match encode_agent_card(&config.card) {
-            Ok(bytes) => HttpResponse::json_bytes(200, "OK", bytes),
-            Err(_) => HttpResponse::error(500, "Internal Server Error", "internal error"),
+            Ok(bytes) => HttpResponse::json_bytes(200, "OK", bytes).into(),
+            Err(_) => HttpResponse::error(500, "Internal Server Error", "internal error").into(),
         },
         Route::Rpc => dispatch_jsonrpc(&config.handler, &body),
     }
@@ -2197,7 +2287,7 @@ async fn read_limited_body(
     }
 }
 
-fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpResponse {
+fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> Reply {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => {
@@ -2207,7 +2297,8 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
                 Value::Null,
                 JSON_RPC_PARSE_ERROR,
                 "parse error",
-            );
+            )
+            .into();
         }
     };
     if !value.is_object() {
@@ -2217,7 +2308,8 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
             Value::Null,
             JSON_RPC_INVALID_REQUEST,
             "invalid request",
-        );
+        )
+        .into();
     }
     let Some(id) = jsonrpc_id(&value) else {
         return jsonrpc_response(
@@ -2226,7 +2318,8 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
             Value::Null,
             JSON_RPC_INVALID_REQUEST,
             "invalid request",
-        );
+        )
+        .into();
     };
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return jsonrpc_response(
@@ -2235,7 +2328,8 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
             id,
             JSON_RPC_INVALID_REQUEST,
             "invalid request",
-        );
+        )
+        .into();
     }
     let Some(method) = value.get("method").and_then(Value::as_str) else {
         return jsonrpc_response(
@@ -2244,18 +2338,26 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
             id,
             JSON_RPC_INVALID_REQUEST,
             "invalid request",
-        );
+        )
+        .into();
     };
     if !is_task_method(method) {
-        return jsonrpc_response(200, "OK", id, JSON_RPC_METHOD_NOT_FOUND, "method not found");
+        return jsonrpc_response(200, "OK", id, JSON_RPC_METHOD_NOT_FOUND, "method not found")
+            .into();
     }
     let Some(params) = value
         .get("params")
         .filter(|value| value.is_object())
         .cloned()
     else {
-        return jsonrpc_response(200, "OK", id, JSON_RPC_INVALID_PARAMS, "invalid params");
+        return jsonrpc_response(200, "OK", id, JSON_RPC_INVALID_PARAMS, "invalid params").into();
     };
+    if method == A2A_METHOD_TASKS_SEND_SUBSCRIBE {
+        return match stream::subscribe(handler, id, params) {
+            Ok(reply) => Reply::Stream(reply),
+            Err((id, code, message)) => jsonrpc_response(200, "OK", id, code, message).into(),
+        };
+    }
     let result = match method {
         A2A_METHOD_TASKS_SEND => {
             dispatch_params::<TaskSendParams, _>(params, |params| handler.send_task(params))
@@ -2268,7 +2370,7 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
         }
         _ => Err(A2aTaskError::InvalidParams),
     };
-    match result {
+    let response = match result {
         Ok(task) => match serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -2280,16 +2382,19 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> HttpRespo
             _ => jsonrpc_response(200, "OK", id, JSON_RPC_INTERNAL_ERROR, "internal error"),
         },
         Err(error) => {
-            let (code, message) = match error {
-                A2aTaskError::NotFound => (A2A_ERROR_TASK_NOT_FOUND, "task not found"),
-                A2aTaskError::NotCancelable => {
-                    (A2A_ERROR_TASK_NOT_CANCELABLE, "task not cancelable")
-                }
-                A2aTaskError::InvalidParams => (JSON_RPC_INVALID_PARAMS, "invalid params"),
-                A2aTaskError::Internal => (JSON_RPC_INTERNAL_ERROR, "internal error"),
-            };
+            let (code, message) = task_error_code(error);
             jsonrpc_response(200, "OK", id, code, message)
         }
+    };
+    response.into()
+}
+
+const fn task_error_code(error: A2aTaskError) -> (i64, &'static str) {
+    match error {
+        A2aTaskError::NotFound => (A2A_ERROR_TASK_NOT_FOUND, "task not found"),
+        A2aTaskError::NotCancelable => (A2A_ERROR_TASK_NOT_CANCELABLE, "task not cancelable"),
+        A2aTaskError::InvalidParams => (JSON_RPC_INVALID_PARAMS, "invalid params"),
+        A2aTaskError::Internal => (JSON_RPC_INTERNAL_ERROR, "internal error"),
     }
 }
 

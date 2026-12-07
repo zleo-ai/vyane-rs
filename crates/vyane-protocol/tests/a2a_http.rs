@@ -570,7 +570,7 @@ async fn oversized_declared_body_is_413_and_unknown_method_is_not_found() {
     .await;
     assert_eq!(conflict.status, 400, "{}", conflict.raw);
 
-    let body = r#"{"jsonrpc":"2.0","id":"req-1","method":"tasks/sendSubscribe","params":{}}"#;
+    let body = r#"{"jsonrpc":"2.0","id":"req-1","method":"tasks/resubscribe","params":{}}"#;
     let unknown = exchange(
         server.local_addr(),
         &format!(
