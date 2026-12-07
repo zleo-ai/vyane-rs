@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::fs;
 use std::path::Path;
@@ -709,6 +710,7 @@ async fn warm_idle_rejects_a_bad_budget_and_a_positive_budget_still_echoes() -> 
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vyane"));
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env("VYANE_ACP_WARM_IDLE", value)
             .current_dir(root.path())

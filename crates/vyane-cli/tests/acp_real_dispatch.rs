@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -225,6 +226,7 @@ async fn bad_real_mode_and_warm_max_refuse_to_start() -> anyhow::Result<()> {
         let root = common::private_tempdir();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_vyane"))
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env(key, value)
             .current_dir(root.path())
